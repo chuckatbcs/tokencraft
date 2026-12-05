@@ -14,6 +14,8 @@ Organization-scoped sessions, account and project API keys, workflow app keys, d
 
 Account API keys use the organization's default project. The key list shows a coarse last-used timestamp. The gateway can defer that write when the database is busy, and the jobs sweeper also updates the timestamp from recorded activity.
 
+New account API keys start with `tokencraft_api_`. Previously issued `foundation_api_` keys continue to authenticate with their original secrets.
+
 On routes that accept keys or a browser session, send a single explicit credential header. Project keys use `Authorization: Bearer`. Account keys also support `X-API-Key` and their documented Authorization formats. A supplied key header must contain a valid key for that route. Requests using a browser session alone omit both key headers and supply one session cookie.
 
 Accept an invitation with a session for the addressed email. Send the short code or magic-link token as `{"invitation":"…"}` to `POST /v1/invitations/{id}/accept`. A session whose email is already verified can post without a body. The same address check applies when redeeming an invitation during signup. Issue an invitation to the new address if the recipient uses a different email for TokenCraft.

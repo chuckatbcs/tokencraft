@@ -131,6 +131,7 @@ Point the libpq service at the cell's primary database to observe the [cell admi
 - **Queues** tracks active requests by provider, workload, state and dispatch policy. The eligible age uses the known worker bindings, excludes scheduled delays, paused dispatch and provider cooldown, and samples up to 256 claimable jobs. Coverage is labeled current, cached or unknown. Brief worker outages can retain a recent binding observation for diagnosis.
 - **Workflows** shows queued, running, and reconciling depth, due runs, and past-deadline runs. It includes the last 24 hours of terminal outcomes and p95 successful duration. **Delivery** shows recent artifact outcomes, pending publications from the active request sample, and webhook and export backlog. Pending publications can include requests admitted before the traffic window. The active queues and terminal workflow counts each cap at 5,001 records and show a cap indicator. Oldest ages refer to the sampled records.
 - **Requests** looks up one request by ID in the selected cell and scope. It shows the worker claim, evidenced provider dispatch, provider acceptance, result timing, routing attempts, and a normalized reason when the gateway recorded one. Download the redacted JSON for incident review. The view keeps an investigation history in the collector's local state.
+- **Logs** searches configured service and instance streams in the selected cell. Use **Explore logs** on an investigated request to line up request milestones with logs from each instance. [Configure the log sources](#search-service-and-request-logs) before opening this view.
 - **Scope** switches between the whole cell and configured database views. Add **scopes** to a PostgreSQL-backed cell with **id**, **account**, and optional **project**. For example, **{"id":"studio","account":"acct_example","project":"gprj_example"}** adds a Studio project view. The console exposes the alias. It never displays or emits the account or project mapping. Fleet probes and database capacity remain cell-wide.
 
 Reapply [install.sql](install.sql) on PostgreSQL-backed cells to enable Requests. The authenticated endpoint is **GET /api/requests/{id}?cell={id}&scope={alias}**. Omit **scope** for a whole-cell lookup. Missing requests and requests outside the selected scope both return 404. The response excludes provider handles, private upstream identities, credentials, prompt and response contents, and asset links. **GET /api/requests/{id}/otlp** uses the same parameters to export a redacted [OpenTelemetry trace](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding) linked to the recorded gateway admission span. Its events describe recorded lifecycle milestones. Requests without trace correlation return 409 on this export route. **GET /api/investigations?cell={id}&scope={alias}** returns the latest 200 lookups for that selection. The local audit retains timestamp, request ID and final HTTP status under the collector's configured retention. The shared operator credential identifies the operator console as a whole. A database standby can report older request states until replication catches up.
@@ -142,6 +143,25 @@ The authenticated **GET /metrics** serves Prometheus text metrics with bounded d
 When the collector's local SQLite state cannot be read, status, history, and metrics reads return HTTP 503. The health response reports `collector_fresh: false`. The console can retry after storage recovers, and the Prometheus rules detect the failed scrape.
 
 `tokencraft_monitor_admissions_paused` reports 1 for paused and 0 for open when the cell state is known. The `tokencraft_monitor_drain_backlog` gauge appears while paused. The `kind` label identifies unresolved requests, active workflows, or pending webhooks. A value of 5,001 is a lower bound.
+
+## Search service and request logs
+
+Have your log shipper write one redacted, newline-delimited file per instance on the operator host. Add those streams to the top-level `logs` array in the Operations settings and restart the collector. Paths are absolute or relative to the settings file. The collector reads regular files directly and picks up new files at the configured paths, including after rotation.
+
+```json
+{
+  "logs": [
+    {"cell":"dev-cell","service":"gateway","instance":"gateway-a","path":"logs/gateway-a.log","format":"gateway"},
+    {"cell":"dev-cell","service":"fal","instance":"fal-a","path":"logs/fal-a.jsonl"}
+  ]
+}
+```
+
+Set `format` to `gateway` for standard API gateway tracing output. Capture each gateway or worker replica in a distinct file and preserve its timestamps and fields. The existing `request admitted` event is emitted at `DEBUG`. The default `json` format accepts a `timestamp` in RFC 3339 with an offset, a `message` or `event`, and optional `level`, `request_id`, `trace_id`, `http_status`, `operation`, and `elapsed_ms`. It also accepts the existing fal, Kinovi, and OpenRouter connector request records when `TOKENCRAFT_PLUGIN_TRACE_LOGS=true`. Use the gateway execution trace ID in downstream records. Redact messages before shipping them to the operator host. The explorer displays free-form message text as supplied.
+
+With **Whole cell** selected, search by time, request ID, execution trace ID, service, instance, level, event, minimum HTTP status, and case-insensitive message inclusion or exclusion. Combine conditions to narrow the results. With an account or project scope selected, a request ID is required and the collector verifies it through the scoped PostgreSQL lookup before returning correlated entries. If the whole-cell lookup is unavailable, the explorer searches by exact request ID and reports the missing correlation. PostgreSQL supplies the link between a request ID and its execution trace ID for services that emit trace-only records.
+
+Choose **Logs** at `/#logs`, or select **Explore logs** after looking up an ID in **Requests**. The **Automatic** range uses the recorded request time when looking up a request and defaults to the last hour for general searches. **Recorded request timing** comes from the scoped request record and remains visible when the log range or filters return no matches, including after log rotation. The timeline aligns the returned events from each instance with the request milestones in view. Select a marker to inspect its events. **Load older entries** pages through the same log window. Each search reads up to the last 2 MiB of each selected file and returns up to 100 entries per page. The log window can be at most seven days. The view reports unavailable sources, truncated reads, and skipped records. Log retention follows the source files and the shipper's rotation policy.
 
 ## Feed the replica controller
 

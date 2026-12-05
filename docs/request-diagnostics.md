@@ -51,6 +51,8 @@ The fal and Kinovi connectors look up the same job once more when an artifact's 
 
 The gateway sends its execution trace ID and the span ID of the root in its OTLP export to the configured provider endpoint in a W3C `traceparent` header. Submit, recovery lookup, status polling, artifact downloads, and compatible chat calls use the same parent across worker restarts and compute failover. The gateway keeps caller trace headers and baggage out of provider requests.
 
+On the private Operations console, open **Requests**, find the request ID, and select **Explore logs** to align recorded request milestones with the matching logs from each configured service instance. Open **Logs** directly for a service-wide search. [Configure the Operations log explorer](../deploy/monitoring/README.md#search-service-and-request-logs).
+
 Enable `TOKENCRAFT_PLUGIN_TRACE_LOGS=true` on the fal, Kinovi, or OpenRouter plugin. Find its JSON logs by the execution `trace_id` and match `parent_span_id` to the downloaded OTLP root. Keep these logs in your operator log store. The scoped OTLP download contains gateway evidence.
 
 [Inference plugin setup](../plugins/providers/inference/README.md#correlate-plugin-logs) · [W3C Trace Context](https://www.w3.org/TR/trace-context/#traceparent-header)

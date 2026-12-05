@@ -3,11 +3,13 @@
 //! (`source = dashboard`). Handlers that serve both doors take a [`Caller`].
 //!
 //! Accepted key forms (api_overview.md §auth — canonical first):
-//!   - `Authorization: Bearer foundation_api_…`
-//!   - `X-API-Key: foundation_api_…`
-//!   - `Authorization: Key foundation_api_…`      (Fal-style)
-//!   - `Authorization: foundation_api_…`          (bare)
+//!   - `Authorization: Bearer tokencraft_api_…`
+//!   - `X-API-Key: tokencraft_api_…`
+//!   - `Authorization: Key tokencraft_api_…`      (Fal-style)
+//!   - `Authorization: tokencraft_api_…`          (bare)
 //!   - `Authorization: Basic base64(key:)`        (Stripe-style, key as username)
+//!
+//! Previously issued account keys can use every form above.
 //!
 //! Query-param keys are NOT read anywhere — they leak into logs and referrers.
 
@@ -21,14 +23,13 @@ use base64::Engine;
 use db_queries::ApiKey;
 use tokio::sync::Semaphore;
 
-use crate::auth::service::sha256_hex;
+use crate::auth::{account_api_key_suffix, service::sha256_hex};
 use crate::error::ApiError;
 use crate::gateway_demo::{credential_read, CredentialRead};
 use crate::state::AppState;
 
 use super::current_user::AuthContext;
 
-const KEY_PREFIX: &str = "foundation_api_";
 pub const PROJECT_KEY_PREFIX: &str = "tc_project_";
 static KEY_USAGE_WRITES: Semaphore = Semaphore::const_new(1);
 
@@ -92,7 +93,7 @@ pub(crate) fn project_bearer(value: &HeaderValue) -> Option<&str> {
 }
 
 fn account_key(value: Cow<'_, str>) -> Result<PresentedKey<'_>, ApiError> {
-  let valid = value.strip_prefix(KEY_PREFIX).is_some_and(|suffix| {
+  let valid = account_api_key_suffix(&value).is_some_and(|suffix| {
     !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_graphic() && byte != b',')
   });
   if !valid {
@@ -118,7 +119,7 @@ pub(crate) fn presented_key(headers: &HeaderMap) -> Result<Option<PresentedKey<'
     return Ok(Some(PresentedKey::Project(token)));
   }
   let text = value.to_str().map_err(|_| invalid_key())?.trim();
-  if text.starts_with(KEY_PREFIX) {
+  if account_api_key_suffix(text).is_some() {
     return account_key(text.into()).map(Some);
   }
   let (scheme, token) = text.split_once(' ').ok_or_else(invalid_key)?;
@@ -182,19 +183,20 @@ mod tests {
 
   #[test]
   fn accepts_every_documented_form() {
-    let key = "foundation_api_abc123";
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{key}:"));
-    let cases = [
-      ("authorization", format!("Bearer {key}")),
-      ("authorization", format!("bEaReR {key}")),
-      ("authorization", format!("Key {key}")),
-      ("authorization", key.to_string()),
-      ("authorization", format!("Basic {basic}")),
-      ("x-api-key", key.to_string()),
-    ];
-    for (name, value) in cases {
-      assert!(matches!(presented_key(&headers(name, &value)), Ok(Some(PresentedKey::Account(secret)))
-        if secret == key), "form: {name}");
+    for key in ["tokencraft_api_abc123", "foundation_api_abc123"] {
+      let basic = base64::engine::general_purpose::STANDARD.encode(format!("{key}:"));
+      let cases = [
+        ("authorization", format!("Bearer {key}")),
+        ("authorization", format!("bEaReR {key}")),
+        ("authorization", format!("Key {key}")),
+        ("authorization", key.to_string()),
+        ("authorization", format!("Basic {basic}")),
+        ("x-api-key", key.to_string()),
+      ];
+      for (name, value) in cases {
+        assert!(matches!(presented_key(&headers(name, &value)), Ok(Some(PresentedKey::Account(secret)))
+          if secret == key), "form: {name}");
+      }
     }
   }
 
@@ -205,6 +207,8 @@ mod tests {
       ("authorization", "Bearer unrelated-token"),
       ("authorization", "Basic dXNlcjpwYXNz"),
       ("authorization", "Bearer foundation_api_first, Bearer foundation_api_second"),
+      ("authorization", "Bearer tokencraft_api_first, Bearer tokencraft_api_second"),
+      ("authorization", "Bearer tokencraft_api_"),
       ("x-api-key", "unrelated-key"),
     ] {
       assert!(matches!(presented_key(&headers(name, value)), Err(ApiError::Unauthorized(_))));
@@ -221,11 +225,11 @@ mod tests {
     assert!(matches!(presented_key(&request), Err(ApiError::Unauthorized(_))));
 
     let mut request = headers("authorization", &bearer);
-    request.insert("x-api-key", HeaderValue::from_static("foundation_api_fixture"));
+    request.insert("x-api-key", HeaderValue::from_static("tokencraft_api_fixture"));
     assert!(matches!(presented_key(&request), Err(ApiError::Unauthorized(_))));
 
-    let mut request = headers("x-api-key", "foundation_api_fixture");
-    request.append("x-api-key", HeaderValue::from_static("foundation_api_fixture"));
+    let mut request = headers("x-api-key", "tokencraft_api_fixture");
+    request.append("x-api-key", HeaderValue::from_static("tokencraft_api_fixture"));
     assert!(matches!(presented_key(&request), Err(ApiError::Unauthorized(_))));
   }
 }

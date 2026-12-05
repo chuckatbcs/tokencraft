@@ -13,9 +13,8 @@ pub struct ApiKeyItem {
   pub id: ApiKeyId,
   pub title: String,
   pub description: Option<String>,
-  /// Identifying prefix of the secret (`foundation_api_xxxxxx`) — the full secret is shown
-  /// only once, at creation.
-  #[schema(example = "foundation_api_a1b2c3")]
+  /// Identifying prefix of the secret, such as `tokencraft_api_a1b2c3` for newly issued keys.
+  #[schema(example = "tokencraft_api_a1b2c3")]
   pub key_prefix: String,
   /// Who minted it — resolve display info via `/v1/accounts/{id}/users`.
   #[schema(value_type = String, example = "user_01j9…")]

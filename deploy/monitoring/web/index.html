@@ -21,6 +21,7 @@
         <a href="#compute" aria-current="page"><span class="nav-mark" aria-hidden="true"></span>Compute</a>
         <a href="#queues"><span class="nav-mark" aria-hidden="true"></span>Queues</a>
         <a href="#requests"><span class="nav-mark" aria-hidden="true"></span>Requests</a>
+        <a href="#logs"><span class="nav-mark" aria-hidden="true"></span>Logs</a>
         <a href="#workflows"><span class="nav-mark" aria-hidden="true"></span>Workflows</a>
         <a href="#delivery"><span class="nav-mark" aria-hidden="true"></span>Delivery</a>
         <a href="#incidents"><span class="nav-mark" aria-hidden="true"></span>Incidents <span id="nav-incidents" class="nav-count" hidden></span></a>
@@ -159,6 +160,7 @@
               <div class="table" id="investigation-routing"></div>
               <div class="table" id="investigation-compute"></div>
               <div class="investigation-exports">
+                <button type="button" id="investigation-logs" class="primary">Explore logs</button>
                 <button type="button" id="investigation-export">Download redacted JSON</button>
                 <a id="investigation-trace" download hidden>Download OpenTelemetry trace</a>
               </div>
@@ -167,6 +169,53 @@
           <section class="panel" aria-labelledby="investigation-history-title">
             <div class="panel-heading"><h2 id="investigation-history-title">Investigation history</h2></div>
             <div class="table" id="investigation-history"></div>
+          </section>
+        </section>
+        <section id="logs" class="view" aria-label="Log explorer" hidden>
+          <section class="panel" aria-labelledby="log-search-title">
+            <div class="panel-heading"><h2 id="log-search-title">Search logs</h2></div>
+            <form id="log-form" autocomplete="off">
+              <div class="log-filters">
+                <label>Time range <select id="log-range"><option value="auto">Automatic</option><option value="1">Last hour</option>
+                  <option value="6">Last 6 hours</option><option value="24">Last 24 hours</option>
+                  <option value="168">Last 7 days</option><option value="custom">Custom (local time)</option></select></label>
+                <label class="log-custom" hidden>From <input type="datetime-local" id="log-from"></label>
+                <label class="log-custom" hidden>Through <input type="datetime-local" id="log-to"></label>
+                <label>Request ID <input id="log-request-id" placeholder="req_…" maxlength="30" spellcheck="false" pattern="req_[A-Za-z0-9]{26}"></label>
+                <label>Trace ID <input id="log-trace-id" maxlength="32" spellcheck="false" pattern="[0-9a-f]{32}"></label>
+                <label>Service <input id="log-service" list="log-services" maxlength="64" spellcheck="false"></label>
+                <label>Instance <input id="log-instance" list="log-instances" maxlength="64" spellcheck="false"></label>
+                <datalist id="log-services"></datalist><datalist id="log-instances"></datalist>
+                <label>Level <select id="log-level"><option value="">Any level</option><option>TRACE</option>
+                  <option>DEBUG</option><option>INFO</option><option>WARN</option><option>ERROR</option><option>FATAL</option></select></label>
+                <label>Event <input id="log-event" maxlength="96" spellcheck="false"></label>
+                <label>HTTP status at least <input type="number" id="log-min-status" min="100" max="599" step="1"></label>
+                <label>Message contains <input type="search" id="log-contains" maxlength="128"></label>
+                <label>Message excludes <input type="search" id="log-excludes" maxlength="128"></label>
+              </div>
+              <div class="log-actions">
+                <button type="submit" class="primary" id="log-search" disabled>Search</button>
+                <button type="button" id="log-clear">Clear filters</button>
+              </div>
+            </form>
+            <p id="log-status" class="caption" role="status"></p>
+            <p id="log-window" class="caption" hidden></p>
+            <ul id="log-coverage" class="log-coverage caption" hidden></ul>
+          </section>
+          <section id="log-timing-panel" class="panel" aria-labelledby="log-timing-title" hidden>
+            <div class="panel-heading"><h2 id="log-timing-title">Recorded request timing</h2></div>
+            <div class="table" id="log-timing"></div>
+          </section>
+          <section id="log-timeline-panel" class="panel" aria-labelledby="log-timeline-title" hidden>
+            <div class="panel-heading"><div><h2 id="log-timeline-title">Instance timeline</h2>
+              <p id="log-timeline-range" class="caption"></p></div></div>
+            <div class="log-timeline" id="log-timeline"></div>
+          </section>
+          <section class="panel" id="log-results" aria-labelledby="log-results-title" hidden>
+            <div class="panel-heading"><div><h2 id="log-results-title" tabindex="-1">Matching entries</h2>
+              <p id="log-match-count" class="caption"></p></div></div>
+            <div class="table" id="log-entries"></div>
+            <div class="log-actions"><button type="button" id="log-older" hidden>Load older entries</button></div>
           </section>
         </section>
         <section id="workflows" class="view" aria-label="Workflows" hidden>

@@ -5,6 +5,7 @@ use db_queries::account_audit_logs;
 use enums::{AuditEvent, MemberRole};
 use ids::AccountId;
 
+use crate::auth::ACCOUNT_API_KEY_PREFIX;
 use crate::authz::lock_account_role;
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::AuthContext;
@@ -28,7 +29,7 @@ pub struct CreateApiKeyArgs<'a> {
 }
 
 /// Mint an API key for the account (any member — auth.md §4, revised 2026-07-21). The secret
-/// is the canonical `foundation_api_…` form (api_overview.md); the stored prefix identifies
+/// starts with `tokencraft_api_`. The stored prefix identifies
 /// the key in lists without being able to authenticate. Audited in the insert's transaction.
 pub async fn create_api_key(
   pool: &db::PgPool,
@@ -40,10 +41,9 @@ pub async fn create_api_key(
   let secret = {
     use rand::Rng;
     let bytes: [u8; 32] = rand::thread_rng().gen();
-    format!("foundation_api_{}", hex::encode(bytes))
+    format!("{ACCOUNT_API_KEY_PREFIX}{}", hex::encode(bytes))
   };
-  // "foundation_api_" + 6 identifying chars.
-  let key_prefix = &secret[..("foundation_api_".len() + 6)];
+  let key_prefix = &secret[..(ACCOUNT_API_KEY_PREFIX.len() + 6)];
 
   let mut tx = pool.begin().await?;
   auth.lock_live_identity(&mut tx).await?;

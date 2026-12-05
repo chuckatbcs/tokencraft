@@ -82,7 +82,7 @@ Set explicit USD nanodollar rates in the gateway's billing units. Image offers u
 
 The prepared file includes each selected plugin's upstream model and supported capabilities. Supply the separate queue or chat binding named in the selection when deploying. Configure the OpenRouter plugin's model allowlist for the upstream model. The import command runs against local files and requires neither the database nor provider access.
 
-Use the plugin's binding example to add each selected alias to your queue or chat registry. Review the endpoints and the environment variable names used for credentials. If your console exposes **Pricing → ArtCraft catalog**, its **Plugin binding templates** can generate these files for the selected aliases. Check the merged files before starting the gateway. [Binding preflight](#check-catalog-bindings) · [Profile setup](setup.md#start-with-a-reviewed-catalog)
+Use the plugin's binding example to add each selected alias to your queue or chat registry. Review the endpoints and the environment variable names used for credentials. Check the merged files before starting the gateway. [Binding preflight](#check-catalog-bindings) · [Profile setup](setup.md#start-with-a-reviewed-catalog)
 
 Imported offers include an `artcraft_reference` with the original offer ID, catalog revision, and snapshot SHA-256. When import verifies a signature, it also records the publisher key's SHA-256. The native quote includes this record on the candidate, and the admitted request retains it even if the gateway catalog later changes. This identifies the source preset. The estimate uses your configured rate or a reviewed rate feed, whose source and validity window appear separately as `rate_evidence`.
 
@@ -230,7 +230,7 @@ Both fetch modes verify the signature with the supplied key. The pinned mode als
 
 CI rehearses this flow with a temporary publisher key and a loopback HTTPS registry. Run the same check from the repository root with `python3 -B scripts/smoke_reference_catalog.py target/debug/api-gateway`. It verifies plugin coverage, pinned access to an older release, and preset updates that preserve the operator's local offers, bindings, and prices.
 
-### Update the public pricing page
+### Update the reference snapshot
 
 Use the file at `catalog_path` in the checked release staging directory as the browser download. If you only have the bundle, recover the same bytes with the trusted publisher key and the immutable bundle path from `stage-reference`.
 
@@ -240,8 +240,6 @@ api-gateway catalog verify-reference --bundle "$IMMUTABLE_BUNDLE" \
 ```
 
 Use the verified JSON as the release's `catalog/artcraft-v1.json`. The console build serves that file byte for byte at `/catalog/artcraft-v1.json`. CI checks the catalog's plugin coverage and compares it with the console build's output. Publication checks reject extra catalog, offer, and billing fields. The signed bundle and the browser download share one revision and checksum. Use the gateway's quote API to compare active offers and rates for a specific workload.
-
-On **Pricing → ArtCraft catalog**, search by model, provider, modality, or offer ID. The price table shows up to 50 rows per page. Large offer lists in **Prepare offers** can be searched before you add a draft. The browser checks the same 4 MiB and 4,096-offer limits as the CLI and uses the full snapshot for the downloaded JSON and selection checksum.
 
 ## Apply a provider review bundle
 
@@ -439,22 +437,20 @@ Keep model capabilities and prices in the gateway catalog up to date. Each conne
 
 ### Refresh the ArtCraft model inventory
 
-The console's [ArtCraft models and pricing page](https://tokencraft-console.brandon-396.workers.dev/models/artcraft) publishes the
-inventory from ArtCraft's live image, video, audio, 3D mesh, and splat discovery
-routes. It shows the supplier's published rates and a separate ArtCraft estimate
-for a request at its default settings. Download the JSON for all observed rate
-tiers, the request settings used for each estimate, and the upstream sources.
+For operator review, generate a local inventory from ArtCraft's live image, video,
+audio, 3D mesh, and splat discovery routes. The JSON records observed supplier
+rate tiers, ArtCraft estimates, their request settings, and upstream sources.
 
 Review the fulfilling provider map in `catalog/artcraft-suppliers.json` against
 the pinned ArtCraft backend's generation dispatchers before changing it. Use
 Python 3.12 or newer from a TokenCraft checkout to refresh the snapshot.
 
 ```sh
-python3 -B scripts/refresh_artcraft_models.py --output frontend/public/catalog/artcraft-models.json
+python3 -B scripts/refresh_artcraft_models.py --output /tmp/artcraft-models.json
 ```
 
 The refresh reads public listings and sends estimation requests. It never
 submits generation jobs. A listing change requires a review of the provider map.
 A supplier rate may be unavailable or use a provider-specific billing unit.
-The published inventory has its own source revision and leaves gateway offers
-and approved quote rates under the control of the deployment catalog.
+The inventory records its source revision. The deployment catalog controls gateway
+offers and approved quote rates.

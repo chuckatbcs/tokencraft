@@ -99,7 +99,6 @@ export default function Catalog() {
         <Container className="pb-5 pt-6 sm:py-8">
           <div className="motion-safe:animate-fade-up">
             <h1 id="catalog-title" className="font-display text-4xl font-extrabold tracking-tight sm:text-5xl">Model catalog</h1>
-            <Link to="/models/artcraft" className="mt-3 inline-block text-sm text-brand underline">ArtCraft models and pricing</Link>
             <div className="mt-4 flex flex-wrap items-center gap-2.5 sm:mt-5 sm:gap-3">
               <div role="search" className="group relative w-full min-w-0 flex-1">
                 <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-muted group-focus-within:text-brand motion-safe:transition-colors" aria-hidden="true" />

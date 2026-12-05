@@ -1,3 +1,5 @@
+import { createLogExplorer, requestTimingRows } from "./logs.js";
+
 const el = (id) => document.getElementById(id);
 const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 const clock = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
@@ -26,7 +28,7 @@ let investigationRecord;
 
 const viewTitles = {
   compute: "Compute overview", queues: "Request queues", workflows: "Workflows",
-  delivery: "Delivery", incidents: "Incidents", requests: "Request investigation",
+  delivery: "Delivery", incidents: "Incidents", requests: "Request investigation", logs: "Log explorer",
 };
 const healthLabels = { up: "Healthy", degraded: "Degraded", down: "Down", unknown: "Unknown" };
 
@@ -88,6 +90,7 @@ function showView(fromNavigation = false) {
   if (activeView === "compute") { loadHistory(); void loadPreflight(); }
   else historyReload?.abort();
   if (activeView === "requests") loadInvestigationAudit();
+  logExplorer.setVisible(activeView === "logs");
   if (fromNavigation) {
     window.scrollTo(0, 0);
     el("page-title").focus({ preventScroll: true });
@@ -238,6 +241,7 @@ function display() {
   setOptions(el("scope"), [["", "Whole cell"], ...scopeNames.map(name => [name, name])], "");
   el("scope").disabled = !scopeNames.length;
   const scope = el("scope").value;
+  logExplorer.syncScope();
   el("page-context").textContent = cell + (scope ? " / " + scope : "");
   const observed = scope ? state.scopes[scope] : state;
   const sample = observed.sample;
@@ -462,9 +466,10 @@ function renderInvestigation(record) {
     ["Admitted offer", record.admitted_offer_id],
     ["Trace ID", record.trace_id ?? "Unavailable"],
   ]);
-  displayTable("investigation-timing", ["Stage", "Time"], Object.entries(record.timing)
+  const milestones = Object.entries(record.timing)
     .filter(([, observed]) => observed != null)
-    .map(([stage, observed]) => [text(stage.replace(/_at$/, "")), time(observed)]), "No recorded timing.");
+    .map(([stage, observed]) => ({ label: text(stage.replace(/_at$/, "")), at: Math.round(observed * 1000) }));
+  displayTable("investigation-timing", ["Stage", "Time", "Since admission"], requestTimingRows(milestones), "No recorded timing.");
   displayTable("investigation-routing", ["Route retry", "Next offer", "Time"], record.routing.map(retry => [
     retry.offer_id ?? "—", retry.next_offer_id ?? "—", retry.at ?? "—",
   ]), "No route retries recorded.");
@@ -734,6 +739,12 @@ el("scope").addEventListener("change", () => {
   loadInvestigationAudit();
 });
 el("investigation-form").addEventListener("submit", investigate);
+const logExplorer = createLogExplorer({ el, node, displayTable, scope: investigationScope });
+el("investigation-logs").addEventListener("click", () => {
+  if (!investigationRecord) return;
+  logExplorer.pivot(investigationRecord);
+  location.hash = "logs";
+});
 el("investigation-export").addEventListener("click", () => {
   if (!investigationRecord) return;
   const body = new Blob([JSON.stringify(investigationRecord, null, 2)], { type: "application/json" });

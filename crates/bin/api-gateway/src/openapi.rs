@@ -152,7 +152,7 @@ impl Modify for NativeContract {
 }
 
 /// Registers the `session_cookie` scheme referenced by `security(("session_cookie" = []))`
-/// and the `api_key` scheme (`Authorization: Bearer foundation_api_…`, api_overview.md §auth).
+/// and the `api_key` scheme (`Authorization: Bearer tokencraft_api_…`).
 struct SessionCookieSecurity;
 
 impl Modify for SessionCookieSecurity {
@@ -171,9 +171,9 @@ impl Modify for SessionCookieSecurity {
         utoipa::openapi::security::HttpBuilder::new()
           .scheme(utoipa::openapi::security::HttpAuthScheme::Bearer)
           .description(Some(
-            "Account-scoped API key (`foundation_api_…`) — canonical form `Authorization: Bearer`; \
-             `X-API-Key`, `Authorization: Key`, bare `Authorization`, and Basic (key as username) \
-             are also accepted.",
+            "Send an account API key as `Authorization: Bearer`. The gateway also accepts \
+             `X-API-Key`, `Authorization: Key`, bare `Authorization`, and Basic auth with the key \
+             as the username. New keys start with `tokencraft_api_`. Existing `foundation_api_` keys remain valid.",
           ))
           .build(),
       ),

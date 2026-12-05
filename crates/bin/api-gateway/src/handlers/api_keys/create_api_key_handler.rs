@@ -30,8 +30,8 @@ pub struct CreateApiKeyBody {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CreateApiKeyResponse {
   pub api_key: ApiKeyItem,
-  /// The full secret (`foundation_api_…`) — shown ONCE, never retrievable again.
-  #[schema(example = "foundation_api_a1b2c3…")]
+  /// The full secret (`tokencraft_api_…`) is shown only at creation.
+  #[schema(example = "tokencraft_api_a1b2c3…")]
   pub secret: String,
 }
 

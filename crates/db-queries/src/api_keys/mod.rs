@@ -30,8 +30,7 @@ pub struct ApiKey {
   pub created_by_user_id: UserId,
   pub title: String,
   pub description: Option<String>,
-  /// Display prefix of the secret (`foundation_api_xxxxx`) — enough to identify, useless to
-  /// authenticate.
+  /// Display prefix of the secret. Contains the issuance prefix and six identifying characters.
   pub key_prefix: String,
   pub created_at: DateTime<Utc>,
   pub last_used_at: Option<DateTime<Utc>>,

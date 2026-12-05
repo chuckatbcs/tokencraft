@@ -25,7 +25,7 @@ cargo run --locked -p api_gateway --bin api-gateway
 
 The default process runs the API and workers together. Set `TOKENCRAFT_PROCESS_ROLE=api` or `TOKENCRAFT_PROCESS_ROLE=worker` to run them separately. Both roles need the same database, persistent payload key, catalog, and bindings. Use shared artifact storage when those roles run on separate machines. Check `/ready` and the catalog model list after deploying. Configure [event archives](event-archives.md) for verified filesystem or S3-compatible retention.
 
-Each worker process advances up to two workflow runs at a time and processes deadlines and retention cleanup independently. PostgreSQL leases and admission limits continue to apply across all replicas.
+Workflows uses the existing persistent payload key by default. Each worker process advances up to two workflow runs at a time and processes deadlines and retention cleanup independently. PostgreSQL leases and admission limits continue to apply across all replicas. [Workflow setup](workflows.md#enable-workflows)
 
 A single deployment can use direct ingress and omit the cell ID. Chat compute pools then use `dev-cell`.
 
@@ -134,8 +134,7 @@ Verify the binding with the [catalog preflight](provider-connectors.md#check-cat
 
 ### Enable ArtCraft inference presets
 
-The public **ArtCraft models and pricing** page ships with the hosted console.
-To also enable generation for the reviewed [fal and Kinovi presets](../deploy/cloudflare/artcraft-inference.json),
+To enable generation for the reviewed [fal and Kinovi presets](../deploy/cloudflare/artcraft-inference.json),
 set the encrypted Worker secret `TOKENCRAFT_PROVIDER_CREDENTIAL_KEY` to an independently
 generated 32-byte hex value and retain it for the life of the credential vault.
 Select **artcraft inference** when dispatching **Cloudflare production** or set
@@ -143,7 +142,7 @@ Select **artcraft inference** when dispatching **Cloudflare production** or set
 presets use the customer's provider key and the provider bills that account.
 The **fal pilot** option independently controls the existing managed offer.
 
-Start by checking the hosted inventory, readiness, and available offer IDs.
+Start by checking gateway readiness and the offer IDs at `GET /v1/catalog/offers`.
 In a test account, use **Settings → Connected providers** with a dedicated
 provider test key, then quote and submit a preset in Playground. Check the
 receipt, result and funding record. Keep the same bindings and credential key
@@ -156,7 +155,9 @@ Save the confidential Keycloak client secret for `craft-tokencraft` as the Worke
 
 Apply migration 150 and the runtime grants before deploying this release. The previous gateway at schema 149 can still start after the migration. The new gateway reads and consumes temporary OIDC flows in PostgreSQL and issues the same locally revocable TokenCraft sessions as its other sign-in methods.
 
-The hosted console offers Google and ArtCraft ID on **Sign in**. **Create an account** offers Google signup or opens Keycloak’s email registration form. Keycloak must have the Google identity provider enabled and allow registration. TokenCraft creates a personal workspace for a new, verified ArtCraft identity. If the identity’s email matches an unlinked TokenCraft account, the console shows the recovery form for that account. Sign in using the existing account credentials and choose **User settings → Connected sign-in methods → ArtCraft ID**. The gateway resolves the identity using the issuer and subject and checks the existing TokenCraft session before linking.
+The hosted console opens the shared ArtCraft ID screen for sign-in and onboarding, then returns users to the TokenCraft page they requested. Keycloak can reuse an existing ArtCraft ID session and shows the available providers and **Register** when sign-in is required. Enable the intended identity providers and registration in Keycloak. After a failed or cancelled handoff, the console offers a fresh sign-in, registration, and the original TokenCraft sign-in.
+
+TokenCraft creates a personal workspace for a new, verified ArtCraft identity. If the identity’s email matches an unlinked TokenCraft account, the console opens the sign-in form for that account. Existing TokenCraft users can also open `/login?method=tokencraft` directly. Sign in with the existing account credentials and choose **User settings → Connected sign-in methods → ArtCraft ID**. The gateway resolves the identity using the issuer and subject and checks the existing TokenCraft session before linking.
 
 For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` on the gateway and register `APP_BASE_URL` plus `/v1/auth/craft/callback` in Keycloak. Leaving all three settings unset disables the option.
 

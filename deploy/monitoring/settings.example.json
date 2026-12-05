@@ -2,6 +2,7 @@
   "version": 1,
   "interval_seconds": 30,
   "retention_days": 7,
+  "logs": [],
   "alerts": {
     "consecutive_samples": 3,
     "queue_seconds": 60,

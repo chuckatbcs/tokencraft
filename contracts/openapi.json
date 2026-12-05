@@ -10169,8 +10169,8 @@
           },
           "key_prefix": {
             "type": "string",
-            "description": "Identifying prefix of the secret (`foundation_api_xxxxxx`) — the full secret is shown\nonly once, at creation.",
-            "example": "foundation_api_a1b2c3"
+            "description": "Identifying prefix of the secret, such as `tokencraft_api_a1b2c3` for newly issued keys.",
+            "example": "tokencraft_api_a1b2c3"
           },
           "last_used_at": {
             "type": [
@@ -12385,8 +12385,8 @@
           },
           "secret": {
             "type": "string",
-            "description": "The full secret (`foundation_api_…`) — shown ONCE, never retrievable again.",
-            "example": "foundation_api_a1b2c3…"
+            "description": "The full secret (`tokencraft_api_…`) is shown only at creation.",
+            "example": "tokencraft_api_a1b2c3…"
           }
         }
       },
@@ -20289,7 +20289,7 @@
       "api_key": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Account-scoped API key (`foundation_api_…`) — canonical form `Authorization: Bearer`; `X-API-Key`, `Authorization: Key`, bare `Authorization`, and Basic (key as username) are also accepted."
+        "description": "Send an account API key as `Authorization: Bearer`. The gateway also accepts `X-API-Key`, `Authorization: Key`, bare `Authorization`, and Basic auth with the key as the username. New keys start with `tokencraft_api_`. Existing `foundation_api_` keys remain valid."
       },
       "connector_completion_token": {
         "type": "http",

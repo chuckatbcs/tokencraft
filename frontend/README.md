@@ -15,7 +15,7 @@ Open `http://localhost:3000`. The default gateway is `http://localhost:4000`. Se
 
 Set `VITE_TOKENCRAFT_PACKAGED=true` for a native launcher build, `VITE_TOKENCRAFT_FIXTURES=true` to use fixture data, or `VITE_TOKENCRAFT_LEGAL_DRAFTS=true` to review the draft policies.
 
-Run the browser tests against the production console build. The tests use fixture gateway responses to exercise request history and workspace navigation.
+Run the browser tests against the production console build. The tests use fixture responses for sign-in, requests, and workspace navigation.
 
 ```sh
 npm run build

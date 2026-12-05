@@ -52,10 +52,10 @@ MEDIA_FILES = (
 )
 OPERATIONS = "deploy/monitoring"
 OPERATIONS_FILES = (
-    "README.md", "autoscaling_snapshot.py", "history.py", "install.sql", "monitor.py",
+    "README.md", "autoscaling_snapshot.py", "history.py", "install.sql", "log_explorer.py", "monitor.py",
     "plugin_traffic.py", "preflight.py", "prometheus.example.yml", "settings.compute.example.json",
     "settings.example.json", "sources.py", "tokencraft-monitor.rules.yml",
-    "tokencraft-monitor.service", "web/console.css", "web/console.js", "web/index.html",
+    "tokencraft-monitor.service", "web/console.css", "web/console.js", "web/index.html", "web/logs.js",
     "web/tokencraft-mark.svg",
 )
 SUPPORT_FILES = (

@@ -233,22 +233,6 @@ export function buildDocs({ baseUrl, demo, keyPath, sourceRevision, preview = fa
       ],
     },
     {
-      id: "provider-catalog", title: "Provider catalog endpoint", group: "Reference", topics: [
-        {
-          id: "artcraft-reference-catalog", title: "Read the ArtCraft reference catalog",
-          paragraphs: [
-            "The ArtCraft reference catalog is a versioned JSON endpoint for supported provider plugins, model capabilities, and supplier billing terms.",
-            "For a self-hosted gateway, import the presets you want with your own plugin bindings and routing rates. Add custom models directly to your gateway catalog.",
-          ],
-          keywords: ["supplier rates", "list prices", "provider plugins", "self-hosted catalog", "custom models"],
-          links: [
-            { label: "Open catalog JSON", href: "/catalog/artcraft-v1.json", external: true },
-            { label: "Curate a self-hosted catalog", href: "https://github.com/storytold/tokencraft/blob/main/docs/provider-connectors.md#prepare-offers-from-the-artcraft-catalog", external: true },
-          ],
-        },
-      ],
-    },
-    {
       id: "optional-estimates", title: "Optional cost inspection", group: "Advanced", topics: [
         { id: "legacy-cost-endpoints", title: "Estimate operations", paragraphs: [
           "Public quotes estimate the active public catalog. Scoped quotes apply the caller’s project policy and carry an expiry. A media dry run quotes that primitive using its own request fields.",

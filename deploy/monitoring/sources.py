@@ -187,7 +187,7 @@ def profile_targets(directory, cell_id, providers, profile):
 def load_config(path):
     path = Path(path)
     data = json.loads(path.read_bytes())
-    fields(data, {"version", "cells", "targets"}, {"interval_seconds", "retention_days", "alerts", "preflight"})
+    fields(data, {"version", "cells", "targets"}, {"interval_seconds", "retention_days", "alerts", "preflight", "logs"})
     require_int(data["version"], "version", 1, 1)
     interval = require_int(data.get("interval_seconds", 30), "interval_seconds", 15, 300)
     retention = require_int(data.get("retention_days", 7), "retention_days", 1, 30)
@@ -300,7 +300,7 @@ def load_config(path):
         if not compute or compute["kind"] != "compute" or compute["cell"] != gpu["cell"]:
             raise ValueError("GPU exporter must belong to a compute target in its cell")
     return {"cells": cells, "targets": targets, "interval_seconds": interval, "retention_days": retention,
-            "alerts": policy, "preflight": data.get("preflight")}
+            "alerts": policy, "preflight": data.get("preflight"), "logs": data.get("logs", [])}
 
 
 class NoRedirect(HTTPRedirectHandler):

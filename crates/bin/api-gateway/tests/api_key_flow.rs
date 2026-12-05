@@ -72,12 +72,14 @@ async fn any_member_can_mint_list_and_delete_keys_with_one_time_secret() {
 
   // The secret is canonical-form, shown here and only here; the stored prefix identifies it.
   let secret = created["secret"].as_str().unwrap();
-  assert!(secret.starts_with("foundation_api_"), "canonical form (api_overview.md): {secret}");
-  assert_eq!(secret.len(), "foundation_api_".len() + 64); // 32 random bytes, hex
+  let prefix = "tokencraft_api_";
+  let suffix = secret.strip_prefix(prefix).expect("new account key uses the TokenCraft prefix");
+  assert_eq!(suffix.len(), 64); // 32 random bytes, hex
+  assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
   let item = &created["api_key"];
   assert_eq!(item["title"], "Render farm"); // trimmed
   assert_eq!(item["description"], "workers pull jobs with this");
-  assert_eq!(item["key_prefix"], secret[..("foundation_api_".len() + 6)]);
+  assert_eq!(item["key_prefix"], secret[..(prefix.len() + 6)]);
   assert_eq!(item["last_used_at"], Value::Null);
   let key_id = item["id"].as_str().unwrap().to_string();
 

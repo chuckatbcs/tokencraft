@@ -22,6 +22,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from history import HISTORY_FIELDS, History
+import log_explorer
 import plugin_traffic
 import preflight
 from sources import (BINDING_KINDS, DRAIN_COUNTS, ID, QUEUE_SAMPLE_LIMIT, REQUEST_ID, READ_CAPACITY_COUNTERS,
@@ -32,6 +33,7 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/console.js": ("console.js", "text/javascript; charset=utf-8"),
     "/console.css": ("console.css", "text/css; charset=utf-8"),
+    "/logs.js": ("logs.js", "text/javascript; charset=utf-8"),
     "/tokencraft-mark.svg": ("tokencraft-mark.svg", "image/svg+xml"),
 }
 
@@ -289,7 +291,7 @@ def investigation_trace(record):
 
 
 class Console(ThreadingHTTPServer):
-    def __init__(self, address, password, history, interval, cells, psql, preflight_runner=None):
+    def __init__(self, address, password, history, interval, cells, psql, preflight_runner=None, logs=None):
         self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
         self.auth = b"Basic " + base64.b64encode(("operator:" + password).encode())
         self.history = history
@@ -298,6 +300,8 @@ class Console(ThreadingHTTPServer):
         self.psql = psql
         self.preflight = preflight_runner
         self.slots = threading.BoundedSemaphore(16)
+        self.log_slots = threading.BoundedSemaphore(2)
+        self.logs = logs or {}
         self.assets = {path: (Path(__file__).parent.joinpath("web", name).read_bytes(), mime)
                        for path, (name, mime) in ASSETS.items()}
         super().__init__(address, Handler)
@@ -374,6 +378,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.history(url.query)
             if url.path == "/api/investigations":
                 return self.investigations(url.query)
+            if url.path == "/api/logs":
+                return self.logs(url.query)
             if url.path.startswith("/api/requests/"):
                 target = url.path.removeprefix("/api/requests/")
                 otlp = target.endswith("/otlp")
@@ -472,6 +478,38 @@ class Handler(BaseHTTPRequestHandler):
         self.server.history.record_request_investigation(int(time.time()), cell_name, scope_name, request_id, outcome)
         return self.json_reply(outcome, body)
 
+    def logs(self, query):
+        filters = log_explorer.parse_query(query)
+        cell_name, scope = filters["cell"], filters["scope"]
+        cell = self.server.cells.get(cell_name)
+        if cell is None or (scope and scope not in cell["scopes"]):
+            return self.json_reply(404, {"error": "unknown_log_scope"})
+        if scope and not filters["request_id"]:
+            return self.json_reply(400, {"error": "log_scope_requires_request"})
+        slots = self.server.log_slots
+        if not slots.acquire(blocking=False):
+            return self.json_reply(503, {"error": "log_search_busy"})
+        try:
+            record = None
+            coverage = "not_requested"
+            request_id = filters["request_id"]
+            if request_id:
+                coverage = "unavailable"
+                if cell["pg_service"]:
+                    try:
+                        record = inspect_request(self.server.psql, cell, cell["scopes"].get(scope, {}), request_id)
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        if scope:
+                            return self.json_reply(503, {"error": "log_request_lookup_unavailable"})
+                    else:
+                        coverage = "found" if record else "not_found"
+                if scope and record is None:
+                    return self.json_reply(404, {"error": "log_request_not_found"})
+            result = log_explorer.search(self.server.logs.get(cell_name, ()), filters, record)
+            return self.json_reply(200, {**result, "request_lookup": coverage})
+        finally:
+            slots.release()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -484,6 +522,7 @@ def main():
     try:
         config = load_config(args.config)
         preflight_settings = preflight.load_settings(args.config.parent, config["preflight"], config["cells"])
+        logs = log_explorer.load_sources(args.config.parent, config["logs"], config["cells"])
         if args.check_config:
             print("Monitoring configuration is valid")
             return
@@ -503,7 +542,7 @@ def main():
         interval = config["interval_seconds"]
         runner = preflight.Runner(preflight_settings, args.state_dir) if preflight_settings else None
         try:
-            server = Console((args.host, args.port), password, history, interval, config["cells"], psql, runner)
+            server = Console((args.host, args.port), password, history, interval, config["cells"], psql, runner, logs)
         except Exception:
             if runner:
                 runner.close()
