@@ -433,6 +433,192 @@ def verify_paid_chat_fallback(gateway, directory, settings, session, account, pr
             print("PASS an approved alternate recovered its receipt and reservation after a qualifying rate and unrelated catalog change")
 
 
+def verify_compatible_chat_provider_routing(gateway, directory, settings, session, account, project):
+    port, worker_port = int(settings["API_GATEWAY_PORT"]), loopback_port()
+    with ExitStack() as stack:
+        profile, servers = stack.enter_context(compute_profile(directory))
+        model = "fixture-partner"
+        primary, alternate = servers["partner"], servers["standby"]
+        primary.throttled = True
+        catalog_path, bindings_path = Path(profile["catalog"]), Path(profile["bindings"])
+        catalog, bindings = json.loads(catalog_path.read_text()), json.loads(bindings_path.read_text())
+        for offer in catalog["offers"]:
+            if offer["id"] in ("fixture-chat", model):
+                offer["model"] = model
+                paid = offer["id"] == model
+                rate = 10_000_000 if paid else 5_000_000
+                offer["pricing"].update(usd_nanos_per_1000_input_tokens=rate, usd_nanos_per_1000_output_tokens=rate)
+                offer["data_handling"] = {"retention_seconds": 60 if paid else 0}
+        for binding in bindings["bindings"]:
+            if binding["name"] == "fixture-chat":
+                binding["targets"] = [target for target in binding["targets"] if target["id"] == "standby"]
+        catalog_path.write_text(json.dumps(catalog))
+        bindings_path.write_text(json.dumps(bindings))
+        settings = dict(settings, TOKENCRAFT_CORE_CATALOG=str(catalog_path), TOKENCRAFT_LOCAL_CHAT_BINDINGS=str(bindings_path))
+        worker = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
+        stack.enter_context(service("provider-controls-api", [gateway], directory, settings, lambda: ready(port)))
+        stack.enter_context(service("provider-controls-worker", [gateway], directory, worker, lambda: ready(worker_port)))
+        principal, _ = call(port, f"/v1/projects/{project}/service-principals?account_id={account}", 201,
+                            method="POST", headers=session,
+                            body={"name": "Chat routing fixture", "scopes": ["requests:submit", "requests:read"]})
+        auth = {"Authorization": f"Bearer {principal['token']}"}
+        chat = {"model": model, "max_completion_tokens": 16, "messages": [{"role": "user", "content": "Routing fixture"}]}
+
+        def execute(key, payload, expected=200, *, path="/v1/chat/completions", headers=None):
+            return call(port, path, expected, method="POST", body=payload, timeout=15,
+                        headers={**auth, "Idempotency-Key": key, **(headers or {})})
+
+        route = {"only": ["self_hosted", "openrouter"], "order": ["openrouter", "self_hosted"]}
+        completed, headers = execute("compatible-route-fallback", {**chat, "provider": route})
+        assert completed["choices"][0]["message"]["content"] == "standby"
+        assert (primary.requests, alternate.requests) == (1, 1)
+        receipt, _ = call(port, headers["Location"], 200, headers=auth)
+        assert receipt["quote"]["selected_offer_id"] == model
+        assert receipt["quote"]["input"]["fallback_offer_ids"] == ["fixture-chat"]
+        assert receipt["quote"]["fallback_max_estimated_usd_nanos"] > 0
+        assert receipt["quote"]["provider_routing"]["allow_fallbacks"] is True
+        trace, _ = call(port, headers["Location"] + "/trace", 200, headers=auth)
+        assert [(attempt["offer_id"], attempt["state"]) for attempt in trace["provider_path"]["attempts"]] == [
+            (model, "failed"), ("fixture-chat", "succeeded"),
+        ]
+        reordered = {**route, "only": list(reversed(route["only"])), "allow_fallbacks": True}
+        replay, _ = execute("compatible-route-fallback", {**chat, "provider": reordered})
+        assert replay["id"] == completed["id"]
+        execute("compatible-route-fallback", {**chat, "provider": {**route, "allow_fallbacks": False}}, 409)
+        assert (primary.requests, alternate.requests) == (1, 1)
+
+        no_fallback = {"order": ["openrouter"], "allow_fallbacks": False}
+        failed, stopped = execute("compatible-route-strict", {**chat, "provider": no_fallback}, 502)
+        assert failed["error"]["code"] == "provider_failed"
+        failed_receipt, _ = call(port, stopped["Location"], 200, headers=auth)
+        assert "fallback_offer_ids" not in failed_receipt["quote"]["input"]
+        preview, _ = call(port, stopped["Location"] + "/route-preview", 200, method="POST", headers=auth,
+                          body={"preferred_providers": ["self_hosted"]})
+        assert preview["current"]["selected_offer_id"] == model
+        assert (primary.requests, alternate.requests) == (2, 1)
+
+        response, _ = execute("compatible-route-zdr", {"model": model, "input": "Routing fixture",
+                                                        "provider": {**route, "zdr": True}}, path="/v1/responses")
+        assert response["output"][0]["content"][0]["text"] == "standby"
+        execute("compatible-route-headers", {**chat, "provider": route}, 400, headers={"X-TokenCraft-Provider": "self_hosted"})
+        execute("compatible-route-ignored", {**chat, "provider": {"ignore": ["openrouter"], "sort": "price"}})
+        assert (primary.requests, alternate.requests) == (2, 3)
+
+        policy = f"/v1/routing-policy?account_id={account}&project_id={project}"
+        current, _ = call(port, policy, 200, headers=session)
+        call(port, policy, 200, method="PUT", headers=session,
+             body={"expected_revision": current["revision"], "policy": {"allowed_providers": ["self_hosted"]}})
+        execute("compatible-route-policy", {**chat, "provider": {"only": ["openrouter"]}}, 400)
+        assert (primary.requests, alternate.requests) == (2, 3)
+        print("PASS compatible provider controls constrained routing, fallback, receipt replay, preview, and policy")
+
+
+class ModelFallbackChat(ComputeFixture):
+    def do_POST(self):
+        assert self.path == "/v1/chat/completions"
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        model = request["model"]
+        self.server.model_requests.append(model)
+        partial = request["messages"][0]["content"] == "Interrupt the original stream"
+        if model == "partner-chat" and not partial:
+            return self.json_reply(429, {"error": {"message": "fixture model capacity busy"}})
+        text = "partial" if partial else "backup response"
+        if request["stream"]:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            def frame(delta, finish=None):
+                data = {"id": "model-chain-fixture", "model": model,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
+            frame({"content": text})
+            if not partial:
+                frame({}, "stop")
+                self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        self.json_reply(200, {"id": "model-chain-fixture", "model": model,
+                             "choices": [{"index": 0, "finish_reason": "stop", "message": {"content": text}}],
+                             "usage": {"prompt_tokens": 4, "completion_tokens": 2}})
+
+
+def verify_compatible_chat_model_fallback(gateway, directory, settings, session, account, project):
+    port, worker_port = int(settings["API_GATEWAY_PORT"]), loopback_port()
+    primary, shared, separate = "fixture-partner", "fixture-shared", "fixture-chat"
+    with ExitStack() as stack:
+        profile, servers = stack.enter_context(compute_profile(directory))
+        supplier = servers["partner"]
+        supplier.RequestHandlerClass = ModelFallbackChat
+        supplier.model_requests = []
+        catalog_path = Path(profile["catalog"])
+        catalog = json.loads(catalog_path.read_text())
+        source = next(offer for offer in catalog["offers"] if offer["id"] == primary)
+        source["pricing"].update(usd_nanos_per_1000_input_tokens=5_000_000, usd_nanos_per_1000_output_tokens=5_000_000)
+        catalog["offers"].append(dict(source, id=shared, model=shared, upstream_model="backup-chat",
+                                      pricing=dict(source["pricing"], usd_nanos_per_1000_input_tokens=10_000_000,
+                                                   usd_nanos_per_1000_output_tokens=10_000_000)))
+        catalog_path.write_text(json.dumps(catalog))
+        settings = dict(settings, TOKENCRAFT_CORE_CATALOG=str(catalog_path), TOKENCRAFT_LOCAL_CHAT_BINDINGS=profile["bindings"])
+        worker = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
+        stack.enter_context(service("model-chain-api", [gateway], directory, settings, lambda: ready(port)))
+        stack.enter_context(service("model-chain-worker", [gateway], directory, worker, lambda: ready(worker_port)))
+        principal, _ = call(port, f"/v1/projects/{project}/service-principals?account_id={account}", 201,
+                            method="POST", headers=session,
+                            body={"name": "Chat model fallback fixture", "scopes": ["requests:submit", "requests:read"]})
+        auth = {"Authorization": f"Bearer {principal['token']}"}
+        fallback = {"models": [primary, shared, separate], "max_completion_tokens": 16,
+                    "messages": [{"role": "user", "content": "Model fallback fixture"}]}
+
+        def execute(key, body, expected=200, *, path="/v1/chat/completions"):
+            return call(port, path, expected, method="POST", body=body, timeout=15,
+                        headers={**auth, "Idempotency-Key": key})
+
+        def stream_events(key, body, *, path="/v1/chat/completions"):
+            data, response = execute(key, {**body, "stream": True}, path=path)
+            events = [json.loads(line[6:]) for line in data.splitlines() if line.startswith(b"data: {")]
+            return events, response, data
+
+        completion, headers = execute("model-chain-buffered", fallback)
+        assert completion["model"] == shared and completion["choices"][0]["message"]["content"] == "backup response"
+        assert supplier.model_requests == ["partner-chat", "backup-chat"]
+        receipt, _ = call(port, headers["Location"], 200, headers=auth)
+        assert receipt["quote"]["model_order"] == fallback["models"]
+        assert receipt["quote"]["input"]["model"] == primary and receipt["active_model"] == shared
+        assert receipt["quote"]["input"]["fallback_offer_ids"] == [shared, separate]
+        assert receipt["quote"]["fallback_max_estimated_usd_nanos"] == receipt["active_estimated_usd_nanos"]
+        listing, _ = call(port, f"/v1/model-requests?model={shared}&exact_model=true", 200, headers=auth)
+        assert [(row["id"], row["model"]) for row in listing["requests"]] == [(completion["id"], shared)]
+        trace, _ = call(port, headers["Location"] + "/trace", 200, headers=auth)
+        assert [(entry["catalog_model"], entry["state"]) for entry in trace["provider_path"]["attempts"]] == [
+            (primary, "failed"), (shared, "succeeded"),
+        ]
+        assert execute("model-chain-buffered", fallback)[0]["id"] == completion["id"]
+        execute("model-chain-buffered", {**fallback, "models": [primary, separate, shared]}, 409)
+        assert supplier.model_requests == ["partner-chat", "backup-chat"]
+
+        selected = execute("model-chain-admission-skip", {**fallback, "models": ["fixture-unknown-model", shared]})[0]
+        assert selected["model"] == shared and supplier.model_requests[-1] == "backup-chat"
+        chat_frames, _, chat_text = stream_events("model-chain-chat-stream", fallback)
+        assert b"[DONE]" in chat_text and chat_frames and all(frame["model"] == shared for frame in chat_frames)
+        responses_frames, _, _ = stream_events("model-chain-responses-stream",
+                                               {"models": fallback["models"], "input": "Model fallback fixture"},
+                                               path="/v1/responses")
+        assert responses_frames[0]["type"] == "response.created" and responses_frames[-1]["type"] == "response.completed"
+        assert responses_frames[0]["response"]["model"] == responses_frames[-1]["response"]["model"] == shared
+
+        blocked = {**fallback, "models": [primary, separate], "provider": {"only": ["openrouter"]}}
+        execute("model-chain-provider-restricted", blocked, 502)
+        assert servers["standby"].requests == servers["primary"].requests == 0
+        before = supplier.model_requests.count("backup-chat")
+        interrupted = {**fallback, "messages": [{"role": "user", "content": "Interrupt the original stream"}]}
+        events, partial_headers, _ = stream_events("model-chain-partial", interrupted)
+        assert [event["model"] for event in events if "model" in event] == [primary, primary]
+        assert events[-1]["error"]["code"] == "provider_outcome_unconfirmed"
+        unsettled, _ = call(port, partial_headers["Location"], 200, headers=auth)
+        assert unsettled["status"] == "awaiting_reconciliation" and supplier.model_requests.count("backup-chat") == before
+        print("PASS model chains returned the served alias and preserved one receipt across safe fallback, replay, and partial output")
+
+
 def verify_provider_lock_contention(gateway, directory, settings, session, account, project, *, lane):
     port, worker_port = int(settings["API_GATEWAY_PORT"]), loopback_port()
     psql, pg_env, query = database_fixture(directory, settings)
@@ -1116,6 +1302,12 @@ def main():
         with TemporaryDirectory(prefix="tokencraft-paid-chat-fallback-") as directory:
             rehearse(args.gateway.resolve(strict=True), args.admin.resolve(strict=True), Path(directory),
                      verification=partial(verify_paid_chat_fallback, repoint=repoint))
+    with TemporaryDirectory(prefix="tokencraft-compatible-chat-routing-") as directory:
+        rehearse(args.gateway.resolve(strict=True), args.admin.resolve(strict=True), Path(directory),
+                 verification=verify_compatible_chat_provider_routing)
+    with TemporaryDirectory(prefix="tokencraft-compatible-model-fallback-") as directory:
+        rehearse(args.gateway.resolve(strict=True), args.admin.resolve(strict=True), Path(directory),
+                 verification=verify_compatible_chat_model_fallback)
 
 
 if __name__ == "__main__":

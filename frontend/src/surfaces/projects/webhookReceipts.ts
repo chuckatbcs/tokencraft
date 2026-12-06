@@ -8,6 +8,8 @@ export type WebhookCreationInput = {
   destination_id: string;
   client_ref: string | null;
   workflow_app_id?: string;
+  format?: "otlp" | "budget" | "catalog";
+  sampling_basis_points?: number;
 };
 export type WebhookCreation = TabReceipt & { input: WebhookCreationInput };
 
@@ -47,8 +49,30 @@ export function stageWebhookRotation(storageKey: string, currentVersion: number)
   return storeTabReceipt(storageKey, { key: crypto.randomUUID(), expectedVersion: currentVersion, stagedAt: Date.now() });
 }
 
+export function webhookTestStorageKey(actor: string, account: string, project: string, subscription: string) {
+  return `tokencraft:webhook-test:${actor}:${account}:${project}:${subscription}`;
+}
+
+export function pendingWebhookTest(storageKey: string) {
+  return pendingVersionedReceipt(storageKey, undefined, 1);
+}
+
+export function stageWebhookTest(storageKey: string, expectedVersion: number) {
+  return pendingWebhookTest(storageKey)
+    ?? storeTabReceipt(storageKey, { key: crypto.randomUUID(), expectedVersion, stagedAt: Date.now() });
+}
+
 export function creationStorageKey(actor: string, account: string, project: string) {
   return `tokencraft:webhook-creation:${actor}:${account}:${project}`;
+}
+
+function creationIntent(input: WebhookCreationInput): WebhookCreationInput {
+  return {
+    name: input.name, destination_id: input.destination_id, client_ref: input.client_ref,
+    ...(input.workflow_app_id !== undefined && { workflow_app_id: input.workflow_app_id }),
+    ...(input.format !== undefined && { format: input.format }),
+    ...(input.sampling_basis_points !== undefined && { sampling_basis_points: input.sampling_basis_points }),
+  };
 }
 
 export function pendingWebhookCreation(storageKey: string): WebhookCreation | undefined {
@@ -57,17 +81,22 @@ export function pendingWebhookCreation(storageKey: string): WebhookCreation | un
   if (!receipt || !input || typeof input.name !== "string" || !input.name || input.name.length > 80
       || typeof input.destination_id !== "string" || !input.destination_id || input.destination_id.length > 64
       || (input.client_ref !== null && (typeof input.client_ref !== "string" || input.client_ref.length > 64))
+      || (input.format !== undefined && ((input.format !== "otlp" && input.format !== "budget" && input.format !== "catalog")
+        || input.workflow_app_id !== undefined))
+      || (input.format === "catalog" && input.client_ref !== null)
+      || (input.sampling_basis_points !== undefined && (input.format !== "otlp"
+        || !Number.isInteger(input.sampling_basis_points) || input.sampling_basis_points < 0 || input.sampling_basis_points > 10_000))
       || (input.workflow_app_id !== undefined && (typeof input.workflow_app_id !== "string" || input.workflow_app_id.length > 64))) {
     return undefined;
   }
-  return { key: receipt.key, stagedAt: receipt.stagedAt, input: {
-    name: input.name, destination_id: input.destination_id, client_ref: input.client_ref, workflow_app_id: input.workflow_app_id,
-  } };
+  return { key: receipt.key, stagedAt: receipt.stagedAt, input: creationIntent({
+    ...input, name: input.name, destination_id: input.destination_id, client_ref: input.client_ref,
+  }) };
 }
 
 export function stageWebhookCreation(storageKey: string, input: WebhookCreationInput): WebhookCreation {
   return pendingWebhookCreation(storageKey)
-    ?? storeTabReceipt(storageKey, { key: crypto.randomUUID(), input, stagedAt: Date.now() });
+    ?? storeTabReceipt(storageKey, { key: crypto.randomUUID(), input: creationIntent(input), stagedAt: Date.now() });
 }
 
 export { clearTabReceipt as clearWebhookReceipt };

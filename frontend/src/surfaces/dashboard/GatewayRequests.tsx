@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowRight, Search } from "lucide-react";
 import { Button, Input } from "@/components/ui";
-import type { ProjectScope } from "@/lib/gateway";
+import { withProject, type ProjectScope } from "@/lib/gateway";
 import { useOrg } from "@/lib/org";
 import { comparisonApi, errorMessage } from "@/surfaces/comparison/api";
 import { RequestActivity } from "@/surfaces/comparison/RequestActivity";
@@ -10,6 +10,10 @@ import { ProjectStatus, useProject } from "@/surfaces/projects/ProjectScope";
 
 export default function GatewayRequests() {
   const { scope, project } = useProject();
+  const { current, withScope } = useOrg();
+  const projectKeysUrl = scope && project?.role === "admin" && current?.account_id === scope.account_id
+    && (current.role === "owner" || current.role === "admin")
+    ? withProject(withScope("/projects/keys"), scope.project_id) : undefined;
   return (
     <>
       {!scope || !project || project.role === "billing_viewer" ? (
@@ -18,7 +22,8 @@ export default function GatewayRequests() {
           {!scope || !project ? <ProjectStatus /> : <p className="text-sm text-muted">Your billing viewer role can read usage for this project.</p>}
         </>
       ) : <RequestActivity key={`${scope.account_id}/${scope.project_id}`} scope={scope} historyLookup={<RequestLookup scope={scope} />}
-        readOnly={project.role === "client_viewer"} canManageRequests={project.role === "admin"} boundClient={project.client_ref} />}
+        readOnly={project.role === "client_viewer"} canManageRequests={project.role === "admin"} boundClient={project.client_ref}
+        projectKeysUrl={projectKeysUrl} />}
     </>
   );
 }

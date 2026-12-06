@@ -20,6 +20,8 @@ const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 const CHECKSUM: &str = "x-tokencraft-content-sha256";
 static UPLOAD_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+pub(super) mod inventory;
+
 #[derive(Serialize, ToSchema)]
 pub(super) struct UploadReceipt {
     #[schema(value_type = String)]
@@ -28,6 +30,9 @@ pub(super) struct UploadReceipt {
     byte_length: i32,
     sha256: String,
     expires_at: DateTime<Utc>,
+    /// First retention time for an explicitly kept upload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_at: Option<DateTime<Utc>>,
     /// Verified pixel width, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     image_width: Option<i32>,
@@ -36,10 +41,20 @@ pub(super) struct UploadReceipt {
     image_height: Option<i32>,
 }
 
+impl UploadReceipt {
+    fn from_asset(id: GatewayAssetId, asset: stored_uploads::Asset) -> Self {
+        Self {
+            id, content_type: asset.content_type, byte_length: asset.byte_length, sha256: asset.sha256,
+            expires_at: asset.expires_at, retained_at: asset.retained_at,
+            image_width: asset.image_width, image_height: asset.image_height,
+        }
+    }
+}
+
 #[utoipa::path(
     post, path = "/v1/assets", operation_id = "uploadGenerationAsset", tag = "media",
     summary = "Upload a scoped generation input",
-    description = "Send raw asset bytes with a declared type, length and SHA-256. Uploads are private to the project and client.",
+    description = "Send raw asset bytes with a declared type, length and SHA-256. Uploads are private to the project and client. Matching uploads can reuse an active asset, including a retained one.",
     security(("project_api_key" = []), ("session_cookie" = []), ("api_key" = [])),
     params(ScopeQuery,
         ("X-TokenCraft-Client-Ref" = Option<String>, Header, description = "Authorized client reference."),
@@ -84,13 +99,16 @@ pub(super) async fn upload(
     let payload = runtime.payloads.seal(asset_id.as_str(), &field, bytes.into())
         .ok_or_else(|| ApiError::Internal("could not seal the asset".into()))?;
     let mut tx = state.pool.begin().await?;
+    access.lock_mutation_subject(&mut tx).await?;
+    access.lock_submission_authority(&mut tx).await?;
     let byte_length = byte_length as i32;
-    let (id, expires_at) = stored_uploads::save(&mut tx, stored_uploads::NewAsset {
+    let saved = stored_uploads::save(&mut tx, stored_uploads::NewAsset {
         scope, id: &asset_id, content_type, byte_length, sha256, image_dimensions, payload: &payload,
     }).await?.ok_or(ApiError::ActiveRequestLimit { retry_after_seconds: None })?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(UploadReceipt {
-        id, content_type: content_type.into(), byte_length, sha256: sha256.into(), expires_at,
+        id: saved.id, content_type: content_type.into(), byte_length, sha256: sha256.into(),
+        expires_at: saved.expires_at, retained_at: saved.retained_at,
         image_width: image_dimensions.map(|(width, _)| width),
         image_height: image_dimensions.map(|(_, height)| height),
     })))
@@ -127,15 +145,7 @@ pub(super) async fn metadata(
         scoped_upload(connection, scope, &asset_id, false).await
     }).await?;
     ReadRecheck { state: &state, headers }.confirm(scope, Permission::SubmitRequests).await?;
-    Ok(Json(UploadReceipt {
-        id,
-        content_type: asset.content_type,
-        byte_length: asset.byte_length,
-        sha256: asset.sha256,
-        expires_at: asset.expires_at,
-        image_width: asset.image_width,
-        image_height: asset.image_height,
-    }))
+    Ok(Json(UploadReceipt::from_asset(id, asset)))
 }
 
 fn upload_metadata(headers: &HeaderMap) -> ApiResult<(&str, usize, &str)> {
@@ -155,6 +165,27 @@ fn upload_metadata(headers: &HeaderMap) -> ApiResult<(&str, usize, &str)> {
 fn upload_label(scope: RequestScope<'_>, content_type: &str, sha256: &str) -> String {
     format!("generation-asset/{}/{}/{}/{content_type}/{sha256}", scope.account, scope.project,
         scope.client_ref.unwrap_or_default())
+}
+
+pub(super) fn upload_ids(operation: Option<&OperationInput>) -> Vec<String> {
+    let mut ids: Vec<_> = operation.into_iter().flat_map(|operation| &operation.assets).filter_map(|asset| {
+        match &asset.source {
+            AssetSource::Upload { id } | AssetSource::PdfText { id } | AssetSource::PdfOcr { id } => Some(id.clone()),
+            AssetSource::Artifact { .. } => None,
+        }
+    }).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub(super) async fn confirm_uploads(
+    conn: &mut sqlx::PgConnection, scope: RequestScope<'_>, uploads: &[String],
+) -> ApiResult<()> {
+    if !uploads.is_empty() && !stored_uploads::lock_active(conn, scope, uploads).await? {
+        return Err(ApiError::NotFound("asset is unavailable or expired".into()));
+    }
+    Ok(())
 }
 
 fn require_asset_read(access: &Access) -> ApiResult<()> {
@@ -268,7 +299,7 @@ async fn verify_inputs(
     let mut total = 0usize;
     for asset in &operation.assets {
         let (media_type, byte_length, dimensions) = match &asset.source {
-            AssetSource::Upload { id } => {
+            AssetSource::Upload { id } | AssetSource::PdfText { id } | AssetSource::PdfOcr { id } => {
                 let (_, upload) = scoped_upload(&mut *connection, scope, id, false).await?;
                 (upload.content_type, upload.byte_length, dimensions(upload.image_width, upload.image_height))
             }
@@ -279,12 +310,18 @@ async fn verify_inputs(
                 (artifact.content_type, artifact.byte_length, dimensions(artifact.image_width, artifact.image_height))
             }
         };
-        if !asset.kind.accepts(&media_type) {
-            return Err(ApiError::BadRequest("asset content type does not match its input role".into()));
-        }
         total = total.saturating_add(byte_length as usize);
         if total > MAX_UPLOAD_BYTES {
             return Err(ApiError::BadRequest("operation assets exceed 16 MiB in total".into()));
+        }
+        if asset.source.is_local_pdf() {
+            super::pdf_text::validate_upload(&media_type, byte_length as usize)?;
+            // Only the extracted user text reaches the provider. This source
+            // does not require a provider's binary document capability.
+            continue;
+        }
+        if !asset.kind.accepts(&media_type) {
+            return Err(ApiError::BadRequest("asset content type does not match its input role".into()));
         }
         verified.push(InputMetadata {
             kind: asset.kind,
@@ -295,6 +332,7 @@ async fn verify_inputs(
         });
     }
     operation.verified_inputs.extend(verified);
+    super::rerank::documents::check_inputs(operation)?;
     Ok(())
 }
 
@@ -310,17 +348,9 @@ pub(super) async fn read_asset(
     asset: &AssetReference,
 ) -> ApiResult<(Vec<u8>, String, String)> {
     match &asset.source {
-        AssetSource::Upload { id } => {
-            let (id, mut record) = input_asset_read(pool, async |connection| {
-                scoped_upload(connection, scope, id, true).await
-            }).await?;
-            let field = upload_label(scope, &record.content_type, &record.sha256);
-            let invalid = || ApiError::Internal("could not verify stored asset".into());
-            let payload = record.payload.take().ok_or_else(invalid)?;
-            let bytes = runtime.and_then(|runtime| runtime.payloads.open(id.as_str(), &field, &payload))
-                .filter(|plain| plain.len() == record.byte_length as usize && digest(plain) == record.sha256)
-                .ok_or_else(invalid)?;
-            Ok((bytes, record.content_type, record.sha256))
+        AssetSource::Upload { id } | AssetSource::PdfText { id } | AssetSource::PdfOcr { id } => {
+            let (bytes, metadata, digest) = read_verified_upload(pool, scope, runtime, id, asset.kind).await?;
+            Ok((bytes, metadata.media_type, digest))
         }
         AssetSource::Artifact { request_id, slot } => {
             require_asset_read(access)?;
@@ -328,6 +358,29 @@ pub(super) async fn read_asset(
             artifacts::read_input_verified(ScopedDownload { pool, scope, runtime, request: &request, slot: *slot }).await
         }
     }
+}
+
+/// Read a previously authorized upload by its exact durable account/project/client scope.
+pub(super) async fn read_verified_upload(
+    pool: &db::PgPool,
+    scope: RequestScope<'_>,
+    runtime: Option<&ProviderRuntime>,
+    id: &str,
+    kind: InputKind,
+) -> ApiResult<(Vec<u8>, InputMetadata, String)> {
+    let (id, mut record) = input_asset_read(pool, async |connection| {
+        scoped_upload(connection, scope, id, true).await
+    }).await?;
+    let field = upload_label(scope, &record.content_type, &record.sha256);
+    let invalid = || ApiError::Internal("could not verify stored asset".into());
+    let payload = record.payload.take().ok_or_else(invalid)?;
+    let byte_length = u32::try_from(record.byte_length).map_err(|_| invalid())?;
+    let bytes = runtime.and_then(|runtime| runtime.payloads.open(id.as_str(), &field, &payload))
+        .filter(|plain| plain.len() == byte_length as usize && digest(plain) == record.sha256)
+        .ok_or_else(invalid)?;
+    Ok((bytes, InputMetadata {
+        kind, media_type: record.content_type, byte_length, dimensions: dimensions(record.image_width, record.image_height),
+    }, record.sha256))
 }
 
 #[derive(Default)]

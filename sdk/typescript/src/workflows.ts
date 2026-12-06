@@ -1,5 +1,5 @@
 import { hasIdPrefix, object, TokenCraftError } from "./http.js";
-import type { CallOptions, WaitOptions } from "./types.js";
+import type { CallOptions, WaitOptions, WebFetchPage, WebSearchHit } from "./types.js";
 import type { VerifiedArtifact } from "./content.js";
 
 export interface WorkflowUploadRef {
@@ -34,11 +34,26 @@ export interface WorkflowReceipt {
   replayed: boolean;
 }
 
-export type WorkflowRunStatus = "queued" | "running" | "reconciling" | "succeeded" | "failed" | "canceled" | "expired";
+export type WorkflowRunStatus = "queued" | "running" | "reconciling" | "awaiting_review" | "succeeded" | "failed" | "canceled" | "expired";
+
+export interface WorkflowReview {
+  node_id: string;
+  requested_at: string;
+  deadline: string;
+  approved?: boolean;
+  decided_at?: string;
+}
 
 export type WorkflowOutput =
   | { type: "text"; text: string }
   | { type: "boolean"; value: boolean }
+  | { type: "integer"; value: number }
+  | { type: "web_search"; request_id: string; text: string; results: WebSearchHit[]; expires_at: string }
+  | { type: "web_fetch"; request_id: string; text: string; page: WebFetchPage | null; expires_at: string }
+  | { type: "rerank"; request_id: string; ranking: { index: number; score: number }[]; expires_at: string }
+  | { type: "decision"; request_id: string; value: boolean; expires_at: string }
+  | { type: "decision_choice"; request_id: string; value: string; expires_at: string }
+  | { type: "decision_score"; request_id: string; value: number; expires_at: string }
   | { type: "media"; kind: string; download_url: string }
   | { type: "fixture"; kind: string };
 
@@ -53,6 +68,7 @@ export interface WorkflowRun {
   skipped_steps?: string[];
   tools?: Record<string, { request_id: string; status: string; admitted_at: string; finished_at: string | null }>;
   reuse?: { source_run_id: string; steps: string[] };
+  reviews?: WorkflowReview[];
   error: string | null;
   outputs?: Record<string, WorkflowOutput>;
 }
@@ -67,7 +83,7 @@ export interface WorkflowEndpoint {
   invoke(inputs: Readonly<Record<string, WorkflowInput>>, options: WorkflowInvokeOptions): Promise<WorkflowReceipt>;
   /** Read the application's run. Requires `runs:read`. */
   get(runId: string, options?: CallOptions): Promise<WorkflowRun>;
-  /** Poll to a terminal status with a deadline and conditional requests. */
+  /** Poll to a terminal status or a human review pause. Call again after the reviewer decides. */
   wait(runId: string, options?: WaitOptions): Promise<WorkflowRun>;
   /** Stop further admission for the run. Requires `runs:cancel`. */
   cancel(runId: string, options?: CallOptions): Promise<void>;
@@ -128,7 +144,7 @@ export function workflowRunDone(run: WorkflowRun, runId: string): boolean {
   if (run.id !== runId || !validVersion(run.workflow_version) || !Array.isArray(run.steps)) {
     throw invalidWorkflowResponse(200, runId);
   }
-  if (terminal.has(run.status)) return true;
+  if (terminal.has(run.status) || run.status === "awaiting_review") return true;
   if (pending.has(run.status)) return false;
   throw invalidWorkflowResponse(200, runId);
 }

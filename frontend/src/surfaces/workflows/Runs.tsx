@@ -4,13 +4,15 @@ import { ArtifactButton } from "@/components/ArtifactButton";
 import { ApiError } from "@/lib/api";
 import { errorMessage, type ProjectScope } from "@/lib/gateway";
 import { useScopedPolling } from "@/lib/useScopedPolling";
+import { useDeadlineClock } from "@/surfaces/comparison/QuoteExpiry";
 import { workflowApi, workflowOutputPath } from "./api";
 import { usd } from "./editor";
 import { Dialog } from "./IntentDialog";
 import { ToolParameterInput } from "./ToolParameters";
 import { RunTimeline } from "./RunTimeline";
+import { RunReviews } from "./RunReviews";
 import { isFileInput } from "./wiring";
-import { statusLabel, TERMINAL, type DraftArtifactReference, type DraftInvocationInput, type Graph, type Run, type RunSummary, type UploadKind, type UploadReference, type WorkflowInput } from "./types";
+import { statusLabel, TERMINAL, type DraftArtifactReference, type DraftInvocationInput, type FetchOutput, type Graph, type RerankOutput, type Run, type RunSummary, type SearchOutput, type UploadKind, type UploadReference, type WorkflowInput } from "./types";
 import { Select, Button, buttonClass } from "@/components/ui";
 
 const fileTypes: Record<Exclude<UploadKind, "media">, Record<string, string>> = {
@@ -199,9 +201,61 @@ export function Status({ status }: { status: RunSummary["status"] }) {
   return <span className={`wf-status wf-status-${status}`}>{statusLabel[status]}</span>;
 }
 
-function RunDetails({ scope, workflow, run, graph, heading, stale, onCancel, onReuse }: {
+function citationUrl(value: string) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" && !url.username && !url.password && !url.port && !url.search && !url.hash) return url.href;
+  } catch { /* An invalid citation remains plain text. */ }
+}
+
+function SearchOutputView({ output }: { output: SearchOutput }) {
+  const now = useDeadlineClock([output.expires_at]);
+  if (!(Date.parse(output.expires_at) > now)) return <p className="wf-muted">Search sources have expired.</p>;
+  if (!output.results.length) return <p className="wf-muted">No matching sources were returned.</p>;
+  return <ol className="wf-stack">{output.results.map((source) => {
+    const url = citationUrl(source.url);
+    return <li key={source.url}>
+      {url ? <a className="wf-trace-link break-all" href={url} target="_blank" rel="noreferrer">{source.title ?? url}</a>
+        : <span>{source.title ?? "Source unavailable"}</span>}
+      {source.highlights.map((highlight, index) => <p key={index}>{highlight}</p>)}
+    </li>;
+  })}</ol>;
+}
+
+function FetchOutputView({ output }: { output: FetchOutput }) {
+  const now = useDeadlineClock([output.expires_at]);
+  if (!(Date.parse(output.expires_at) > now)) return <p className="wf-muted">The retained fetch result has expired.</p>;
+  if (!output.page) return <p className="wf-muted">No cached text was available for this page.</p>;
+  const { page } = output;
+  const url = citationUrl(page.url);
+  return <div className="wf-stack">
+    {url ? <a className="wf-trace-link break-all" href={url} target="_blank" rel="noreferrer">{page.title ?? url}</a>
+      : <span>{page.title ?? "Source unavailable"}</span>}
+    <small className="wf-muted">{page.truncated ? "Cached page · Text truncated" : "Cached page"}</small>
+    <p className="whitespace-pre-wrap break-words">{page.text}</p>
+  </div>;
+}
+
+function DecisionOutputView({ value, expiresAt }: { value: boolean | number | string; expiresAt: string }) {
+  const now = useDeadlineClock([expiresAt]);
+  const answer = typeof value === "boolean" ? (value ? "True" : "False") : value;
+  return Date.parse(expiresAt) > now ? <p>{answer}</p>
+    : <p className="wf-muted">The retained decision has expired.</p>;
+}
+
+function RerankOutputView({ output }: { output: RerankOutput }) {
+  const now = useDeadlineClock([output.expires_at]);
+  if (!(Date.parse(output.expires_at) > now)) return <p className="wf-muted">The retained ranking has expired.</p>;
+  return <ol className="list-decimal pl-5" aria-label="Ranked candidates">
+    {output.ranking.map(({ index, score }) => <li key={index}>Candidate {index + 1} · Score {score}</li>)}
+  </ol>;
+}
+
+function RunDetails({ scope, workflow, run, graph, heading, stale, admin, onCancel, onReuse, onDecision }: {
   scope: ProjectScope; workflow: string; run: Run; graph: Graph; heading: Ref<HTMLHeadingElement>; stale: boolean;
   onCancel: (signal: AbortSignal) => Promise<void>;
+  admin: boolean;
+  onDecision: (node: string, approved: boolean, signal: AbortSignal) => Promise<void>;
   onReuse?: () => void;
 }) {
   const [error, setError] = useState("");
@@ -215,12 +269,19 @@ function RunDetails({ scope, workflow, run, graph, heading, stale, onCancel, onR
       Test with reused steps
     </Button></div>}
     <RunTimeline scope={scope} run={run} graph={graph} />
+    <RunReviews run={run} stale={stale} admin={admin} onDecision={onDecision} />
     {run.error && <p className="wf-error" role="alert">{run.error.replaceAll("_", " ")}</p>}
     {run.outputs && <div className="wf-stack"><h4>Outputs</h4>
       {Object.entries(run.outputs).map(([name, output]) => <div className="wf-run-output" key={name}>
         <code>{name}</code>
         {output.type === "text" ? <p>{output.text}</p>
           : output.type === "boolean" ? <p>{output.value ? "True" : "False"}</p>
+          : output.type === "integer" ? <p>{output.value}</p>
+          : output.type === "web_search" ? <SearchOutputView output={output} />
+          : output.type === "web_fetch" ? <FetchOutputView output={output} />
+          : output.type === "rerank" ? <RerankOutputView output={output} />
+          : output.type === "decision" || output.type === "decision_choice" || output.type === "decision_score"
+            ? <DecisionOutputView value={output.value} expiresAt={output.expires_at} />
           : output.type === "media" ? <ArtifactButton path={workflowOutputPath(scope, workflow, run.id, name)}
             label={`Download ${output.kind}`} filename={name} className={buttonClass({ variant: "secondary", size: "sm" })} />
           : <span className="wf-muted">Synthetic {output.kind} result</span>}
@@ -239,9 +300,10 @@ function RunDetails({ scope, workflow, run, graph, heading, stale, onCancel, onR
   </div>;
 }
 
-export function Runs({ scope, id, graph, selected, onSelect, onReuse }: {
+export function Runs({ scope, id, graph, selected, admin, onSelect, onReuse }: {
   scope: ProjectScope; id: string; graph: Graph; selected: string | undefined; onSelect: (id: string) => void;
   onReuse?: () => void;
+  admin: boolean;
 }) {
   const [list, setList] = useState<RunSummary[]>();
   const timelineHeading = useRef<HTMLHeadingElement>(null);
@@ -254,7 +316,7 @@ export function Runs({ scope, id, graph, selected, onSelect, onReuse }: {
     }
     return {
       data: run, validator: null,
-      delay: TERMINAL.has(run.status) ? null : run.status === "reconciling" ? 5_000 : 2_000,
+      delay: TERMINAL.has(run.status) ? null : run.status === "reconciling" || run.status === "awaiting_review" ? 5_000 : 2_000,
     };
   }, [id]);
   const { data: run, loading, error: runError, retrying, failureStatus } = useScopedPolling(scope, selected ?? null, readRun, {
@@ -314,8 +376,16 @@ export function Runs({ scope, id, graph, selected, onSelect, onReuse }: {
       {runError && <p className="wf-panel wf-error" role="alert">
         {runError}{retrying && (run ? " Showing the last confirmed timeline while reconnecting." : " Reconnecting…")}
       </p>}
-      {run && <RunDetails key={run.id} scope={scope} workflow={id} run={run} graph={graph} stale={Boolean(runError)}
-        heading={timelineHeading} onReuse={onReuse} onCancel={async (signal) => {
+      {run && <RunDetails key={run.id} scope={scope} workflow={id} run={run} graph={graph} stale={Boolean(runError)} admin={admin}
+        heading={timelineHeading} onReuse={onReuse} onDecision={async (node, approved, signal) => {
+          try {
+            const receipt = await workflowApi.decideReview(scope, id, run.id, node, approved, signal);
+            if (receipt?.node_id !== node || receipt.approved !== approved) {
+              throw new ApiError(0, "invalid_workflow_review", "The gateway returned an inconsistent review receipt.");
+            }
+          }
+          finally { if (!signal.aborted) reload(); }
+        }} onCancel={async (signal) => {
           try { await workflowApi.cancel(scope, id, run.id, signal); }
           finally { reload(); }
         }} />}

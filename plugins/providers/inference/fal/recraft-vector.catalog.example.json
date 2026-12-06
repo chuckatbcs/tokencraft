@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "fal_recraft_v41_vector_example",
+      "model": "recraft-v41-vector",
+      "provider": "fal",
+      "adapter": "connector_queue",
+      "local_binding": "fal",
+      "upstream_model": "fal-ai/recraft/v4.1/text-to-vector",
+      "pricing": {
+        "kind": "image",
+        "usd_nanos_per_image": 150000000,
+        "aspect_ratios": ["1:1", "4:3", "3:4", "16:9", "9:16"]
+      },
+      "capabilities": [
+        {
+          "kind": "text_to_image",
+          "output": { "formats": ["svg"] },
+          "max_output_count": 1
+        }
+      ]
+    }
+  ]
+}

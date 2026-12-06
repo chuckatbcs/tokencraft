@@ -730,6 +730,36 @@ def verify_workflow_conditions(port, peer, session, account, project, query_db):
     print("PASS retrying an interrupted publication preserved a later rollback and pause")
 
 
+def verify_model_discovery(port, session, owner_scope, sibling_scope, private):
+    call(port, "/v1/models" + owner_scope, 401)
+    offers_path = f"/v1/catalog/models/{private}/offers"
+    call(port, offers_path + owner_scope, 401)
+    call(port, offers_path + sibling_scope, 404, headers=session)
+    offers, response_headers = call(port, offers_path + owner_scope, 200, headers=session)
+    assert offers["model"] == private and len(offers["offers"]) == 1
+    assert offers["offers"][0]["capabilities"][0]["kind"] == "text_to_image"
+    assert all(field not in offers["offers"][0] for field in ("local_binding", "upstream_model", "adapter"))
+    assert_private_response(response_headers)
+    public, _ = call(port, f"/v1/catalog/models?q={private}", 200)
+    assert public["models"] == []
+    for target_scope, has_private in [(owner_scope, True), (sibling_scope, False)]:
+        compatible, _ = call(port, "/v1/models" + target_scope, 200, headers=session)
+        native, _ = call(port, "/v1/catalog/models/scoped" + target_scope, 200, headers=session)
+        assert compatible["object"] == "list"
+        visible = {model["id"] for model in compatible["data"]}
+        assert visible == {model["id"] for model in native["models"]}
+        assert (private in visible) == has_private
+        assert all(model["object"] == "model" for model in compatible["data"])
+        filters = f"&q={private}&output_modalities=image&input_modalities=text&operation=text_to_image"
+        filtered, _ = call(port, "/v1/models" + target_scope + filters, 200, headers=session)
+        scoped, _ = call(port, "/v1/catalog/models/scoped" + target_scope + filters, 200, headers=session)
+        expected = [private] if has_private else []
+        assert [model["id"] for model in filtered["data"]] == expected
+        assert [model["id"] for model in scoped["models"]] == expected
+    call(port, "/v1/models" + owner_scope + "&output_modalities=invalid", 400, headers=session)
+    print("PASS model discovery filters and offer metadata enforce project visibility")
+
+
 def verify_project_catalog(port, session, account, project):
     private = "a_private_image"
     caps_path = "/v1/workflows/capabilities"
@@ -745,15 +775,7 @@ def verify_project_catalog(port, session, account, project):
     assert private in {model["id"] for model in caps["models"]}
     call(port, caps_path + account_query, 400, headers=session)
 
-    call(port, "/v1/models" + owner_scope, 401)
-    for target_scope, has_private in [(owner_scope, True), (sibling_scope, False)]:
-        compatible, _ = call(port, "/v1/models" + target_scope, 200, headers=session)
-        native, _ = call(port, "/v1/catalog/models/scoped" + target_scope, 200, headers=session)
-        assert compatible["object"] == "list"
-        visible = {model["id"] for model in compatible["data"]}
-        assert visible == {model["id"] for model in native["models"]}
-        assert (private in visible) == has_private
-        assert all(model["object"] == "model" for model in compatible["data"])
+    verify_model_discovery(port, session, owner_scope, sibling_scope, private)
 
     intent = {"intent": "Create a hero image", "primitives": [{"kind": "image", "title": "Generate image"}]}
     graph, _ = call(port, "/v1/workflows/plan" + owner_scope, 200, method="POST", headers=session, body=intent)
@@ -1066,7 +1088,7 @@ def verify_browser_workflow_writes(port, peer, owner, account, project, workflow
     run_path = admitted["status_url"].split("?", 1)[0]
     blocked(member, "GET", run_path + query + "&include_execution=true", None, hold_run_reads(), "FROM workflow_runs WHERE account_id")
     member = login()
-    blocked(member, "GET", manage + "/runs" + query, None, hold_run_reads(), "created_at FROM workflow_runs",
+    blocked(member, "GET", manage + "/runs" + query, None, hold_run_reads(), "FROM workflow_runs run",
             change=lambda: grant("billing_viewer"))
     grant("developer")
     call(peer, run_path + query + "&include_execution=true", 200, headers=member)

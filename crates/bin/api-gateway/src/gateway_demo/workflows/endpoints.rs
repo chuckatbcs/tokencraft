@@ -10,20 +10,21 @@ use db_queries::{
     gateway_requests::{self, submission_limits, RequestScope},
     gateway_routing_policies, gateway_webhooks, workflows as db,
 };
-use ids::{AccountId, GatewayProjectId, WorkflowAppId, WorkflowId, WorkflowKeyId, WorkflowRunId};
+use ids::{AccountId, GatewayProjectId, GatewayRequestId, WorkflowAppId, WorkflowId, WorkflowKeyId, WorkflowRunId};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 
 use super::super::{
     access as native_access, artifacts, catalog_refresh::CatalogStore, handlers, providers::ProviderRuntime, requests,
+    decisions::{Answer, AnswerSpec},
     read_capacity::{content_read, credential_read, CredentialRead, LockingRead},
     routing_policy::Policies, write_capacity::WriteKind,
 };
 use super::graph::{Graph, InputValues, MediaReference, Output, Value, ValueType};
 use super::management::{self, ConsoleQuery, Project};
 use super::{
-    budget, execution, input_assets, planner, reuse, runner, uploads, Security, MAX_ACTIVE_RUNS_PER_APP,
+    budget, decision, execution, input_assets, planner, rerank, reuse, runner, uploads, web_fetch, web_search, Security, MAX_ACTIVE_RUNS_PER_APP,
     MAX_ACTIVE_RUNS_PER_WORKFLOW,
 };
 use crate::{
@@ -122,6 +123,7 @@ impl AppKey {
         let scopes = db::lock_credential(tx, scope, &self.principal, &self.key)
             .await?
             .ok_or_else(invalid_credential)?;
+        crate::middleware::key_network::require(&mut **tx, scope.account).await?;
         require_scope(&scopes, permission)?;
         if reusing {
             require_reuse(&scopes)?;
@@ -206,7 +208,9 @@ impl AccessInput<'_> {
         }
         let digest = self.security.digest(raw.as_bytes());
         let app = credential_read(self.pool, CredentialRead::WorkflowKey, async |connection| {
-            db::find_credential(connection, &digest).await?.ok_or_else(invalid_credential)
+            let app = db::find_credential(&mut *connection, &digest).await?.ok_or_else(invalid_credential)?;
+            crate::middleware::key_network::require(connection, &app.account_id).await?;
+            Ok(app)
         }).await?;
         if &app.project_id != self.project || &app.workflow_id != self.workflow {
             return Err(management::missing());
@@ -481,8 +485,9 @@ async fn admit(
     let graph = management::decode(definition.clone())?;
     let inputs = graph.resolve_inputs(inputs).map_err(ApiError::BadRequest)?;
     let plan = graph.compile().map_err(ApiError::BadRequest)?;
-    args.security.tools.validate(&graph, args.scope.account, args.scope.project)?;
-    let mut progress = runner::State::new(inputs, args.security)?;
+    let catalog = args.catalog.current();
+    args.security.tools.validate(&graph, args.scope.account, args.scope.project, catalog.cell_processing_regions.is_some())?;
+    let mut progress = runner::State::new(inputs, args.security, catalog.cell_processing_regions.clone())?;
     let mut budget_reserved = plan.budget_reserved_usd_nanos;
     let required_uploads = if let Some(source) = reuse_run_id {
         let row = db::find_run(&mut **tx, args.scope, &source).await?
@@ -520,7 +525,7 @@ async fn admit(
         client_ref: client_ref.or(application_ref),
     };
     let policies = Policies::load(&mut **tx, request_scope).await?;
-    planner::validate_models(&graph, &args.catalog.current(), args.providers, request_scope, &policies)
+    planner::validate_models(&graph, &catalog, args.providers, request_scope, &policies)
         .map_err(ApiError::BadRequest)?;
     let active = db::count_active_runs(&mut **tx, args.scope, application, MAX_ACTIVE_RUNS_PER_WORKFLOW)
         .await?;
@@ -759,6 +764,13 @@ enum PublicOutput {
         text: String,
     },
     Boolean { value: bool },
+    Integer { value: i64 },
+    WebSearch { #[serde(flatten)] evidence: web_search::ResultEvidence },
+    WebFetch { #[serde(flatten)] evidence: web_fetch::ResultEvidence },
+    Rerank { #[serde(flatten)] evidence: rerank::ResultEvidence },
+    Decision { request_id: GatewayRequestId, value: bool, expires_at: DateTime<Utc> },
+    DecisionChoice { request_id: GatewayRequestId, value: String, expires_at: DateTime<Utc> },
+    DecisionScore { request_id: GatewayRequestId, value: i32, expires_at: DateTime<Utc> },
     Media {
         kind: ValueType,
         download_url: String,
@@ -782,6 +794,8 @@ struct RunView {
     skipped_steps: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     tools: BTreeMap<String, super::tool_execution::StepStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reviews: Vec<db::Review>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reuse: Option<RunReuse>,
     error: Option<String>,
@@ -797,37 +811,69 @@ struct RunReuse {
     steps: BTreeSet<String>,
 }
 
-fn published_results(
+fn decision_output(evidence: decision::ResultEvidence, direct: bool) -> PublicOutput {
+    let decision::ResultEvidence { request_id, answer, expires_at } = evidence;
+    match (direct, answer) {
+        (true, Answer::Boolean { value }) => PublicOutput::Decision { request_id, value, expires_at },
+        (true, Answer::Choice { value }) => PublicOutput::DecisionChoice { request_id, value, expires_at },
+        (true, Answer::Score { value }) => PublicOutput::DecisionScore { request_id, value, expires_at },
+        (false, Answer::Boolean { value }) => PublicOutput::Boolean { value },
+        (false, Answer::Choice { value }) => PublicOutput::Text { text: value },
+        (false, Answer::Score { value }) => PublicOutput::Integer { value: value.into() },
+    }
+}
+
+async fn published_results(
+    tx: &mut Transaction<'_, Postgres>,
+    providers: Option<&ProviderRuntime>,
+    row: &db::Run,
     graph: &Graph,
     progress: &runner::State,
     location: &str,
-) -> BTreeMap<String, PublicOutput> {
-    graph
-        .outputs
-        .iter()
-        .filter_map(|(name, source)| {
-            let url = || format!("{location}/outputs/{name}");
-            let output = match progress.outputs.get(source)? {
-                Output::Text { text } => PublicOutput::Text { text: text.clone() },
-                Output::Boolean { value } => PublicOutput::Boolean { value: *value },
-                Output::Image { .. } => PublicOutput::Media {
-                    kind: ValueType::Image,
-                    download_url: url(),
-                },
-                Output::Video { .. } => PublicOutput::Media {
-                    kind: ValueType::Video,
-                    download_url: url(),
-                },
-                Output::Audio { .. } => PublicOutput::Media {
-                    kind: ValueType::Audio,
-                    download_url: url(),
-                },
-                Output::Fixture { kind } => PublicOutput::Fixture { kind: *kind },
-                Output::Tool { kind, .. } => PublicOutput::Media { kind: *kind, download_url: url() },
-            };
-            Some((name.clone(), output))
-        })
-        .collect()
+) -> ApiResult<BTreeMap<String, PublicOutput>> {
+    let mut outputs = BTreeMap::new();
+    for (name, source) in &graph.outputs {
+        let Some(stored) = progress.outputs.get(source) else { continue; };
+        let url = || format!("{location}/outputs/{name}");
+        let output = match stored {
+            Output::Text { text } => PublicOutput::Text { text: text.clone() },
+            Output::Boolean { value } => PublicOutput::Boolean { value: *value },
+            Output::Integer { value } => PublicOutput::Integer { value: *value },
+            Output::WebSearch { request_id, .. } => {
+                let Some(evidence) = web_search::read_on(tx, providers, runner::scope(row), request_id).await? else { continue; };
+                if graph.retained_output_kind(source) == Some(super::graph::Kind::WebSearch) {
+                    PublicOutput::WebSearch { evidence }
+                } else {
+                    PublicOutput::Text { text: evidence.text }
+                }
+            }
+            Output::WebFetch { request_id, .. } => {
+                let Some(evidence) = web_fetch::read_on(tx, providers, runner::scope(row), request_id).await? else { continue; };
+                if graph.retained_output_kind(source) == Some(super::graph::Kind::WebFetch) {
+                    PublicOutput::WebFetch { evidence }
+                } else {
+                    PublicOutput::Text { text: evidence.text }
+                }
+            }
+            Output::Decision { request_id, answer, .. } => {
+                let spec = answer.as_ref().unwrap_or(&AnswerSpec::Boolean);
+                let Some(evidence) = decision::read_on(tx, providers, runner::scope(row), request_id, spec).await? else { continue; };
+                decision_output(evidence, graph.retained_output_kind(source) == Some(super::graph::Kind::Decision))
+            }
+            Output::Rerank { request_id, document_count, top_n, .. } => {
+                let Some(evidence) = rerank::read_on(tx, providers, runner::scope(row), request_id, *document_count, *top_n).await?
+                    else { continue; };
+                PublicOutput::Rerank { evidence }
+            }
+            Output::Image { .. } => PublicOutput::Media { kind: ValueType::Image, download_url: url() },
+            Output::Video { .. } => PublicOutput::Media { kind: ValueType::Video, download_url: url() },
+            Output::Audio { .. } => PublicOutput::Media { kind: ValueType::Audio, download_url: url() },
+            Output::Fixture { kind } => PublicOutput::Fixture { kind: *kind },
+            Output::Tool { kind, .. } => PublicOutput::Media { kind: *kind, download_url: url() },
+        };
+        outputs.insert(name.clone(), output);
+    }
+    Ok(outputs)
 }
 
 pub(super) async fn status(
@@ -836,6 +882,7 @@ pub(super) async fn status(
     Path(path): Path<RunPath>,
     headers: HeaderMap,
     Extension(security): Extension<Arc<Security>>,
+    Extension(providers): Extension<Option<Arc<ProviderRuntime>>>,
 ) -> ApiResult<Response> {
     let include_execution = query.include_execution;
     let access = AccessInput {
@@ -855,7 +902,7 @@ pub(super) async fn status(
     capacity.within_deadline(async {
         let mut read = capacity.begin(&state.pool).await?;
         let response = render_status(
-            read.transaction(), scope, &path.run, &reader, authority, &headers, &security, include_execution,
+            read.transaction(), scope, &path.run, &reader, authority, &headers, &security, providers.as_deref(), include_execution,
         ).await;
         read.finish().await?;
         response
@@ -870,6 +917,7 @@ async fn render_status(
     authority: RunAuthority<'_>,
     headers: &HeaderMap,
     security: &Security,
+    providers: Option<&ProviderRuntime>,
     include_execution: bool,
 ) -> ApiResult<Response> {
     let row = db::find_run(&mut **tx, scope, run)
@@ -877,6 +925,12 @@ async fn render_status(
         .filter(|row| reader.can_read(row))
         .ok_or_else(management::missing)?;
     let include_execution = include_execution && reader.key.is_none();
+    // Native typed outputs can expire or be erased independently of the workflow checkpoint.
+    let has_live_typed_output = row.status == "succeeded" && row.content.is_some() && reader.read_outputs
+        && row.graph.get("nodes").and_then(serde_json::Value::as_array).is_some_and(|nodes| {
+            nodes.iter().any(|node| matches!(node.get("kind").and_then(serde_json::Value::as_str),
+                Some("web_search" | "web_fetch" | "decision" | "rerank")))
+        });
     let etag = format!(
         "\"{}-{}-{}-{}\"",
         row.id,
@@ -885,7 +939,7 @@ async fn render_status(
         row.content.is_some()
     );
     let tag = HeaderValue::from_str(&etag).map_err(|_| runner::unavailable())?;
-    if !include_execution && headers
+    if !include_execution && !has_live_typed_output && headers
         .get(header::IF_NONE_MATCH)
         .is_some_and(|value| value == &tag)
     {
@@ -898,16 +952,25 @@ async fn render_status(
         result => result?,
     };
     let graph = management::decode(row.graph.clone())?;
+    let reviews = if graph.nodes.iter().any(|node| node.kind == super::graph::Kind::Approval) {
+        db::read_reviews(&mut **tx, &row.id, row.revision, row.deadline).await?
+    } else {
+        Vec::new()
+    };
+    let pending_review = (row.status == "running").then(|| {
+        reviews.iter().find(|review| review.approved.is_none()).map(|review| review.node_id.as_str())
+    }).flatten();
     let execution = if include_execution {
-        Some(execution::read(tx, &row, &graph, progress.as_ref()).await?)
+        Some(execution::read(tx, &row, &graph, progress.as_ref(), pending_review).await?)
     } else {
         None
     };
     let location = run_url(scope, &row.id);
     let outputs = if row.status == "succeeded" && reader.read_outputs {
-        progress
-            .as_ref()
-            .map(|progress| published_results(&graph, progress, &location))
+        match progress.as_ref() {
+            Some(progress) => Some(published_results(tx, providers, &row, &graph, progress, &location).await?),
+            None => None,
+        }
     } else {
         None
     };
@@ -915,12 +978,13 @@ async fn render_status(
         id: row.id,
         workflow_version: row.version,
         draft_revision: row.draft_revision,
-        status: row.status,
+        status: if pending_review.is_some() { "awaiting_review".into() } else { row.status },
         created_at: row.created_at,
         client_ref: row.client_ref,
         steps: Vec::new(),
         skipped_steps: BTreeSet::new(),
         tools: BTreeMap::new(),
+        reviews,
         reuse: None,
         error: None,
         outputs,
@@ -952,7 +1016,7 @@ async fn render_status(
         }
     }
     authority.recheck_read(tx, scope).await?;
-    if include_execution {
+    if include_execution || has_live_typed_output {
         Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(view)).into_response())
     } else {
         Ok(([(header::ETAG, tag)], Json(view)).into_response())

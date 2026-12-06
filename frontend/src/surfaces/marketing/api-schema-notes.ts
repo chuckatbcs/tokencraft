@@ -66,6 +66,23 @@ export const schemaNotes: Record<string, Note> = {
     "Use text_to_video with duration_seconds, aspect_ratio, and resolution. The request supports one MP4."),
   "post /v1/audio": media("audio", "Preview or submit an audio request", "text_to_music", { duration_seconds: 5, output_format: "wav" },
     "Use text_to_music or text_to_sound_effect with duration_seconds. Output defaults to wav. Select a model whose active offer supports the task."),
+  "post /v1/audio/transcriptions": {
+    related: { label: "Read the stored request result", href: apiReferencePath("GET", "/v1/requests/{id}/result") },
+    enrich: (operation) => ({
+      ...operation,
+      description: "Select verbose_json for provider timestamp ranges. Send an array in JSON, or repeat timestamp_granularities[] in multipart. Verbose output requires an offer that declares every requested granularity and defaults to segment timestamps.",
+      requestBody: withExample(operation, {
+        model: "YOUR_TRANSCRIPTION_MODEL", audio: { type: "upload", id: "YOUR_AUDIO_ASSET_ID" },
+        byte_length: 32044, response_format: "verbose_json", timestamp_granularities: ["segment", "word"],
+      }),
+    }),
+  },
+  "get /v1/audio/speech/models": {
+    related: { label: "Synthesize speech", href: apiReferencePath("POST", "/v1/audio/speech") },
+  },
+  "get /v1/audio/transcriptions/models": {
+    related: { label: "Transcribe audio", href: apiReferencePath("POST", "/v1/audio/transcriptions") },
+  },
   "post /v1/3d": media("3d", "Preview or submit a 3D mesh request", "text_to_3d", { output_format: "glb" },
     "Use text_to_3d. Output defaults to glb and requires a compatible compute offer."),
   "post /v1/quotes/scoped": {
@@ -86,11 +103,46 @@ export const schemaNotes: Record<string, Note> = {
       }),
     }),
   },
+  "put /v1/projects/{project}/service-principals/{principal}/guardrail": {
+    related: { label: "Read the current guardrail revision", href: apiReferencePath("GET", "/v1/projects/{project}/service-principals/{principal}/guardrail") },
+    enrich: (operation) => ({
+      ...operation,
+      requestBody: withExample(operation, {
+        expected_revision: 4,
+        guardrail: {
+          allowed_models: ["studio_text_chat"], allowed_providers: ["self_hosted"],
+          data_requirements: { allowed_regions: ["us-east"], max_retention_seconds: 0 },
+        },
+      }),
+    }),
+  },
+  "put /v1/projects/{project}/routing-guardrails": {
+    related: { label: "Read named guardrails and the routing revision", href: apiReferencePath("GET", "/v1/projects/{project}/routing-guardrails") },
+    enrich: (operation) => ({
+      ...operation,
+      requestBody: withExample(operation, {
+        expected_revision: 4,
+        change: {
+          action: "save", name: "private-data",
+          guardrail: { data_requirements: { max_retention_seconds: 0, require_no_training: true } },
+        },
+      }),
+    }),
+  },
   "post /v1/chat/completions": {
     related: { label: "Text primitive guide", href: "/docs/primitives/text" },
     enrich: (operation) => ({
       ...operation, requestBody: withExample(operation, {
         model, messages: [{ role: "user", content: "Write one line about rain." }], max_completion_tokens: 64, stream: true,
+      }),
+    }),
+  },
+  "post /v1/chat/tool-checks": {
+    related: { label: "Open Tool checks in Playground", href: "/playground?playground_mode=tool-checks" },
+    enrich: (operation) => ({
+      ...operation, requestBody: withExample(operation, {
+        tools: [{ type: "function", function: { name: "find_booking", parameters: { type: "object" } } }],
+        cases: [{ tool_calls: [], expected_tools: [] }],
       }),
     }),
   },
@@ -116,6 +168,27 @@ export const schemaNotes: Record<string, Note> = {
         },
       };
     },
+  },
+  "post /v1/embeddings": {
+    related: { label: "Read native request status", href: apiReferencePath("GET", "/v1/requests/{id}") },
+    enrich: (operation) => ({
+      ...operation,
+      requestBody: withExample(operation, {
+        model: "YOUR_EMBEDDING_MODEL", input: ["Quiet places to read", "Underground train schedules"],
+        encoding_format: "float",
+      }),
+    }),
+  },
+  "post /v1/rerank": {
+    related: { label: "Read native request status", href: apiReferencePath("GET", "/v1/requests/{id}") },
+    enrich: (operation) => ({
+      ...operation,
+      description: "Submit up to 64 documents. Reviewed multimodal offers also accept scoped PNG or JPEG uploads with optional captions. TokenCraft returns a descending ranking with each document’s original zero-based position. A project key needs requests:submit and requests:read. Follow Location if the request is still running, or send the original body with the same Idempotency-Key to retrieve the result.",
+      requestBody: withExample(operation, {
+        model: "YOUR_RERANK_MODEL", query: "Where can I read outdoors?",
+        documents: ["The library lends picnic blankets.", { text: "Maple Park has a shaded reading garden." }], top_n: 1,
+      }),
+    }),
   },
   "get /v1/requests/{id}": { related: { label: "Inspect a request trace", href: apiReferencePath("GET", "/v1/requests/{id}/trace") } },
   "get /v1/requests/{id}/trace": { related: { label: "Read the OpenTelemetry trace", href: apiReferencePath("GET", "/v1/requests/{id}/trace/otlp") } },

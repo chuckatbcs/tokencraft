@@ -4,7 +4,8 @@ use serde_json::Value;
 use utoipa::ToSchema;
 
 use super::access::Access;
-use super::capabilities::{AssetReference, Dimensions, Feature, InputKind, InputMetadata, OperationInput, OperationKind};
+use super::capabilities::{AssetReference, AssetSource, Dimensions, Feature, InputKind, InputMetadata, OperationInput, OperationKind};
+use super::chat::sampling::{self, SamplingPenalty};
 use super::operation_assets::WorkflowAsset;
 use super::providers::ProviderRuntime;
 use super::quote::{QuoteInput, Workload};
@@ -143,7 +144,7 @@ pub(super) struct FileInput {
 const MAX_INLINE_INPUT: usize = 512 * 1024;
 pub(super) const MAX_CHAT_ASSET_BYTES: usize = MAX_INLINE_INPUT / 4 * 3;
 const MESSAGE_INPUT_OVERHEAD: usize = 8;
-const MAX_TOOL_CALLS_PER_MESSAGE: usize = 16;
+pub(super) const MAX_TOOL_CALLS_PER_MESSAGE: usize = 16;
 const MAX_MULTIMODAL_INPUT_BOUND: usize = 96_000;
 
 fn media_input_bound(role: InputKind, mime: &str, byte_length: usize) -> Option<usize> {
@@ -190,12 +191,62 @@ fn validated_base64(mime: &str, encoded: &str, max_encoded: usize) -> Option<usi
 }
 
 impl Message {
+    pub(super) fn user_text_parts(&self) -> impl Iterator<Item = &str> {
+        let content = self.content.as_ref().filter(|_| matches!(self.role, Role::User));
+        let (plain, parts) = match content {
+            Some(Content::Text(text)) => (Some(text.as_str()), &[][..]),
+            Some(Content::Parts(parts)) => (None, parts.as_slice()),
+            None => (None, &[][..]),
+        };
+        plain.into_iter().chain(parts.iter().filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        }))
+    }
+
+    pub(super) fn user_text_parts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let content = self.content.as_mut().filter(|_| matches!(self.role, Role::User));
+        let (plain, parts) = match content {
+            Some(Content::Text(text)) => (Some(text), &mut [][..]),
+            Some(Content::Parts(parts)) => (None, parts.as_mut_slice()),
+            None => (None, &mut [][..]),
+        };
+        plain.into_iter().chain(parts.iter_mut().filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text),
+            _ => None,
+        }))
+    }
+
+    pub(super) fn is_text_only(&self) -> bool {
+        !matches!(self.role, Role::Tool) && self.tool_calls.is_empty() && self.tool_call_id.is_none()
+            && match &self.content {
+                Some(Content::Text(_)) => true,
+                Some(Content::Parts(parts)) => parts.iter().all(|part| matches!(part, ContentPart::Text { .. })),
+                None => false,
+            }
+    }
+
     pub(super) fn plain(role: Role, content: String) -> Self {
         Self {
             role,
             content: Some(Content::Text(content)),
             tool_calls: Vec::new(),
             tool_call_id: None,
+        }
+    }
+
+    /// The final user message is eligible only when it contains text alone.
+    pub(super) fn final_user_text(messages: &[Self]) -> Option<String> {
+        let user = messages.iter().rev().find(|message| matches!(message.role, Role::User))?;
+        if !user.is_text_only() {
+            return None;
+        }
+        match user.content.as_ref()? {
+            Content::Text(text) => Some(text.clone()),
+            Content::Parts(parts) => parts.iter().map(|part| match part {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            }).collect::<Option<Vec<_>>>().map(|text| text.join("\n")),
         }
     }
 
@@ -243,7 +294,14 @@ impl Message {
         matches!(self.role, Role::Assistant) && self.content.is_none() && !self.tool_calls.is_empty()
     }
 
-    fn input_bound(&self) -> Option<(usize, bool)> {
+    pub(super) fn plain_tool_output_mut(&mut self) -> Option<&mut String> {
+        match &mut self.content {
+            Some(Content::Text(text)) if matches!(self.role, Role::Tool) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn input_bound(&self, tool_result_max_bytes: Option<u16>) -> Option<(usize, bool)> {
         let tool_result = matches!(self.role, Role::Tool);
         if self.tool_call_id.is_some() != tool_result
             || self.tool_call_id.as_deref().is_some_and(|id| !valid_tool_label(id))
@@ -255,7 +313,10 @@ impl Message {
         }
         let mut has_media = false;
         let content = match &self.content {
-            Some(Content::Text(text)) if tool_result || !text.trim().is_empty() => text.len(),
+            Some(Content::Text(text)) if tool_result => tool_result_max_bytes.map_or(text.len(), |limit| {
+                super::chat::tool_result_limit::projected_length(text, limit)
+            }),
+            Some(Content::Text(text)) if !text.trim().is_empty() => text.len(),
             Some(Content::Parts(parts)) if (1..=16).contains(&parts.len()) => {
                 parts.iter().try_fold(0usize, |total, part| {
                     Some(total + match part {
@@ -285,6 +346,12 @@ impl Message {
                             media_input_bound(InputKind::Document, mime, length)?
                         }
                         ContentPart::Asset { asset } if matches!(self.role, Role::User) => {
+                            if asset.source.is_local_pdf() {
+                                if asset.kind != InputKind::Document {
+                                    return None;
+                                }
+                                return Some(total + super::pdf_text::MAX_TEXT_BYTES);
+                            }
                             has_media = true;
                             match asset.kind {
                                 InputKind::ReferenceImage | InputKind::ReferenceAudio => 4096,
@@ -309,6 +376,10 @@ pub fn validate_messages(messages: &[Message], input_budget: u32) -> bool {
 }
 
 pub fn message_input_bound(messages: &[Message]) -> Option<u32> {
+    message_input_bound_with_tool_limit(messages, None)
+}
+
+pub(super) fn message_input_bound_with_tool_limit(messages: &[Message], limit: Option<u16>) -> Option<u32> {
     if !(1..=16).contains(&messages.len())
         || !messages
             .iter()
@@ -318,11 +389,51 @@ pub fn message_input_bound(messages: &[Message]) -> Option<u32> {
     }
     let mut media = false;
     let bound = messages.iter().try_fold(0usize, |total, message| {
-        let (length, message_has_media) = message.input_bound()?;
+        let (length, message_has_media) = message.input_bound(limit)?;
         media |= message_has_media;
         Some(total + length + MESSAGE_INPUT_OVERHEAD)
     })?;
     (bound <= if media { MAX_MULTIMODAL_INPUT_BOUND } else { 6000 }).then_some(bound as u32)
+}
+
+/// Complete plain-text pairs between protected opening and latest user turns.
+pub(super) fn compressible_turns(messages: &[Message]) -> Vec<(usize, u32)> {
+    if messages.iter().any(|message| matches!(&message.content, Some(Content::Parts(parts))
+        if parts.iter().any(|part| !matches!(part, ContentPart::Text { .. }))))
+        || !complete_tool_exchanges(messages)
+    {
+        return Vec::new();
+    }
+    let starts = messages.iter().enumerate()
+        .filter_map(|(index, message)| matches!(message.role, Role::User).then_some(index))
+        .collect::<Vec<_>>();
+    starts.windows(2).skip(1).filter_map(|turn| {
+        let [start, end] = [turn[0], turn[1]];
+        let pair @ [user, assistant] = &messages[start..end] else { return None; };
+        if matches!(assistant.role, Role::Assistant) && user.is_text_only() && assistant.is_text_only() {
+            message_input_bound(pair).map(|bound| (start, bound))
+        } else {
+            None
+        }
+    }).collect()
+}
+
+fn complete_tool_exchanges(messages: &[Message]) -> bool {
+    let mut pending = std::collections::BTreeSet::new();
+    for message in messages {
+        match message.role {
+            Role::Tool if message.tool_call_id.as_deref().is_some_and(|id| pending.remove(id)) => (),
+            Role::Tool => return false,
+            Role::Assistant if pending.is_empty() => {
+                if !message.tool_calls.iter().all(|call| pending.insert(call.id.as_str())) {
+                    return false;
+                }
+            }
+            _ if !pending.is_empty() => return false,
+            _ => (),
+        }
+    }
+    pending.is_empty()
 }
 
 pub(super) fn input_bound_from_message_lengths(lengths: impl IntoIterator<Item = usize>) -> Option<u32> {
@@ -334,8 +445,10 @@ pub(super) fn bind_operation(
     operation: &mut Option<OperationInput>,
     messages: &[Message],
     parameters: &ChatParameters,
+    options: ChatOptions,
 ) -> ApiResult<()> {
     let mut required = OperationInput::new(OperationKind::Chat);
+    required.features.extend(options.sampling_features());
     for message in messages {
         if matches!(message.role, Role::Tool) || !message.tool_calls.is_empty() {
             required.features.insert(Feature::ToolCalls);
@@ -355,6 +468,7 @@ pub(super) fn bind_operation(
     if !parameters.tools.is_empty() {
         required.features.insert(Feature::ToolCalls);
     }
+    required.features.extend(parameters.logprob_features());
     if matches!(parameters.response_format, Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })) {
         required.features.insert(Feature::StructuredOutput);
     }
@@ -418,7 +532,7 @@ impl ContentPart {
 }
 
 /// Check the minimum input budget of a native scoped quote after resolving its asset metadata.
-pub(super) fn validate_scoped_asset_quote(input: &QuoteInput) -> ApiResult<()> {
+pub(super) fn validate_scoped_asset_quote(input: &QuoteInput, providers: Option<&ProviderRuntime>) -> ApiResult<()> {
     let Some(operation) = input.operation.as_ref().filter(|operation| {
         operation.kind == OperationKind::Chat && !operation.assets.is_empty()
     }) else {
@@ -428,7 +542,15 @@ pub(super) fn validate_scoped_asset_quote(input: &QuoteInput) -> ApiResult<()> {
         return Err(ApiError::BadRequest("chat assets require a text workload".into()));
     };
     validate_asset_sizes(&operation.verified_inputs)?;
-    let minimum = operation.verified_inputs.iter().try_fold(MESSAGE_INPUT_OVERHEAD, |bound, asset| {
+    let mut minimum = MESSAGE_INPUT_OVERHEAD;
+    if let Some(asset) = operation.assets.iter().find(|asset| asset.source.is_local_pdf()) {
+        match &asset.source {
+            AssetSource::PdfOcr { .. } => { pdf_ocr(providers)?; }
+            _ => { pdf_extractor(providers)?; }
+        }
+        minimum += super::pdf_text::MAX_TEXT_BYTES;
+    }
+    let minimum = operation.verified_inputs.iter().try_fold(minimum, |bound, asset| {
         media_input_bound(asset.kind, &asset.media_type, asset.byte_length as usize)
             .map(|cost| bound + cost)
     }).ok_or_else(|| ApiError::BadRequest("unsupported chat asset role or media type".into()))?;
@@ -475,10 +597,30 @@ pub(super) async fn materialize_assets(
             {
                 return Err(ApiError::BadRequest("chat asset exceeds size or media type limits".into()));
             }
-            *part = media_part(asset.kind, &mime, bytes)?;
+            *part = match &asset.source {
+                AssetSource::PdfText { .. } => {
+                    super::pdf_text::validate_upload(&mime, bytes.len())?;
+                    ContentPart::Text { text: pdf_extractor(providers)?.extract(bytes).await? }
+                }
+                AssetSource::PdfOcr { .. } => {
+                    super::pdf_text::validate_upload(&mime, bytes.len())?;
+                    ContentPart::Text { text: pdf_ocr(providers)?.extract(bytes).await? }
+                }
+                _ => media_part(asset.kind, &mime, bytes)?,
+            };
         }
     }
     Ok(())
+}
+
+fn pdf_extractor(providers: Option<&ProviderRuntime>) -> ApiResult<&super::pdf_text::Extractor> {
+    providers.and_then(|runtime| runtime.pdf_text.as_ref())
+        .ok_or(ApiError::PdfText(crate::error::PdfTextError::Disabled))
+}
+
+fn pdf_ocr(providers: Option<&ProviderRuntime>) -> ApiResult<&super::pdf_ocr::Extractor> {
+    providers.and_then(|runtime| runtime.pdf_ocr.as_ref())
+        .ok_or(ApiError::PdfText(crate::error::PdfTextError::Disabled))
 }
 
 pub(super) fn accepts_media_role(role: InputKind, media_type: &str) -> bool {
@@ -674,6 +816,11 @@ pub struct ChatParameters {
     pub(super) modalities: Vec<OutputModality>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) audio: Option<AudioOptions>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) logprobs: bool,
+    #[serde(default, deserialize_with = "sampling::present", skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = u8, required = false, minimum = 0, maximum = 20)]
+    pub(super) top_logprobs: Option<u8>,
 }
 
 impl ChatParameters {
@@ -681,9 +828,18 @@ impl ChatParameters {
         self.tools.is_empty() && self.tool_choice.is_none()
             && self.parallel_tool_calls.is_none() && self.response_format.is_none()
             && self.modalities.is_empty() && self.audio.is_none()
+            && !self.logprobs && self.top_logprobs.is_none()
     }
 
     pub(super) fn invalid_parameter(&self) -> Option<&'static str> {
+        if self.top_logprobs.is_some_and(|limit| limit > 20 || !self.logprobs) {
+            return Some("top_logprobs");
+        }
+        if self.logprobs && (!self.tools.is_empty()
+            || self.modalities.iter().any(|modality| *modality != OutputModality::Text) || self.audio.is_some())
+        {
+            return Some("logprobs");
+        }
         let mut names = std::collections::BTreeSet::new();
         if self.tools.len() > 32 || self.tools.iter().any(|tool| {
             let function = &tool.function;
@@ -718,6 +874,11 @@ impl ChatParameters {
             }
         }
         None
+    }
+
+    pub(super) fn logprob_features(&self) -> impl Iterator<Item = Feature> {
+        [self.logprobs.then_some(Feature::Logprobs), self.top_logprobs.is_some().then_some(Feature::TopLogprobs)]
+            .into_iter().flatten()
     }
 
     pub(super) fn input_bound(&self) -> Option<u32> {
@@ -784,11 +945,32 @@ pub struct ChatOptions {
     pub temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
+    #[serde(default, deserialize_with = "sampling::present", skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = SamplingPenalty, required = false)]
+    pub(super) frequency_penalty: Option<SamplingPenalty>,
+    #[serde(default, deserialize_with = "sampling::present", skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = SamplingPenalty, required = false)]
+    pub(super) presence_penalty: Option<SamplingPenalty>,
+    #[serde(default, deserialize_with = "sampling::present", skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = i32, required = false)]
+    pub(super) seed: Option<i32>,
 }
 
 impl ChatOptions {
     pub fn is_empty(&self) -> bool {
-        self.temperature.is_none() && self.top_p.is_none()
+        self.temperature.is_none() && self.top_p.is_none() && !self.has_advanced_sampling()
+    }
+
+    pub(super) fn has_advanced_sampling(self) -> bool {
+        self.frequency_penalty.is_some() || self.presence_penalty.is_some() || self.seed.is_some()
+    }
+
+    pub(super) fn sampling_features(self) -> impl Iterator<Item = Feature> {
+        [
+            self.frequency_penalty.is_some().then_some(Feature::FrequencyPenalty),
+            self.presence_penalty.is_some().then_some(Feature::PresencePenalty),
+            self.seed.is_some().then_some(Feature::Seed),
+        ].into_iter().flatten()
     }
 
     pub fn invalid_parameter(self) -> Option<&'static str> {
@@ -812,12 +994,24 @@ impl ChatOptions {
 pub struct ChatInput {
     pub messages: Vec<Message>,
     pub max_tokens: u32,
+    #[serde(skip)]
+    pub(super) prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<super::reasoning::ReasoningEffort>,
+    #[serde(skip)]
+    pub(super) reasoning_budget: Option<super::reasoning::Budget>,
     #[serde(default, skip_serializing_if = "ChatOptions::is_empty")]
     pub options: ChatOptions,
     #[serde(default, skip_serializing_if = "ChatParameters::is_empty")]
     pub parameters: ChatParameters,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub response_healing: bool,
+    #[serde(skip)]
+    pub(super) decision: Option<super::decisions::AnswerSpec>,
+    #[serde(skip)]
+    pub(super) extraction: Option<super::extractions::Selection>,
 }
 
 impl ChatInput {
@@ -843,11 +1037,15 @@ pub struct ChatResult {
     pub text: String,
     pub finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) citations: Vec<super::chat::citations::Citation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) images: Vec<ImageOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) audio: Option<AudioOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) logprobs: Option<super::chat::logprobs::Logprobs>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -860,6 +1058,8 @@ pub(super) struct ChatDelta {
     pub(super) images: Vec<ImageOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) audio: Option<AudioOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) logprobs: Option<super::chat::logprobs::Logprobs>,
 }
 
 // Existing encrypted chunks contain raw UTF-8 text. The non-UTF-8 marker keeps
@@ -868,7 +1068,7 @@ const TYPED_DELTA: &[u8] = b"\xfftokencraft-chat-delta-v1\0";
 
 impl ChatDelta {
     pub(super) fn encode(&self) -> Option<Vec<u8>> {
-        if self.tool_calls.is_empty() && self.images.is_empty() && self.audio.is_none() {
+        if self.tool_calls.is_empty() && self.images.is_empty() && self.audio.is_none() && self.logprobs.is_none() {
             return self.content.as_ref().map(|text| text.as_bytes().to_vec());
         }
         let data = serde_json::to_vec(self).ok()?;

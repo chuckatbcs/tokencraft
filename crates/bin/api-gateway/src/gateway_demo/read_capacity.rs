@@ -41,7 +41,7 @@ static STATUS_READS: LazyLock<Lane> = LazyLock::new(|| Lane::new(4));
 static RESULT_READS: LazyLock<Lane> = LazyLock::new(|| Lane::new(2));
 static CONTENT_READS: LazyLock<Lane> = LazyLock::new(|| Lane::new(2));
 static EXPORT_READS: LazyLock<Lane> = LazyLock::new(|| Lane::new(4));
-static CREDENTIAL_READS: LazyLock<[Lane; 5]> =
+static CREDENTIAL_READS: LazyLock<[Lane; 6]> =
     LazyLock::new(|| std::array::from_fn(|_| Lane::new(2)));
 static SCOPE_READS: LazyLock<Lane> = LazyLock::new(|| Lane::new(2));
 static CREDENTIAL_SLOTS: LazyLock<Arc<Semaphore>> =
@@ -331,6 +331,7 @@ pub(crate) enum CredentialRead {
     ProjectKey,
     WorkflowKey,
     Mcp,
+    ManagementKey,
 }
 
 pub(crate) async fn credential_read<T>(

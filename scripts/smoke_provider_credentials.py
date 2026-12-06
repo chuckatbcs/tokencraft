@@ -39,6 +39,12 @@ class TenantConnector(ConnectorHandler):
             self.server.jobs[request] += 1
             self.server.inputs[request] = (key, payload["input"]["prompt"])
             self.server.calls.append((request, "submit", key))
+        if payload["input"]["prompt"] == "restrict the approved fallback" and key == "organization":
+            gate = self.server.gates["restrict the approved fallback"]
+            gate.entered.set()
+            assert gate.release.wait(10)
+            self.reply(200, {"version": 1, "request_id": request, "outcome": {"status": "rejected"}})
+            return
         self.reply(200, {"version": 1, "request_id": request, "outcome": {"status": "accepted", "handle": request}})
 
     def do_GET(self):
@@ -204,15 +210,25 @@ def verify(gateway, directory, settings, session, account, project, case):
     connector.calls, connector.inputs, connector.gates = [], {}, {}
     with ExitStack() as stack:
         stack.enter_context(serve(connector))
+        model, alternate, fallback = "example_image", "example_alternate", "example_image_fallback"
+        catalog = json.loads((ROOT / "examples/connector/catalog.json").read_text())
+        base, = catalog["offers"]
+        catalog["offers"].extend([
+            {**base, "id": alternate, "model": alternate},
+            {**base, "id": fallback, "local_binding": "example-fallback"},
+            {**base, "id": "example_alternate_fallback", "model": alternate, "local_binding": "example-fallback"},
+        ])
+        catalog_path = directory / "tenant-catalog.json"
+        catalog_path.write_text(json.dumps(catalog))
         settings = dict(settings, TOKENCRAFT_PROVIDER_CREDENTIAL_KEY=token_hex(32),
                         TOKENCRAFT_CONNECTOR_TOKEN_EXAMPLE=connector.token,
-                        TOKENCRAFT_CORE_CATALOG=str(ROOT / "examples/connector/catalog.json"))
+                        TOKENCRAFT_CORE_CATALOG=str(catalog_path))
         settings.pop("TOKENCRAFT_LOCAL_CHAT_BINDINGS", None)
         bindings = directory / "tenant-connector.json"
         bindings.write_text(json.dumps({"version": 1, "bindings": [{
-            "name": "example", "revision": "tenant-key-fixture", "tenant_keys": True,
+            "name": name, "revision": "tenant-key-fixture-" + name, "tenant_keys": True,
             "origin": f"http://{HOST}:{connector.server_port}/", "token_env": "TOKENCRAFT_CONNECTOR_TOKEN_EXAMPLE",
-        }]}))
+        } for name in ("example", "example-fallback")]}))
         settings["TOKENCRAFT_CONNECTORS"] = str(bindings)
         stack.enter_context(service("key-api", [gateway], directory, settings, lambda: ready(port)))
 
@@ -233,10 +249,10 @@ def verify(gateway, directory, settings, session, account, project, case):
         def revoke(version):
             call(port, binding + f"/{version}?{project_query}", 204, method="DELETE", headers=session)
 
-        def submit(auth, name, intent, expected=202, *, count=2):
+        def submit(auth, name, intent, expected=202, *, count=2, chosen=model):
             result, _ = call(port, "/v1/image", expected, method="POST",
                              headers={**auth, "Idempotency-Key": intent}, body={
-                                 "model": "example_image", "task": "text_to_image", "prompt": name,
+                                 "model": chosen, "task": "text_to_image", "prompt": name,
                                  "count": count, "aspect_ratio": "1:1",
                              })
             return result
@@ -358,6 +374,89 @@ def verify(gateway, directory, settings, session, account, project, case):
                  })
         check_unsent(held, sibling_auth, "provider_blocked_by_policy")
         print("PASS a project exclusion stopped the queued submission and the trace ended before the provider")
+
+        allowlist_project, _ = call(port, f"/v1/projects?{account_query}", 201, method="POST", headers=session,
+                                    body={"name": "Provider model authorization"})
+        model_auth = principal(allowlist_project["id"])
+        allowlist_query = f"{account_query}&project_id={allowlist_project['id']}"
+        organization = f"{binding}?{account_query}"
+        binding_project = f"{binding}?{allowlist_query}"
+        binding_fallback = f"/v1/provider-credentials/example-fallback?{account_query}"
+
+        def put_credential(scope, version, label, expected=204, **control):
+            return call(port, scope, expected, method="PUT", headers=session,
+                        body={"key": keys[label], "expected_version": version, **control})[0]
+
+        def credential(scope):
+            return call(port, scope, 200, headers=session)[0]
+
+        def quote(chosen, auth=model_auth, **options):
+            path = "/v1/quotes/scoped"
+            if "fallback_offer_ids" in options:
+                path += "?" + urlencode({"pinned_offer_id": chosen})
+            return call(port, path, 200, method="POST", headers=auth, body={
+                "model": chosen, "workload": {"kind": "image", "count": 1, "aspect_ratio": "1:1"}, **options,
+            })[0]
+
+        for invalid in ([], [model, model], ["auto"], ["unrelated-model"]):
+            put_credential(organization, 1, "rotated", 400, allowed_models=invalid)
+        assert credential(organization)["versions"][0]["version"] == 1
+        assert credential(organization)["available_models"] == [alternate, model]
+        call(port, binding_project, 400, method="PUT", headers=session,
+             body={"expected_version": 0, "inherit": True, "allowed_models": [model]})
+        call(port, binding_project, 204, method="PUT", headers=session,
+             body={"expected_version": 0, "inherit": True})
+
+        pinned, _, gate = begin(model_auth, "allowed before organization restriction", "poll")
+        try:
+            put_credential(organization, 1, "rotated", allowed_models=[alternate])
+        finally:
+            gate.release.set()
+        wait_for_status(port, pinned, model_auth, "succeeded", 12)
+        assert operations(pinned) == [(operation, "organization") for operation in ("submit", "poll", "artifact-0", "artifact-1")]
+        assert credential(binding_project)["organization_default"]["allowed_models"] == [alternate]
+        excluded = quote(model)
+        assert excluded.get("selected_offer_id") is None
+        assert any(offer["offer_id"] == model and offer["reason"] == "provider_credential_model_excluded"
+                   for offer in excluded["candidates"])
+
+        put_credential(organization, 2, "replacement")
+        assert credential(organization)["versions"][0]["allowed_models"] == [alternate]
+        put_credential(binding_project, 1, "boundary")
+        assert credential(binding_project)["versions"][0]["allowed_models"] == [alternate]
+        allowed = submit(model_auth, "authentically sealed restrictions", token_hex(16), count=1, chosen=alternate)
+        wait_for_status(port, allowed, model_auth, "succeeded", 12)
+        assert operations(allowed) == [(operation, "boundary") for operation in ("submit", "poll", "artifact-0")]
+
+        put_credential(binding_project, 2, "original", allowed_models=None)
+        assert credential(binding_project)["versions"][0]["allowed_models"] is None
+        with hold_dispatch_boundary(directory, settings, account) as blocked:
+            held = submit(model_auth, "restriction before authorization", token_hex(16), count=1)
+            eventually(blocked, "submission to wait at the authorization boundary", timeout=5)
+            put_credential(binding_project, 3, "rotated", allowed_models=[alternate])
+        check_unsent(held, model_auth, "provider_credential_model_excluded")
+
+        put_credential(binding_project, 4, "organization", allowed_models=None)
+        put_credential(binding_fallback, 0, "boundary", allowed_models=[model])
+        terms = quote(model, fallback_offer_ids=[fallback])
+        assert terms["selected_offer_id"] == model
+        assert terms["input"]["fallback_offer_ids"] == [fallback]
+        gate = Gate("submit")
+        connector.gates["restrict the approved fallback"] = gate
+        stack.callback(gate.release.set)
+        fallback_request, _ = call(port, "/v1/requests", 202, method="POST",
+                                   headers=model_auth | {"Idempotency-Key": token_hex(16)}, body={
+                                       "input": terms["input"], "quote_id": terms["id"], "pinned_offer_id": model,
+                                       "image_prompt": "restrict the approved fallback",
+                                   })
+        try:
+            assert gate.entered.wait(8)
+            put_credential(binding_fallback, 1, "replacement", allowed_models=[alternate])
+        finally:
+            gate.release.set()
+        wait_for_status(port, fallback_request, model_auth, "failed", 12)
+        assert operations(fallback_request) == [("submit", "organization")]
+        print("PASS binding model restrictions preserve accepted jobs, inherit safely, block queued sends, and recheck approved fallbacks")
 
 
 def main():

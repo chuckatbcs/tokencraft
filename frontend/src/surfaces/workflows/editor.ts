@@ -15,7 +15,17 @@ export function addStep(graph: Graph, kind: PrimitiveKind, capabilities: Capabil
   const primitive = capabilities.primitives.find((item) => item.kind === kind);
   const id = nextId(kind, graph.nodes.map((item) => item.id));
   const settings: Step["settings"] = {};
-  if (kind !== "transcription") settings.prompt = { source: "fixed", value: "" };
+  if (kind === "web_search") settings.query = { source: "fixed", value: "" };
+  else if (kind === "web_fetch") settings.url = { source: "fixed", value: "" };
+  else if (kind === "rerank") {
+    settings.query = { source: "fixed", value: "" };
+    settings.document_1 = { source: "fixed", value: "" };
+  }
+  else if (kind === "decision") {
+    settings.input = { source: "fixed", value: "" };
+    settings.question = { source: "fixed", value: "" };
+  }
+  else if (kind !== "transcription") settings.prompt = { source: "fixed", value: "" };
   if (kind === "text") settings.max_output_tokens = { source: "fixed", value: 256 };
   if (kind === "image" || kind === "video") settings.aspect_ratio = { source: "fixed", value: model?.aspect_ratios[0] ?? "16:9" };
   if (kind === "speech_synthesis") settings.voice = { source: "fixed", value: "" };
@@ -28,7 +38,8 @@ export function addStep(graph: Graph, kind: PrimitiveKind, capabilities: Capabil
     settings.resolution = { source: "fixed", value: model?.resolutions[0] ?? "540p" };
   }
   const cap = { text: 50_000_000, image: 250_000_000, video: 1_000_000_000,
-    speech_synthesis: 50_000_000, transcription: 50_000_000 }[kind];
+    speech_synthesis: 50_000_000, transcription: 50_000_000, web_search: 10_000_000, web_fetch: 10_000_000,
+    decision: 10_000_000, rerank: 10_000_000 }[kind];
   return { ...graph, max_usd_nanos: graph.max_usd_nanos + cap,
     nodes: [...graph.nodes, { id, kind, settings, model: model?.id ?? "", title: primitive?.label ?? kind, max_usd_nanos: cap }] };
 }
@@ -40,6 +51,22 @@ export function addLogic(graph: Graph, kind: LogicKind): Graph {
     ...(kind === "condition" ? { condition: "is_true" } : { select_type: "text" }),
   };
   return { ...graph, nodes: [...graph.nodes, step] };
+}
+
+export function addDateTime(graph: Graph): Graph {
+  const id = nextId("clock", graph.nodes.map((node) => node.id));
+  const step: Step = {
+    id, kind: "date_time", title: "Run date and time", model: "", max_usd_nanos: 0,
+    settings: { timezone: { source: "fixed", value: "UTC" }, format: { source: "fixed", value: "rfc3339" } },
+  };
+  return { ...graph, nodes: [...graph.nodes, step] };
+}
+
+export function addApproval(graph: Graph): Graph {
+  const id = nextId("approval", graph.nodes.map((node) => node.id));
+  return { ...graph, nodes: [...graph.nodes, {
+    id, kind: "approval", title: "Human review", model: "", max_usd_nanos: 0, settings: {},
+  }] };
 }
 
 export function addTool(graph: Graph, binding: ToolBinding, operation: ToolOperation): Graph {
@@ -81,11 +108,12 @@ export function defaultBinding(source: Binding["source"], setting: Setting, grap
     return { source, step: graph.nodes.find((item) => canWire(graph, { source, step: item.id }, { step, setting }))?.id ?? "" };
   }
   if (source === "template") return { source, text: "" };
-  return { source, value: setting.kind === "integer" ? 1 : setting.kind === "boolean" ? true : "" };
+  return { source, value: setting.kind === "integer" ? (step.kind === "condition" || step.kind === "select" ? 0 : 1)
+    : setting.kind === "boolean" ? true : "" };
 }
 
 export function bindingModes(setting: Setting, step: Step): { value: Binding["source"]; label: string }[] {
-  if (step.kind === "select" && (setting.name === "condition" || !["text", "boolean"].includes(setting.kind))) {
+  if (step.kind === "select" && (setting.name === "condition" || !["text", "boolean", "integer"].includes(setting.kind))) {
     return [{ value: "step", label: "Connected step" }];
   }
   if (isFileInput(setting.kind)) return [
@@ -95,7 +123,8 @@ export function bindingModes(setting: Setting, step: Step): { value: Binding["so
   return [
     { value: "fixed", label: "Fixed value" },
     { value: "request", label: "Request input" },
-    ...(setting.kind !== "integer" ? [{ value: "step" as const, label: "Connected step" }] : []),
+    ...(setting.kind !== "integer" || step.kind === "condition" || step.kind === "select"
+      ? [{ value: "step" as const, label: "Connected step" }] : []),
     ...(setting.kind === "text" ? [{ value: "template" as const, label: "Template" }] : []),
   ];
 }

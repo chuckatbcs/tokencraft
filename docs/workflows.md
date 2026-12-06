@@ -35,7 +35,7 @@ Only published application keys with `runs:submit` can invoke that endpoint. Use
 
 If cancellation returns `503 cancellation_busy`, wait for `Retry-After` and retry cancellation of the same run. The run's cancellation and child cleanup commit together.
 
-An application can have two active runs across all its keys and API replicas. A workflow can have ten active runs across all applications and draft tests. Queued, running, and reconciling runs count toward capacity. On `429` with `active_request_limit`, wait for the `Retry-After` delay and retry with the same body and idempotency key. An identical replay of an already admitted run still returns its receipt.
+An application can have two active runs across all its keys and API replicas. A workflow can have ten active runs across all applications and draft tests. Queued, running, reconciling, and review-paused runs count toward capacity. On `429` with `active_request_limit`, wait for the `Retry-After` delay and retry with the same body and idempotency key. An identical replay of an already admitted run still returns its receipt.
 
 Draft tests and published runs can return `503 database_busy` when admission reaches its database limit. Wait for `Retry-After` and retry with the same body and idempotency key.
 
@@ -59,7 +59,7 @@ For `503 receipt_recovery_busy`, wait the number of seconds in `Retry-After` and
 
 Workflow versions pin the graph. The backend checkpoints runs under database leases and replays child admission using a stable step key. Each generation step passes the current project allocation and provider policy checks. Each tool step pins a reviewed project binding and an operation revision. Media results are accessed under the workflow's existing project and app scope.
 
-Admission reserves the sum of the generation step caps in the current UTC month. That reservation counts toward organization and project estimate budgets and toward the published app’s client budget, if configured. A run that exceeds a budget returns `409 monthly_budget_exceeded` before any step is admitted. As each child is admitted, its estimated spend moves from the run reservation into that request’s budget record in the same transaction. A run ending releases its unused reservation. Child requests use the parent’s UTC month even across a month boundary.
+Admission reserves the sum of the generation step caps. The reservation counts toward organization and project estimate budgets, the published app's client budgets, and any budget for the supplied customer reference. A run that exceeds a monthly budget returns `409 monthly_budget_exceeded` before any step is admitted. Other client limits return `409 client_budget_exceeded`. Each admitted child transfers its estimated spend from the run reservation into its own budget record in the same transaction. Ending a run releases the unused reservation. Monthly accounting uses the parent's original UTC month. Daily and weekly client accounting uses the child's admission time and includes outstanding reservations across reset boundaries. [Client budget windows](api-contracts.md#limit-a-clients-estimated-spend)
 
 Runs have a 30-minute deadline. When the worker processes a due run past that deadline, PostgreSQL records `expired` and releases its unused reservation even if the saved checkpoint is unreadable. The status endpoint reports `run_deadline_exceeded`. Workers need a current lease to start a child or save a checkpoint. Previously admitted children retain their own execution and accounting.
 
@@ -83,6 +83,113 @@ For a draft test, choose **Existing result** for a media field and enter the res
 An image or video step can override its output format, quality, dimensions, or style when a scoped offer can honor the combination. In a draft graph, put these fields in the step's optional `output` object, such as `{"format":"mp4","style":"comic"}`. Unspecified fields inherit from the project, organization, and gateway in that order. Open the child request to review the requested and applied settings.
 
 When a video step uses a private first frame, the gateway evaluates the configured routing policy and prices across eligible connectors that accept workflow frames. The gateway encrypts the PNG in a separate queue attachment and removes it when the submit payload is cleared. The frame bytes are excluded from the child's warm history and archive.
+
+## Search reviewed public sources in a workflow
+
+Add **Web search** from the workflow component library, choose a model and its exact reviewed offer, and set the step spending cap. Connect **Search query** to a request input, the text from a previous step, or a template. A fixed query also works. Supply plain language up to 800 UTF-8 bytes and choose one to ten results. The connector uses the offer’s reviewed source domains.
+
+```json
+{
+  "id": "research",
+  "title": "Research",
+  "kind": "web_search",
+  "model": "reviewed-web-search",
+  "pinned_offer_id": "exa-reviewed-search",
+  "max_usd_nanos": 10000000,
+  "settings": {
+    "query": {"source":"request","field":"topic"},
+    "max_results": {"source":"fixed","value":5}
+  }
+}
+```
+
+Connect the search output to a text step or a template such as `{{step.research}}`. It supplies a bounded JSON projection of untrusted citations and excerpts. A named response output returns `type: "web_search"`, its native `request_id`, `results`, projected `text`, and `expires_at` to callers with `outputs:read`. The run timeline retains the child receipt. The named result follows native search retention and disappears on a fresh read after expiry or removal. A downstream inference already admitted has its own ordinary retention and receipt.
+
+Each executed search uses one priced request and participates in the workflow’s step cap, total reservation, current scope, and outbound data policies. If the exact offer loses eligibility, the step cannot switch to a different offer. Retrying the same workflow invocation preserves its original run and child receipt. Explicit reuse in a new run reruns search and the steps that depend on it. Upgrade API and workflow workers before publishing search graphs, and keep referenced search offers available until queued runs drain. [Governed Web Search and connector setup](api-schema.md#search-reviewed-public-sources)
+
+## Read a cached public page in a workflow
+
+Add **Web fetch**, choose its exact reviewed offer, and enter a fixed public HTTPS **Page URL**. The URL accepts up to 2,048 UTF-8 bytes and excludes credentials, ports, queries, and fragments. The connector checks the offer's reviewed domain allowlist and asks Exa for the cached copy of that exact page. The destination cannot come from a run input, template, or previous step.
+
+```json
+{
+  "id": "source",
+  "title": "Read the source",
+  "kind": "web_fetch",
+  "model": "reviewed-web-fetch",
+  "pinned_offer_id": "exa-reviewed-fetch",
+  "max_usd_nanos": 10000000,
+  "settings": {
+    "url": {"source":"fixed","value":"https://www.example.org/evidence"}
+  }
+}
+```
+
+Connect the output to a text step or a template such as `{{step.source}}` for a bounded excerpt marked as untrusted source data. A named output sourced directly from the fetch step has type `web_fetch` and contains its native `request_id`, projected `text`, `expires_at`, and `page` for callers with `outputs:read`. A cached page includes its HTTPS citation, text, and truncation flag. A successful cache miss has `page: null` and supplies a short text status downstream. After the child result expires or is erased, fresh reads omit the named output. A downstream request already admitted follows its own retention rules.
+
+Each fetch uses one priced request under the step cap, aggregate reservation, and current scope and outbound policies. The step stays pinned to its configured offer. Retrying the same invocation recovers its original run and child receipt. Explicit reuse in a new run executes the fetch and its dependent steps again. Upgrade workflow API and worker processes before saving or publishing fetch graphs, and keep the exact offers available until queued runs drain. [Governed Web Fetch and connector setup](api-schema.md#fetch-a-cached-public-page)
+
+## Rank text candidates
+
+Add **Rerank** and choose an exact reviewed text reranking offer. Bind **Ranking query** and one to eight ordered **Candidate** fields to fixed text, request text, a previous text step, or a template. A **Web search** or **Web fetch** step supplies one candidate through its bounded source projection. Each query and candidate accepts up to 4,000 UTF-8 bytes. Choose how many results to keep. The default is three or the number of candidates, whichever is smaller.
+
+```json
+{
+  "id": "rank",
+  "title": "Rank candidate sources",
+  "kind": "rerank",
+  "model": "reviewed-reranker",
+  "pinned_offer_id": "reviewed-rerank-offer",
+  "max_usd_nanos": 10000000,
+  "settings": {
+    "query": {"source":"request","field":"question"},
+    "document_1": {"source":"step","step":"research"},
+    "document_2": {"source":"request","field":"candidate"},
+    "top_n": {"source":"fixed","value":1}
+  }
+}
+```
+
+Connect the result to a Text step or a text comparison. The workflow supplies selected excerpts in ranked order and marks them as untrusted source data. It resolves the original candidates while the run is active, using retained source receipts where applicable. A downstream step that still needs an expired ranking or source stops before it sends. A generation already admitted has its own receipt and retention rules.
+
+A named output sourced directly from **Rerank** contains `type: "rerank"`, the child `request_id`, `ranking`, and `expires_at` for callers with `outputs:read`. Each ranking item contains the original zero-based `index` and the provider's `score`. The named output follows the ranking receipt's expiry and erasure. To publish a text answer, connect the result to **Generate text** and publish that step's output.
+
+The offer charges for the number of submitted candidates and is subject to the step cap, run reservation, and current scope and outbound policies. Retrying a workflow invocation recovers its original receipt, while explicit reuse in a new run reruns ranking and dependent steps. Keep a queued run's exact offer available until it drains, and upgrade the workflow API and workers before publishing Rerank graphs. [Native rerank](api-schema.md#rerank-retrieval-candidates)
+
+## Route on a typed decision
+
+Add **Decision** and choose an exact offer that declares structured chat output. Give it a fixed question of up to 512 UTF-8 bytes. Bind **Decision input** to request text, a prior text output, a template, or fixed text. The input uses the workflow text limit and the native decision's encoded input budget. A configured step cap applies to the actual input when the step runs.
+
+```json
+{
+  "id": "review",
+  "title": "Check the note",
+  "kind": "decision",
+  "model": "reviewed-structured-chat",
+  "pinned_offer_id": "reviewed-production-offer",
+  "max_usd_nanos": 10000000,
+  "settings": {
+    "input": {"source":"request","field":"note"},
+    "question": {"source":"fixed","value":"Does the note require follow-up?"}
+  }
+}
+```
+
+Choose an **Answer format** to match the inputs on later steps.
+
+- **Boolean** is the default. Wire its Boolean port to **Is true**.
+- **Choice** accepts 2 to 16 distinct labels. Set `decision_answer` to `{"type":"choice","options":["continue","review"]}`. Wire the chosen label to **Text equals** or to a text input.
+- **Score** accepts inclusive integer bounds from −10,000 to 10,000. Set `decision_answer` to `{"type":"score","min":-2,"max":2}`. Wire the integer to a numeric condition. A threshold may be zero or negative.
+
+Connect a Condition's True and False ports to the steps you want to run, then use **Select** to join the branches. The workflow author defines the branches and answer choices. The native [Decisions API](api-schema.md#request-a-typed-decision) validates answers before a branch can run. An invalid or unavailable answer stops the workflow.
+
+A named output wired directly from a Decision returns `type: "decision"` for Boolean, `"decision_choice"` for Choice, or `"decision_score"` for Score. Each includes the native `request_id`, typed `value`, and `expires_at` for callers with `outputs:read`. The answer disappears from fresh reads when the child result expires or is erased. Previously executed branches have their own receipts and retention rules. The step uses the workflow's project and client permissions, outbound policies, and aggregate reservation, and stays on the reviewed offer. Retrying an invocation recovers the original run and receipts. Explicit output reuse in a new run reevaluates the decision and dependent steps. Upgrade API and workflow workers before publishing decision graphs.
+
+## Use the run date and time
+
+Add **Run date and time** from the component library. Choose an IANA time zone and an output format, then connect its text result to a step, a template such as `{{step.clock_1}}`, or a named response output. The step uses the gateway's recorded admission time, so a queued run, a worker retry, and an idempotent replay agree on the timestamp. Each new run uses its own admission time, including a run that reuses independent outputs.
+
+The workflow definition uses `kind: "date_time"`, `model: ""`, and `max_usd_nanos: 0`. Optional settings are fixed text bindings. `timezone` defaults to `UTC` and follows the selected zone's daylight saving rules. `format` accepts `rfc3339` for a timestamp with a UTC offset, `date` for the local `YYYY-MM-DD`, or `unix_seconds` for epoch seconds. Every format produces text. The step runs locally with zero provider calls and no inference reservation. Upgrade workflow API and worker processes together before saving a clock step.
 
 ## Add conditions and branch results
 
@@ -112,7 +219,32 @@ Admission still validates both branches against the project’s catalog and tool
 
 The graph uses the existing draft schema. A Condition step has `kind: "condition"`, an empty `model`, a zero cap, a `condition` operator such as `"is_true"`, and a `settings.left` binding. Binary operators also use `settings.right`. A gated step sets `"when": {"condition":"route","outcome":true}`. A Select step has `kind: "select"`, an empty `model`, a zero cap, a `select_type`, and bindings in `settings.condition`, `settings.on_true`, and `settings.on_false`. Supply Boolean inputs as JSON `true` or `false`. Boolean response outputs use `{"type":"boolean","value":false}`.
 
-**Proposal.** Add structured output fields for routing on model classifications or tool metadata. With production usage data, evaluate path-aware budget estimates, independent branch scheduling, and test coverage across distinct outcomes. Loops and human approval need their own execution and recovery semantics.
+**Proposal.** Add structured output fields for routing on model classifications or tool metadata. With production usage data, evaluate path-aware budget estimates, independent branch scheduling, and test coverage across distinct outcomes.
+
+## Pause for human review
+
+Add **Human review** from **Flow control** and give the step a name that tells the reviewer what they are deciding. Connect its Boolean output to the **Value** input of an **Is true** Condition. Connect that Condition’s **True** port to **Run when** on any work that needs approval. A named Boolean output can record the decision for the calling app. Add a **Select** if the workflow should return a result on both paths.
+
+```json
+{
+  "id": "approval",
+  "title": "Approve this draft for generation?",
+  "kind": "approval",
+  "model": "",
+  "max_usd_nanos": 0,
+  "settings": {}
+}
+```
+
+When the run reaches this step, **Runs** shows **Awaiting review**. A project administrator can open the run and choose **Approve and resume** or **Decline and resume**. The workflow receives `true` or `false` on that step and continues the original run. Use the condition to decide which downstream action follows each outcome. The gateway checks current routing policies and spending controls when later work is admitted.
+
+The pending review survives an API or worker restart. It releases the execution lease and retains the run’s existing deadline, active-run slot, and unused reservation. Canceling or expiring the run closes its pending review. A review step consumes no provider call and adds no inference charge. Workflows with review steps require a fresh run when changing inputs, and each approval applies only to the run where it was recorded.
+
+Status reads report `awaiting_review` and a `reviews` array with exact step IDs, request timestamps, and run deadlines. A decided entry separately includes `approved` and `decided_at`. Workflow app keys with `runs:read` can inspect the state and history under their normal scope. Reviewer identities are retained for database audit. Status and review responses carry no reviewer ID or private run content from the review itself. The Rust and TypeScript SDK `wait` methods return when a run reaches a terminal state or needs review. Call `wait` again after a review is resolved.
+
+The console sends the decision to `POST /v1/projects/{project_id}/workflows/{workflow_id}/runs/{run_id}/reviews/{node_id}?account_id={account_id}` with `{"approved":true}` or `{"approved":false}` and the administrator’s authenticated browser session. Repeat the same choice if a response was lost. A different choice after a decision has been recorded returns `409`. Publishing still requires a successful test of the saved draft.
+
+Apply migration `0202_workflow_run_reviews.sql`, refresh the runtime grants, and upgrade gateway API and workflow workers before importing or saving a graph with human review. The editor offers the component when the gateway advertises `approval_step`. [OpenRouter human review pattern](https://openrouter.ai/blog/tutorials/human-in-the-loop-tools/)
 
 ## Receive terminal events
 

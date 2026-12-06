@@ -67,6 +67,20 @@ test("creation keeps the original intent across reloads without storing a signin
   assert.equal(reloaded.pendingWebhookCreation(scope), undefined);
 });
 
+test("trace creation keeps its exact sampling rate and rejects malformed stored rates", (t) => {
+  const records = storage(t);
+  const scope = creationStorageKey("owner", "account", "sampled-project");
+  const input = { name: "Sampled traces", destination_id: "collector", client_ref: null, format: "otlp", sampling_basis_points: 0 };
+  const attempt = stageWebhookCreation(scope, input);
+  assert.deepEqual(pendingWebhookCreation(scope), attempt);
+  for (const sampling_basis_points of [-1, 10_001, 0.125, "1250"]) {
+    records.set(scope, JSON.stringify({ ...attempt, input: { ...input, sampling_basis_points } }));
+    assert.equal(pendingWebhookCreation(scope), undefined);
+  }
+  records.set(scope, JSON.stringify({ ...attempt, input: { ...input, format: "budget" } }));
+  assert.equal(pendingWebhookCreation(scope), undefined);
+});
+
 test("creation ignores malformed or stale stored intent", (t) => {
   const records = storage(t);
   const scope = creationStorageKey("owner", "account", "stale-project");

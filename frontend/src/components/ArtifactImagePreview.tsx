@@ -4,8 +4,8 @@ import { readArtifact, type ArtifactReference, type ArtifactRetryReason } from "
 
 type Preview = { progress: "loading" | ArtifactRetryReason } | { source: string } | { error: string };
 
-export function ArtifactImagePreview({ path, reference, contentType, alt }: {
-  path: string; reference: ArtifactReference; contentType: string; alt: string;
+export function ArtifactImagePreview({ path, reference, contentType, alt, transparency = false }: {
+  path: string; reference: ArtifactReference; contentType: string; alt: string; transparency?: boolean;
 }) {
   const container = useRef<HTMLDivElement>(null);
   const [preview, setPreview] = useState<Preview>({ progress: "loading" });
@@ -43,6 +43,7 @@ export function ArtifactImagePreview({ path, reference, contentType, alt }: {
 
   return <div ref={container} className="bg-surface2">
     {"source" in preview ? <img className="max-h-80 w-full object-contain" src={preview.source} alt={alt}
+      style={transparency ? { backgroundImage: "conic-gradient(#fff 25%, #d1d5db 0 50%, #fff 0 75%, #d1d5db 0)", backgroundSize: "16px 16px" } : undefined}
       onError={() => setPreview({ error: "The image could not be displayed." })} />
       : "error" in preview ? <div className="space-y-2 p-3 text-sm">
         <p className="text-rose-600 dark:text-rose-300" role="alert">{preview.error}</p>

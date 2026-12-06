@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Check, Copy, Plus, Trash2 } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { Button, Card, Input, Label } from "@/components/ui";
 import { UserAvatar } from "@/components/UserAvatar";
 import { api, ApiError, isDefiniteClientRejection, type ApiAccountUser, type ApiKeyItem } from "@/lib/api";
@@ -8,7 +8,9 @@ import { useAuth } from "@/lib/auth";
 import { useOrg } from "@/lib/org";
 import { gatewayEnabled, withProject } from "@/lib/gateway";
 import { useProject } from "@/surfaces/projects/ProjectScope";
+import { MonthlyBudgetEditor } from "@/surfaces/projects/MonthlyBudgetEditor";
 import { WorkspaceHeader } from "./WorkspacePage";
+import { BudgetAlertHistory } from "./usage/BudgetAlertHistory";
 
 const keyRequestTimeoutMs = 15_000;
 
@@ -24,10 +26,13 @@ export default function Keys() {
   if (!user || loading || !current) return null;
   const projectKeys = gatewayEnabled && (current.role === "owner" || current.role === "admin")
     ? withProject(withScope("/projects/keys"), project?.id) : undefined;
-  return <AccountKeys key={`${user.id}/${current.account_id}`} accountId={current.account_id} projectKeys={projectKeys} />;
+  return <AccountKeys key={`${user.id}/${current.account_id}`} accountId={current.account_id} projectKeys={projectKeys}
+    inventory={projectKeys ? withScope("/keys/inventory") : undefined} />;
 }
 
-function AccountKeys({ accountId, projectKeys }: { accountId: string; projectKeys?: string }) {
+function AccountKeys({ accountId, projectKeys, inventory }: { accountId: string; projectKeys?: string; inventory?: string }) {
+  const [params, setParams] = useSearchParams();
+  const selected = inventory ? params.get("credential_id") : null;
   const formId = useId();
   const [keys, setKeys] = useState<ApiKeyItem[] | null>(null);
   const [creators, setCreators] = useState<Record<string, ApiAccountUser>>({});
@@ -36,7 +41,7 @@ function AccountKeys({ accountId, projectKeys }: { accountId: string; projectKey
   const [revision, setRevision] = useState(0);
 
   // One-time secret from the most recent creation (cleared on navigation/reload — by design).
-  const [minted, setMinted] = useState<{ title: string; secret: string } | null>(null);
+  const [minted, setMinted] = useState<{ title: string; secret: string; expiresAt: string | null } | null>(null);
 
   const [showForm, setShowForm] = useState(false);
   const [title, setTitle] = useState("");
@@ -102,7 +107,7 @@ function AccountKeys({ accountId, projectKeys }: { accountId: string; projectKey
     void changeKey("create", async (signal) => {
       const { api_key, secret } = await api.createApiKey(accountId, title.trim(), description.trim() || undefined, signal);
       if (!api_key || typeof secret !== "string" || !secret) throw new Error("Incomplete key issuance response");
-      setMinted({ title: api_key.title, secret });
+      setMinted({ title: api_key.title, secret, expiresAt: api_key.expires_at });
       setTitle("");
       setDescription("");
       setShowForm(false);
@@ -115,17 +120,24 @@ function AccountKeys({ accountId, projectKeys }: { accountId: string; projectKey
   }
 
   const writing = pendingWrite !== null;
+  const shownKeys = selected ? keys?.filter(key => key.id === selected) ?? null : keys;
 
   return (
     <div className="mx-auto max-w-7xl space-y-5">
       <WorkspaceHeader title="Organization API keys" actions={<>
         {projectKeys && <Link to={projectKeys} className="text-sm font-medium text-brand hover:underline">Project API keys</Link>}
-        <Button type="button" disabled={writing || Boolean(minted)} aria-expanded={showForm} onClick={() => setShowForm((v) => !v)}>
+        {inventory && <Link to={inventory} className="text-sm font-medium text-brand hover:underline">Credential inventory</Link>}
+        {selected && <Button type="button" variant="ghost" size="sm" onClick={() => setParams(current => {
+          const next = new URLSearchParams(current);
+          next.delete("credential_id");
+          return next;
+        })}>Show all organization keys</Button>}
+        {!selected && <Button type="button" disabled={writing || Boolean(minted)} aria-expanded={showForm} onClick={() => setShowForm((v) => !v)}>
           {showForm ? "Close form" : <><Plus className="h-4 w-4" aria-hidden /> Create key</>}
-        </Button>
+        </Button>}
       </>} />
 
-      {showForm && (
+      {showForm && !selected && (
         <Card className="p-5">
           <form onSubmit={create}>
             <fieldset className="min-w-0 space-y-4" disabled={writing}>
@@ -165,7 +177,7 @@ function AccountKeys({ accountId, projectKeys }: { accountId: string; projectKey
         </Card>
       )}
 
-      {minted && <MintedSecret title={minted.title} secret={minted.secret} onDismiss={() => setMinted(null)} />}
+      {minted && <MintedSecret {...minted} onDismiss={() => setMinted(null)} />}
 
       {error && <p role="alert" className="rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-500">{error}</p>}
       {readError && <p role="alert" className="rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-500">
@@ -186,20 +198,20 @@ function AccountKeys({ accountId, projectKeys }: { accountId: string; projectKey
               </tr>
             </thead>
             <tbody>
-              {keys === null ? (
+              {shownKeys === null ? (
                 <tr>
                   <td colSpan={6} className="px-5 py-4 text-muted">
                     {readError ? "API keys unavailable." : "Loading…"}
                   </td>
                 </tr>
-              ) : keys.length === 0 ? (
+              ) : shownKeys.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-5 py-4 text-muted">
-                    No API keys yet — create one to start calling the API.
+                    {selected ? "This credential is unavailable in the current organization key list." : "No API keys yet — create one to start calling the API."}
                   </td>
                 </tr>
               ) : (
-                keys.map((k) => {
+                shownKeys.map((k) => {
                   const creator = creators[k.created_by_user_id];
                   return (
                     <tr key={k.id} className="border-b border-border/60 last:border-0">
@@ -223,7 +235,7 @@ function AccountKeys({ accountId, projectKeys }: { accountId: string; projectKey
                       <td className="px-5 py-3 text-muted">{new Date(k.created_at).toLocaleDateString()}</td>
                       {/* Last used: date AND time. */}
                       <td className="px-5 py-3 text-muted">
-                        {k.last_used_at ? new Date(k.last_used_at).toLocaleString() : "never"}
+                        {k.last_used_at ? new Date(k.last_used_at).toLocaleString() : "No observation recorded"}
                       </td>
                       <td className="px-5 py-3 text-right">
                         <button
@@ -243,12 +255,18 @@ function AccountKeys({ accountId, projectKeys }: { accountId: string; projectKey
           </table>
         </div>
       </Card>
+      {selected && shownKeys?.length ? <Card className="space-y-2 p-4">
+        <h2 className="font-semibold">Exact-key spending limit</h2>
+        <MonthlyBudgetEditor key={selected} target="credential" disabled={writing}
+          path={`/v1/accounts/${encodeURIComponent(accountId)}/api_keys/${encodeURIComponent(selected)}/budget`} />
+      </Card> : null}
+      {selected && <BudgetAlertHistory scope={{ account_id: accountId }} revision={String(revision)} credentialId={selected} />}
     </div>
   );
 }
 
 /** The one-time secret reveal — visible until dismissed or the page changes. */
-function MintedSecret({ title, secret, onDismiss }: { title: string; secret: string; onDismiss: () => void }) {
+function MintedSecret({ title, secret, expiresAt, onDismiss }: { title: string; secret: string; expiresAt: string | null; onDismiss: () => void }) {
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
@@ -269,6 +287,9 @@ function MintedSecret({ title, secret, onDismiss }: { title: string; secret: str
           <p className="mt-0.5 text-xs text-muted">
             This is the only time it will be shown. If you lose it, delete the key and create a new one.
           </p>
+          {expiresAt && <p className="mt-1 text-xs text-muted">Expires <time dateTime={expiresAt}>{new Intl.DateTimeFormat(undefined, {
+            dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
+          }).format(new Date(expiresAt))} UTC</time>.</p>}
           <code className="mt-3 block select-all break-all rounded-lg bg-surface2 px-3 py-2 font-mono text-[13px] text-fg">
             {secret}
           </code>

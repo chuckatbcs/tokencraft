@@ -8,7 +8,7 @@ use crate::{
     VideoOutput,
 };
 
-const MAX_ARTIFACT_BYTES: u32 = 8 * 1024 * 1024;
+pub(super) const MAX_ARTIFACT_BYTES: u32 = 8 * 1024 * 1024;
 pub(super) const SHA256_HEADER: &str = "x-tokencraft-content-sha256";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -113,13 +113,7 @@ impl TokenCraftClient {
         artifact: &ArtifactRef,
         location: ArtifactLocation,
     ) -> Result<VerifiedArtifact, Error> {
-        if !(0..8).contains(&artifact.slot)
-            || !(1..=MAX_ARTIFACT_BYTES).contains(&artifact.byte_length)
-            || artifact.sha256.len() != 64
-            || !artifact.sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(Error::InvalidInput("supply a valid saved artifact reference"));
-        }
+        validate_artifact_ref(artifact)?;
         let prefix = match location {
             ArtifactLocation::Warm => "/artifacts",
             ArtifactLocation::Archived => "/content/artifacts",
@@ -127,6 +121,17 @@ impl TokenCraftClient {
         let request = self.request_for(Method::GET, id, &format!("{prefix}/{}", artifact.slot))?;
         self.download_verified(request, id, Some(artifact), MAX_ARTIFACT_BYTES as usize).await
     }
+}
+
+pub(super) fn validate_artifact_ref(artifact: &ArtifactRef) -> Result<(), Error> {
+    if !(0..8).contains(&artifact.slot)
+        || !(1..=MAX_ARTIFACT_BYTES).contains(&artifact.byte_length)
+        || artifact.sha256.len() != 64
+        || !artifact.sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Error::InvalidInput("supply a valid saved artifact reference"));
+    }
+    Ok(())
 }
 
 pub(super) fn valid_content_type(value: &str) -> bool {
@@ -159,7 +164,7 @@ pub(super) async fn verify_download(
     let mime = header(CONTENT_TYPE.as_str())
         .filter(|value| {
             if reference.is_some() {
-                matches!(*value, "image/png" | "video/mp4" | "audio/wav" | "model/gltf-binary")
+                matches!(*value, "image/png" | "image/svg+xml" | "image/jpeg" | "image/webp" | "image/gif" | "video/mp4" | "audio/wav" | "model/gltf-binary")
             } else {
                 valid_content_type(value)
             }

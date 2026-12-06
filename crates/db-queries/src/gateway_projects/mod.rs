@@ -8,10 +8,13 @@ mod delete_grant;
 mod ensure_default;
 mod find_credential;
 mod insert_key;
+pub mod workload_key;
 mod is_owner_default_project;
 mod list_grants;
 mod list_keys;
 mod list_principals;
+pub mod credential_budget;
+pub mod principal_budget;
 mod list_projects;
 mod lock_credential;
 mod lock_member_access;
@@ -60,11 +63,13 @@ pub struct PrincipalRow {
 }
 
 pub struct KeyRow {
+    pub workload_binding: Option<String>,
     pub id: GatewayProjectKeyId,
     pub principal_id: GatewayPrincipalId,
     pub key_prefix: String,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub lifetime_policy_blocked: bool,
 }
 
 pub struct CredentialScope {
@@ -74,4 +79,7 @@ pub struct CredentialScope {
     pub principal_id: GatewayPrincipalId,
     pub scopes: Vec<String>,
     pub client_ref: Option<String>,
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
 }

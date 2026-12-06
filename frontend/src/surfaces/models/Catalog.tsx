@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { Compass, LayoutGrid, Rows3, Search, TrendingDown, TrendingUp, X } from "lucide-react";
-import { Badge, Button, Container, Input, Select, ToggleChips } from "@/components/ui";
+import { Compass, History, LayoutGrid, Rows3, Search, TrendingDown, TrendingUp, X } from "lucide-react";
+import { Badge, Button, Container, Input, Select, ToggleChips, buttonClass } from "@/components/ui";
 import { Sparkline } from "@/components/Sparkline";
 import { ModelCard } from "@/components/ModelCard";
 import { ModelIcon } from "@/components/ModelArt";
 import { MODELS, MODALITY_LABEL, PROVIDERS, type Modality } from "@/lib/catalog";
 import { SORTS, rankModels, sortMetric, type RankedModel, type SortKey } from "@/lib/model-stats";
 import { cn } from "@/lib/cn";
+import { gatewayEnabled } from "@/lib/gateway";
 import { ModelAdvisor } from "./ModelAdvisor";
 import "./catalog.css";
 
@@ -98,7 +99,15 @@ export default function Catalog() {
       <section className="catalog-banner border-b border-border" aria-labelledby="catalog-title">
         <Container className="pb-5 pt-6 sm:py-8">
           <div className="motion-safe:animate-fade-up">
-            <h1 id="catalog-title" className="font-display text-4xl font-extrabold tracking-tight sm:text-5xl">Model catalog</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h1 id="catalog-title" className="font-display text-4xl font-extrabold tracking-tight sm:text-5xl">Model catalog</h1>
+              {gatewayEnabled && <div className="flex flex-wrap gap-2">
+                <Link to="/compare?view=project&catalog=prices" className={buttonClass({ variant: "outline" })}>Project model prices</Link>
+                <Link to="/models/releases" className={buttonClass({ variant: "outline" })}>
+                  <History className="h-4 w-4" aria-hidden /> Model releases
+                </Link>
+              </div>}
+            </div>
             <div className="mt-4 flex flex-wrap items-center gap-2.5 sm:mt-5 sm:gap-3">
               <div role="search" className="group relative w-full min-w-0 flex-1">
                 <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-muted group-focus-within:text-brand motion-safe:transition-colors" aria-hidden="true" />

@@ -21,7 +21,7 @@ use super::super::requests::{
 };
 use super::super::routing_policy::Policies;
 use super::graph::{Binding, InputValues, Kind, Node, Output, Value, ValueType};
-use super::{input_assets, logic, management, planner, reuse, tool_execution, uploads};
+use super::{decision, input_assets, logic, management, planner, rerank, reuse, tool_execution, uploads, web_fetch, web_retrieval, web_search};
 use super::Security;
 use crate::error::{ApiError, ApiResult};
 
@@ -44,6 +44,8 @@ pub(super) struct Step {
 pub(super) struct State {
     pub inputs: InputValues,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_processing_regions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_fingerprints: Option<BTreeMap<String, String>>,
     pub outputs: BTreeMap<String, Output>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -59,10 +61,11 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn new(inputs: InputValues, security: &Security) -> ApiResult<Self> {
+    pub fn new(inputs: InputValues, security: &Security, cell_processing_regions: Option<Vec<String>>) -> ApiResult<Self> {
         Ok(Self {
             input_fingerprints: Some(reuse::fingerprints(security, &inputs)?),
             inputs,
+            cell_processing_regions,
             outputs: BTreeMap::new(),
             skipped: BTreeSet::new(),
             steps: Vec::new(),
@@ -137,13 +140,27 @@ pub(super) async fn advance(runtime: &Runtime, row: db::Run) -> ApiResult<()> {
     let plan = graph.compile().map_err(|_| unavailable())?;
     let Some(node) = plan
         .nodes
-        .into_iter()
+        .iter().copied()
         .find(|node| !state.outputs.contains_key(&node.id) && !state.skipped.contains(&node.id))
     else {
         state.inputs.clear();
         return checkpoint(runtime, &row, state, "succeeded", 0).await;
     };
 
+    let select_template = node.kind == Kind::Select
+        && node.settings.values().any(|binding| matches!(binding, Binding::Template { .. }));
+    if node.kind == Kind::Condition || select_template {
+        let hydrated = async {
+            web_retrieval::hydrate_inputs(runtime, &row, node, &mut state).await?;
+            decision::hydrate_inputs(runtime, &row, node, &mut state).await?;
+            rerank::hydrate_inputs(runtime, &row, &plan.nodes, node, &mut state).await
+        }.await;
+        match hydrated {
+            Ok(()) => {},
+            Err(ApiError::ResultReadBusy) => return checkpoint(runtime, &row, state, "running", 2).await,
+            Err(error) => return Err(error),
+        }
+    }
     match logic::action(node, &state.inputs, &state.outputs, &state.skipped) {
         Ok(logic::Action::Skip) => {
             state.skipped.insert(node.id.clone());
@@ -155,6 +172,21 @@ pub(super) async fn advance(runtime: &Runtime, row: db::Run) -> ApiResult<()> {
         }
         Ok(logic::Action::Dispatch) => {}
         Err(_) => return fail(runtime, &row, state, &node.id, "logic_input_unavailable").await,
+    }
+
+    if node.kind == Kind::Approval {
+        let Some(approved) = db::review_value(&runtime.pool, &row.id, &node.id).await? else {
+            db::park_review(&runtime.pool, &row.id, row.lease, &node.id).await?;
+            return Ok(());
+        };
+        state.outputs.insert(node.id.clone(), Output::Boolean { value: approved });
+        return checkpoint(runtime, &row, state, "running", 0).await;
+    }
+
+    if node.kind == Kind::DateTime {
+        let clock = super::date_time::Clock::from_node(node).map_err(|_| unavailable())?;
+        state.outputs.insert(node.id.clone(), clock.output(row.created_at));
+        return checkpoint(runtime, &row, state, "running", 0).await;
     }
 
     if node.kind == Kind::Tool {
@@ -211,7 +243,7 @@ pub(super) async fn advance(runtime: &Runtime, row: db::Run) -> ApiResult<()> {
         }
     }
 
-    match submit(runtime, &row, node, &state).await {
+    match submit(runtime, &row, &plan.nodes, node, &mut state).await {
         Ok(request) => {
             state.steps.push(Step {
                 node: node.id.clone(),
@@ -222,7 +254,7 @@ pub(super) async fn advance(runtime: &Runtime, row: db::Run) -> ApiResult<()> {
         }
         Err(ApiError::ActiveRequestLimit { .. } | ApiError::ServiceUnavailable(_) | ApiError::QuoteStale
             | ApiError::ImageCapacity | ApiError::ArtifactDownloadCapacity | ApiError::InputAssetCapacity
-            | ApiError::DatabaseBusy) => {
+            | ApiError::ResultReadBusy | ApiError::DatabaseBusy) => {
             checkpoint(runtime, &row, state, "queued", 3).await
         }
         Err(ApiError::SubmissionRateLimit(seconds)) => {
@@ -230,6 +262,12 @@ pub(super) async fn advance(runtime: &Runtime, row: db::Run) -> ApiResult<()> {
         }
         Err(ApiError::BudgetExceeded) => {
             fail(runtime, &row, state, &node.id, "project_budget_exceeded").await
+        }
+        Err(ApiError::ScopeBudgetExceeded) => {
+            fail(runtime, &row, state, &node.id, "scope_budget_exceeded").await
+        }
+        Err(ApiError::ClientBudgetExceeded) => {
+            fail(runtime, &row, state, &node.id, "client_budget_exceeded").await
         }
         Err(error @ (ApiError::DatabaseWait(_) | ApiError::Internal(_))) => Err(error),
         Err(_) => {
@@ -313,7 +351,9 @@ async fn child_output(
             Kind::Text => Output::Text {
                 text: "Simulated model output.".into(),
             },
-            Kind::Tool | Kind::Condition | Kind::Select | Kind::SpeechSynthesis | Kind::Transcription => return Err(unavailable()),
+            Kind::Tool | Kind::Condition | Kind::Select | Kind::Approval | Kind::DateTime | Kind::SpeechSynthesis
+                | Kind::Transcription | Kind::WebSearch | Kind::WebFetch | Kind::Decision | Kind::Rerank =>
+                return Err(unavailable()),
             Kind::Image | Kind::Video => Output::Fixture {
                 kind: node.kind.output(),
             },
@@ -326,6 +366,18 @@ async fn child_output(
         request,
     )
     .await?;
+    if node.kind == Kind::WebSearch {
+        return web_search::retained_output(request, result);
+    }
+    if node.kind == Kind::WebFetch {
+        return web_fetch::retained_output(request, result);
+    }
+    if node.kind == Kind::Decision {
+        return decision::retained_output(node, request, result);
+    }
+    if node.kind == Kind::Rerank {
+        return rerank::retained_output(node, request, result);
+    }
     match (node.kind, result) {
         (Kind::Text, NativeProviderResult::Chat(result))
             if !result.result.text.trim().is_empty() =>
@@ -356,8 +408,8 @@ async fn child_output(
             result: artifacts::MediaResult::Audio { .. }, ..
         }) => Ok(Output::Audio { request_id: request.clone() }),
         (Kind::Transcription, NativeProviderResult::Media {
-            result: artifacts::MediaResult::Structured { inference: StructuredResult::Transcription { text } }, ..
-        }) => Ok(Output::Text { text }),
+            result: artifacts::MediaResult::Structured { inference: StructuredResult::Transcription(transcript) }, ..
+        }) => Ok(Output::Text { text: transcript.text }),
         _ => Err(ApiError::NotFound(
             "the model did not produce the expected output".into(),
         )),
@@ -367,8 +419,9 @@ async fn child_output(
 async fn submit(
     runtime: &Runtime,
     row: &db::Run,
+    plan: &[&Node],
     node: &Node,
-    progress: &State,
+    progress: &mut State,
 ) -> ApiResult<GatewayRequestId> {
     let catalog = runtime.catalog.current();
     let scope = scope(row);
@@ -380,8 +433,14 @@ async fn submit(
     let references_media = node.request_inputs().iter().any(|field| {
         matches!(progress.inputs.get(*field), Some(Value::MediaReference(_)))
     });
+    let exact_web = node.kind.is_web_retrieval();
+    let retains_inputs = node.dependencies().iter().any(|step| {
+        matches!(progress.outputs.get(step), Some(Output::WebSearch { .. } | Output::WebFetch { .. }
+            | Output::Decision { .. } | Output::Rerank { .. }))
+    });
     if requested_output.is_some() || workflow_chat || references_media
-        || matches!(node.kind, Kind::SpeechSynthesis | Kind::Transcription)
+        || matches!(node.kind, Kind::SpeechSynthesis | Kind::Transcription | Kind::Decision | Kind::Rerank)
+        || exact_web || retains_inputs
     {
         // A worker can lose its checkpoint after admission. The immutable run
         // and node retain the receipt even if input content has since expired.
@@ -390,10 +449,34 @@ async fn submit(
             return Ok(receipt.id);
         }
     }
+    if retains_inputs {
+        web_retrieval::hydrate_inputs(runtime, row, node, progress).await?;
+        decision::hydrate_inputs(runtime, row, node, progress).await?;
+        rerank::hydrate_inputs(runtime, row, plan, node, progress).await?;
+    }
+    if node.kind == Kind::Decision {
+        let mut admission = decision::admission(node, text(node, progress, "input")?)?;
+        admission.input.data_requirements = cell_requirements(progress);
+        admission.app_ref = Some(row.workflow_id.as_str().to_owned());
+        let (accepted, _) = requests::submit_workflow(requests::WorkflowAdmission {
+            pool: &runtime.pool,
+            catalog: &runtime.catalog,
+            providers: runtime.providers.as_deref(),
+            access: &access,
+            idempotency_key: &idempotency,
+            run: &row.id,
+            lease: row.lease,
+            first_frame: None,
+            assets: Vec::new(),
+        }, admission).await?;
+        return Ok(accepted.id);
+    }
     let policies = Policies::load(&runtime.pool, scope).await?;
     let mut matching = planner::available_offers(&catalog, Some((&policies, scope))).filter(|offer| {
         public_model_id(&offer.model) == node.model && planner::offer_kind(offer) == Some(node.kind)
             && planner::media_roles_supported(offer, &roles)
+            && progress.cell_processing_regions.as_ref().is_none_or(|regions|
+                super::super::data_handling::processing_within(regions, offer.data_handling.as_ref()))
     });
     let candidate = matching.next();
     let pin = candidate
@@ -402,7 +485,10 @@ async fn submit(
         })
         .map(|offer| offer.id.clone());
     let fixture = pin.is_some();
-    let prompt = if node.kind == Kind::Transcription { String::new() } else { text(node, progress, "prompt")? };
+    let pin = if exact_web || node.kind == Kind::Rerank { node.pinned_offer_id.clone() } else { pin };
+    let prompt = if exact_web || matches!(node.kind, Kind::Transcription | Kind::Rerank) {
+        String::new()
+    } else { text(node, progress, "prompt")? };
     let invalid = || ApiError::BadRequest("workflow setting is out of range".into());
 
     let inference = match node.kind {
@@ -410,13 +496,17 @@ async fn submit(
             text: prompt.clone(), voice: text(node, progress, "voice")?,
         }.into()),
         Kind::Transcription => Some(workflow_transcription(runtime, row, node, progress).await?),
+        Kind::WebSearch => Some(web_search::input(node, text(node, progress, "query")?)?.into()),
+        Kind::WebFetch => Some(web_fetch::input(node)?.into()),
+        Kind::Rerank => Some(rerank::input(node, progress)?.into()),
         _ => None,
     };
     let inference_terms = inference.as_ref().map(AdmissionInference::terms).transpose()?;
     let mut messages = Vec::new();
     let workload = match node.kind {
-        Kind::Tool | Kind::Condition | Kind::Select => return Err(unavailable()),
-        Kind::SpeechSynthesis | Kind::Transcription => inference_terms.as_ref().ok_or_else(unavailable)?.workload.clone(),
+        Kind::Tool | Kind::Condition | Kind::Select | Kind::Approval | Kind::DateTime | Kind::Decision => return Err(unavailable()),
+        Kind::SpeechSynthesis | Kind::Transcription | Kind::WebSearch | Kind::WebFetch | Kind::Rerank =>
+            inference_terms.as_ref().ok_or_else(unavailable)?.workload.clone(),
         Kind::Text => {
             if node.settings.contains_key("system") {
                 messages.push(Message::plain(
@@ -479,7 +569,9 @@ async fn submit(
             assets.push(asset);
         }
     }
-    let selection = if first_frame.is_some() {
+    let selection = if exact_web {
+        QuoteSelection::Automatic
+    } else if first_frame.is_some() {
         QuoteSelection::WorkflowFrame
     } else if pin.is_some() {
         QuoteSelection::WorkflowPinned
@@ -504,6 +596,10 @@ async fn submit(
             selection,
             pinned_offer_id: pin,
             input: QuoteInput {
+                service_tier: Default::default(),
+                reasoning_effort: None,
+                reasoning_max_tokens: None,
+                coding_benchmark: None,
                 model: node.model.clone(),
                 workload,
                 provider: None,
@@ -513,7 +609,7 @@ async fn submit(
                 max_total_usd_nanos: Some(node.max_usd_nanos),
                 min_quality: None,
                 min_usage_accounts: None,
-                data_requirements: None,
+                data_requirements: cell_requirements(progress),
                 operation,
             },
             client_ref: None,
@@ -534,6 +630,12 @@ async fn submit(
     Ok(accepted.id)
 }
 
+fn cell_requirements(progress: &State) -> Option<super::super::data_handling::DataRequirements> {
+    progress.cell_processing_regions.clone().map(|regions| {
+        super::super::data_handling::DataRequirements { allowed_regions: Some(regions), ..Default::default() }
+    })
+}
+
 async fn workflow_transcription(
     runtime: &Runtime, row: &db::Run, node: &Node, progress: &State,
 ) -> ApiResult<AdmissionInference> {
@@ -552,6 +654,7 @@ async fn workflow_transcription(
             audio: AssetSource::Artifact { request_id: request_id.as_str().to_owned(), slot: 0 },
             byte_length: u32::try_from(source.byte_length).map_err(|_| invalid())?,
             language,
+            timestamp_granularities: None,
         }.into());
     }
     let asset = read_asset(
@@ -612,7 +715,7 @@ pub(super) fn step_key(run: &ids::WorkflowRunId, node: &str) -> String {
     format!("{run}:{node}")
 }
 
-fn text(node: &Node, progress: &State, field: &str) -> ApiResult<String> {
+pub(super) fn text(node: &Node, progress: &State, field: &str) -> ApiResult<String> {
     let value = node
         .resolve(field, &progress.inputs, &progress.outputs)
         .map_err(|error| ApiError::BadRequest(error.into()))?;

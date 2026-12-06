@@ -4,6 +4,9 @@ use sqlx::{PgExecutor, Postgres, QueryBuilder};
 
 use super::{CostState, RequestDiagnostic, RequestRow, RequestScope, RequestStatus, RequestTraceRow};
 
+mod histogram;
+pub use histogram::{request_histogram, RequestHistogramDay};
+
 #[derive(Default, PartialEq)]
 pub struct RequestFilter<'a> {
     pub after: Option<&'a GatewayRequestId>,
@@ -22,17 +25,24 @@ pub struct RequestFilter<'a> {
     pub diagnostic: Option<RequestDiagnostic>,
     pub from: Option<DateTime<Utc>>,
     pub to: Option<DateTime<Utc>>,
+    pub video_only: bool,
 }
 
 const PAGE: &str = "WITH page AS MATERIALIZED (SELECT r AS request FROM gateway_requests r";
 
 const REQUEST_PROJECTION: &str = r#"
-SELECT r.id, r.project_id, r.client_ref, r.quote, r.created_at,
+SELECT r.id, r.project_id, r.client_ref, r.quote, r.created_at, r.model,
        CASE WHEN left(r.actor_id, 4) IN ('svc_', 'key_') THEN r.actor_id END AS api_key_ref,
        coalesce(r.admitting_key_id, CASE WHEN left(r.actor_id, 4) = 'key_' THEN r.actor_id END) AS credential_id,
        r.app_ref, r.provider, lifecycle.status,
        CASE WHEN p.route_retries @> '[{"kind":"offer_fallback"}]'::jsonb
             THEN r.estimated_usd_nanos END AS fallback_estimate,
+       CASE WHEN p.route_retries @> '[{"kind":"offer_fallback"}]'::jsonb THEN (
+           SELECT attempt #>> '{decision,next_offer_id}'
+           FROM jsonb_array_elements(p.route_retries) WITH ORDINALITY AS retry(attempt, position)
+           WHERE attempt->>'kind' = 'offer_fallback'
+           ORDER BY position DESC LIMIT 1
+       ) END AS fallback_offer_id,
        cost.cost_state, r.webhook_subscription_id,
        coalesce(p.upstream_handle, a.provider_handle) AS provider_handle,
        CASE
@@ -49,8 +59,10 @@ SELECT r.id, r.project_id, r.client_ref, r.quote, r.created_at,
        r.succeeded_at AS completed_at, r.canceled_at, a.reported_usd_nanos,
        gateway_request_can_cancel(page.request) AS can_cancel,
        r.adapter, r.failed_at, r.uncertain_at, p.upstream_model,
-       p.reported_model, p.reported_provider, p.finish_reason, p.error_code,
+       p.reported_model, p.reported_provider, p.finish_reason, p.response_healing, p.error_code,
        p.result_expires_at, r.content_removed_at, u.input_tokens, u.output_tokens, u.amount_usd_nanos AS upstream_usd_nanos,
+       u.cached_input_tokens, u.cache_write_input_tokens, u.reasoning_tokens,
+       u.input_image_tokens, u.input_text_tokens,
        charge.charge_unit, charge.charge_quantity::text AS charge_quantity,
        charge.reported_at AS charge_observed_at,
        p.accepted_at AS provider_accepted_at, p.queue_state AS provider_queue_state,
@@ -77,7 +89,12 @@ SELECT r.id, r.project_id, r.client_ref, r.quote, r.created_at,
        (r.provider_credential_scope_id = r.account_id) AS organization_credential,
        r.provider_credential_binding_slot,
        (lifecycle.status = 'queued' AND
-        coalesce(control.pause_all OR r.provider = ANY(control.paused_providers), false)) AS dispatch_paused,
+        (coalesce(control.pause_all OR r.provider = ANY(control.paused_providers), false) OR EXISTS (
+          SELECT 1 FROM gateway_dispatch_offer_holds h WHERE h.account_id = r.account_id
+            AND h.offer_id = coalesce(p.route_retries->-1->'decision'->>'next_offer_id', r.offer_id)
+            AND (h.project_id IS NULL OR h.project_id = r.project_id)
+            AND h.resume_at > statement_timestamp()
+        ))) AS dispatch_paused,
        settled.revision AS settlement_revision, settled.amount_usd_nanos AS settlement_amount,
        settled.recorded_at AS settlement_recorded_at, p.stream_started_at, p.stream_detached_at,
        r.trace_id, r.admission_span_id, r.caller_trace_id, r.caller_span_id,
@@ -85,7 +102,7 @@ SELECT r.id, r.project_id, r.client_ref, r.quote, r.created_at,
 "#;
 
 const PROVIDER_HISTORY: &str = r#"
-     , p.route_retries,
+     , p.route_retries, r.routing_decision_us, r.routing_decision_source,
        CASE WHEN r.adapter = 'openai_compatible_chat' THEN p.compute_attempts END AS compute_attempts
 "#;
 
@@ -106,10 +123,13 @@ LEFT JOIN LATERAL (
 
 const PROVIDER_USAGE_LOOKUP: &str = r#"
 LEFT JOIN LATERAL (
-  SELECT input_tokens, output_tokens, amount_usd_nanos FROM gateway_usage_observations
+  SELECT input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens, reasoning_tokens, amount_usd_nanos,
+         input_image_tokens, input_text_tokens
+  FROM gateway_usage_observations
   WHERE account_id = r.account_id AND request_id = r.id AND attempt_number = 1
-    AND source IN ('openrouter_report', 'openrouter_stream_partial',
-                   'local_chat_report', 'local_chat_stream_partial')"#;
+    AND (source IN ('openrouter_report', 'openrouter_stream_partial',
+                    'local_chat_report', 'local_chat_stream_partial')
+         OR (r.adapter = 'connector_queue' AND source = 'connector_result' AND input_tokens IS NOT NULL))"#;
 
 const COST_STATE: &str = r#"
 CROSS JOIN LATERAL (
@@ -174,7 +194,7 @@ const WARNINGS: &str = r#"
       SELECT outcome FROM gateway_webhook_attempts
       WHERE delivery_id = delivery.id ORDER BY number DESC LIMIT 50
     ) attempt
-    WHERE delivery.request_id = r.id AND attempt.outcome = 'lease_expired'
+    WHERE delivery.request_id = r.id AND delivery.format = 'event' AND attempt.outcome = 'lease_expired'
   ))
 "#;
 
@@ -185,6 +205,22 @@ pub async fn get_request<'e, E: PgExecutor<'e>>(
 ) -> sqlx::Result<Option<RequestRow>> {
     let mut query = scoped_request_query(scope, id);
     push_details(&mut query, false);
+    query.build_query_as().fetch_optional(exec).await
+}
+
+/// Read only the identity and lifecycle fields needed while a connector result is pending.
+pub async fn connector_progress<'e, E: PgExecutor<'e>>(
+    exec: E,
+    scope: RequestScope<'_>,
+    id: &GatewayRequestId,
+) -> sqlx::Result<Option<(RequestStatus, Option<String>, String)>> {
+    let mut query = scoped_request_query(scope, id);
+    query
+        .push("SELECT lifecycle.status, r.client_ref, r.model")
+        .push(REQUEST_SOURCE)
+        .push(ATTEMPT)
+        .push(STATUS)
+        .push("WHERE r.adapter = 'connector_queue'");
     query.build_query_as().fetch_optional(exec).await
 }
 
@@ -296,7 +332,7 @@ fn push_indexed_page(
     query.push(" ORDER BY ").push(column).push(", r.sid DESC");
 }
 
-fn push_scope(query: &mut QueryBuilder<Postgres>, scope: RequestScope<'_>, project_order: bool) {
+pub(super) fn push_scope(query: &mut QueryBuilder<Postgres>, scope: RequestScope<'_>, project_order: bool) {
     query.push("r.account_id = ").push_bind(scope.account.as_str()).push(" AND ");
     if project_order {
         push_ordered_equality(query, "r.project_id", scope.project.as_str(), false);
@@ -308,7 +344,7 @@ fn push_scope(query: &mut QueryBuilder<Postgres>, scope: RequestScope<'_>, proje
     }
 }
 
-fn push_cursor(
+pub(super) fn push_cursor(
     query: &mut QueryBuilder<Postgres>,
     scope: RequestScope<'_>,
     after: Option<&GatewayRequestId>,
@@ -323,7 +359,7 @@ fn push_cursor(
     }
 }
 
-fn push_key_filters(
+pub(super) fn push_key_filters(
     query: &mut QueryBuilder<Postgres>,
     api_key_ref: Option<&str>,
     credential_id: Option<&str>,
@@ -359,6 +395,9 @@ fn push_filters(
     filter: RequestFilter<'_>,
     use_lifecycle_status: bool,
 ) {
+    if filter.video_only {
+        query.push(" AND r.quote #>> '{input,workload,kind}' = 'video'");
+    }
     if filter.api_key_unattributed {
         query.push(" AND left(r.actor_id, 4) NOT IN ('svc_', 'key_')");
     }

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use axum::extract::{rejection::JsonRejection, State};
+use axum::extract::{rejection::{JsonRejection, QueryRejection}, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{sse::Event, Response};
 use axum::{Extension, Json};
@@ -9,22 +9,50 @@ use serde_json::{json, Value};
 use utoipa::ToSchema;
 
 use super::super::capabilities::{AssetReference, AssetSource, InputKind};
+use super::super::request_metadata::RequestMetadata;
 use super::super::chat_input::{
     ChatDelta, ChatResult, ContentPart, FileInput, FunctionCall, FunctionDefinition, FunctionName,
     ImageDetail, ImageUrl, Message, OutputSchema, ResponseFormat, Role, Tool, ToolCall, ToolChoice,
     ToolMode, ToolType,
 };
-use super::{ChatError, ChatErrorResponse, ChatRequest, Wire, WireRequest, DEFAULT_OUTPUT_TOKENS};
+use super::{provider_routing::ProviderRouting, ChatError, ChatErrorResponse, ChatRequest, Usage, Wire, WireRequest, DEFAULT_OUTPUT_TOKENS};
+
+pub(crate) mod background;
+pub(in crate::gateway_demo) mod context;
 
 #[derive(Deserialize, ToSchema)]
 pub(in crate::gateway_demo) struct CreateResponse {
-    /// Configured TokenCraft chat model alias.
+    /// TokenCraft chat model alias or project preset. Supply model or models.
+    #[serde(default)]
+    #[schema(required = false)]
     model: String,
+    /// Ordered TokenCraft chat model aliases. Use one to four aliases.
+    #[schema(min_items = 1, max_items = 4)]
+    models: Option<Vec<String>>,
+    /// Select TokenCraft providers for this request. Use the body or the provider selection headers.
+    provider: Option<ProviderRouting>,
+    /// Choose the operator-declared tier. Omission uses default. `fast` is an alias for priority.
+    service_tier: Option<super::super::service_tier::RequestedServiceTier>,
+    /// Native reasoning effort for an offer that explicitly supports it.
+    reasoning: Option<super::super::reasoning::ReasoningRequest>,
+    /// Shorthand for reasoning.effort. Supply one form.
+    reasoning_effort: Option<super::super::reasoning::ReasoningEffort>,
+    /// Optional minimum reviewed coding score for an explicit auto-code request.
+    coding_benchmark: Option<super::super::catalog_benchmarks::CodingBenchmarkRequirement>,
+    /// Opaque conversation identifier for best-effort reuse on one concrete model or virtual router.
+    #[schema(min_length = 1, max_length = 128, pattern = "^[A-Za-z0-9._-]+$")]
+    session_id: Option<String>,
+    /// Private application labels retained by TokenCraft for this receipt.
+    metadata: Option<RequestMetadata>,
     input: Input,
     instructions: Option<String>,
     stream: Option<bool>,
-    /// Use stateless Responses semantics. The native request keeps its normal expiry.
+    /// Admit immediately and return a durable response receipt. Requires a stable Idempotency-Key.
+    background: Option<bool>,
+    /// Retain this plain-text turn for up to one hour. Omission defaults to false.
     store: Option<bool>,
+    /// Continue a retained TokenCraft response owned by this exact caller and client.
+    previous_response_id: Option<String>,
     max_output_tokens: Option<u32>,
     temperature: Option<f64>,
     top_p: Option<f64>,
@@ -33,6 +61,14 @@ pub(in crate::gateway_demo) struct CreateResponse {
     tool_choice: Option<ResponseToolChoice>,
     parallel_tool_calls: Option<bool>,
     text: Option<ResponseTextOptions>,
+    /// Repair unambiguous JSON syntax defects in a buffered structured-text response.
+    response_healing: Option<bool>,
+    /// Cap each oversized plain-text function output in UTF-8 bytes, including a truncation notice.
+    #[schema(minimum = 64, maximum = 4096)]
+    tool_result_max_bytes: Option<u16>,
+    /// Optional group for provider prefix-cache partitioning on compatible offers.
+    #[schema(min_length = 1, max_length = 128, pattern = "^[A-Za-z0-9._-]+$")]
+    prompt_cache_key: Option<String>,
     #[serde(flatten)]
     #[schema(ignore)]
     unsupported: BTreeMap<String, IgnoredAny>,
@@ -201,6 +237,8 @@ enum ResponseTextFormat {
 }
 
 pub(super) struct Settings {
+    pub(super) background: bool,
+    pub(super) context: context::Context,
     max_output_tokens: u32,
     temperature: Option<f64>,
     top_p: Option<f64>,
@@ -210,17 +248,29 @@ pub(super) struct Settings {
     parallel_tool_calls: bool,
 }
 
+impl Settings {
+    pub(super) fn set_sampling(&mut self, temperature: Option<f64>, top_p: Option<f64>) {
+        self.temperature = temperature;
+        self.top_p = top_p;
+    }
+}
+
 impl CreateResponse {
     pub(super) fn normalize(self) -> Result<(ChatRequest, Wire), ChatError> {
         if let Some(field) = self.unsupported.keys().next() {
             return Err(super::unsupported(field));
         }
-        if self.store == Some(true) {
+        let context = context::Context::normalize(self.store.unwrap_or(false), self.previous_response_id)?;
+        if context.active() && (!matches!(self.input, Input::Text(_)) || !self.tools.is_empty()
+            || self.tool_choice.is_some() || self.parallel_tool_calls.is_some()) {
             return Err(ChatError::parameter(
                 "unsupported_value",
-                "Set store to false for the stateless Responses endpoint.",
-                "store",
+                "Use a single plain-text input without tools for a stored or continued response.",
+                "input",
             ));
+        }
+        if self.background == Some(true) && self.stream == Some(true) {
+            return Err(ChatError::parameter("unsupported_value", "Use buffered output for a background response.", "stream"));
         }
         let mut messages = Vec::new();
         if let Some(instructions) = self.instructions {
@@ -235,6 +285,8 @@ impl CreateResponse {
         let has_tools = !self.tools.is_empty();
         let format = self.text.and_then(|text| text.format);
         let wire = Wire::Responses(Settings {
+            background: self.background.unwrap_or(false),
+            context,
             max_output_tokens: self.max_output_tokens.unwrap_or(DEFAULT_OUTPUT_TOKENS),
             temperature: self.temperature,
             top_p: self.top_p,
@@ -250,6 +302,18 @@ impl CreateResponse {
         Ok((
             ChatRequest {
                 model: self.model,
+                models: self.models,
+                provider: self.provider,
+                service_tier: self.service_tier,
+                reasoning: self.reasoning,
+                reasoning_effort: self.reasoning_effort,
+                coding_benchmark: self.coding_benchmark,
+                session_id: self.session_id,
+                metadata: self.metadata,
+                response_healing: self.response_healing,
+                context_compression: None,
+                tool_result_max_bytes: self.tool_result_max_bytes,
+                prompt_cache_key: self.prompt_cache_key,
                 messages,
                 stream: self.stream,
                 stream_options: None,
@@ -258,6 +322,11 @@ impl CreateResponse {
                 max_completion_tokens: self.max_output_tokens,
                 temperature: self.temperature,
                 top_p: self.top_p,
+                frequency_penalty: None,
+                presence_penalty: None,
+                seed: None,
+                logprobs: false,
+                top_logprobs: None,
                 tools: self.tools.into_iter().map(|tool| match tool {
                     ResponseTool::Function { name, description, parameters, strict } => Tool {
                         kind: ToolType::Function,
@@ -348,30 +417,40 @@ impl TextPart {
     }
 }
 
-/// Create a stateless text response through the scoped gateway.
-/// Supply a TokenCraft bearer key with request submission and read permission.
-/// Streaming uses named Responses events. Follow Location for the native request trace.
+/// Create a buffered, streamed, or background text response through the scoped gateway.
 #[utoipa::path(
     post, path = "/v1/responses", operation_id = "createResponse", tag = "chat",
-    security(("api_key" = []), ("project_api_key" = [])),
+    description = "Bearer keys support buffered or streamed responses. Set background=true for durable text execution with a stable Idempotency-Key. Background requests also support scoped browser sessions. Set store=true to keep one plain-text turn, or previous_response_id to continue a retained same-owner response.",
+    security(("api_key" = []), ("project_api_key" = []), ("session_cookie" = [])),
     request_body = CreateResponse,
     params(
-        ("Idempotency-Key" = Option<String>, Header, description = "Stable key for the request intent."),
+        background::ResponseScope,
+        ("Idempotency-Key" = Option<String>, Header, description = "Stable key for the request intent. Required for background submissions."),
         ("X-TokenCraft-Client-Ref" = Option<String>, Header, description = "Authorized client reference."),
         ("X-TokenCraft-App-Ref" = Option<String>, Header, description = "Opaque application reference for usage and history."),
         ("X-TokenCraft-Max-Cost-Nanos" = Option<i64>, Header, description = "Estimated cost cap in nano-USD."),
         ("X-TokenCraft-Provider" = Option<String>, Header, description = "Authorized provider pin."),
         ("X-TokenCraft-Preferred-Providers" = Option<String>, Header, description = "Comma-separated provider priority or cheapest."),
+        ("X-TokenCraft-Routing-Metadata" = Option<super::routing_metadata::RoutingMetadataOptIn>, Header, description = "Opt in to bounded routing evidence."),
         ("X-TokenCraft-Webhook-Subscription-Id" = Option<String>, Header, description = "Authorized completion webhook."),
     ),
     responses(
-        (status = 200, description = "Text response or named server-sent events.",
-            content((Envelope = "application/json"), (String = "text/event-stream")),
+        (status = 200, description = "Synchronous response, named server-sent events, or matching background receipt.",
+            content((background::ResponsesReply = "application/json"), (String = "text/event-stream")),
             headers(
-                ("Location" = String, description = "Native request status URL."),
+                ("Location" = String, description = "Native status URL for a synchronous response or the original scoped background response URL."),
                 ("TokenCraft-Request-Id" = String, description = "Canonical native request identifier."),
+                ("TokenCraft-Service-Tier" = String, description = "Canonical service tier of the admitted request."),
+                ("TokenCraft-Chat-Preset" = String, description = "Exact preset revision applied to this response, when selected by model alias."),
+                ("TokenCraft-Response-Healing" = String, description = "Structured output disposition for opt-in buffered responses: unchanged, repaired, or skipped."),
+                ("TokenCraft-Tool-Results-Truncated" = u8, description = "Number of function outputs shortened by the requested text byte limit."),
             )
         ),
+        (status = 202, description = "Durable background admission.", body = background::BackgroundReceipt,
+            headers(("Location" = String, description = "Scoped background response URL."),
+                    ("TokenCraft-Request-Id" = String, description = "Canonical native request ID."),
+                    ("TokenCraft-Tool-Results-Truncated" = u8, description = "Number of function outputs shortened by the requested text byte limit."))),
+        (status = 403, description = "The request lacks permission or a project policy blocks the route or outbound user text.", body = ChatErrorResponse),
         (status = 429, description = "The active-request, organization submission, or concurrent stream limit was reached.", body = ChatErrorResponse,
             headers(("Retry-After" = u32, description = "Suggested retry delay in seconds for admission throttles."))),
         (status = 503, description = "Input asset storage is busy or the gateway is temporarily unavailable.", body = ChatErrorResponse,
@@ -385,11 +464,18 @@ pub(in crate::gateway_demo) async fn create(
     Extension(catalog): Extension<std::sync::Arc<super::CatalogStore>>,
     Extension(webhooks): Extension<Option<std::sync::Arc<super::WebhookConfig>>>,
     Extension(providers): Extension<Option<std::sync::Arc<super::ProviderRuntime>>>,
-    access: super::ChatAccess,
-    headers: HeaderMap,
+    query: Result<Query<background::ResponseScope>, QueryRejection>,
+    mut headers: HeaderMap,
     body: Result<Json<CreateResponse>, JsonRejection>,
 ) -> Result<Response, ChatError> {
-    super::execute(
+    let access = if body.as_ref().is_ok_and(|body| body.background == Some(true)) {
+        let Query(query) = query.map_err(background::scope_error)?;
+        super::ChatAccess(background::BackgroundAccess::submit(&state, query, &mut headers).await?)
+    } else {
+        super::ChatAccess::authenticate(&headers, &state).await?
+    };
+    // Keep the shared admission future out of the Responses handler's stack frame.
+    Box::pin(super::execute(
         state,
         catalog,
         webhooks,
@@ -397,7 +483,7 @@ pub(in crate::gateway_demo) async fn create(
         access,
         headers,
         WireRequest::Responses(body),
-    )
+    ))
     .await
 }
 
@@ -409,6 +495,8 @@ pub(super) struct Envelope {
     created_at: i64,
     completed_at: Option<i64>,
     model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<super::super::service_tier::ServiceTier>,
     status: &'static str,
     error: Option<Value>,
     incomplete_details: Option<IncompleteDetails>,
@@ -420,13 +508,22 @@ pub(super) struct Envelope {
     top_p: Option<f64>,
     background: bool,
     store: bool,
-    metadata: std::collections::BTreeMap<String, String>,
+    metadata: RequestMetadata,
     parallel_tool_calls: bool,
     previous_response_id: Option<String>,
     text: ResponseTextOptions,
     tool_choice: ResponseToolChoice,
     tools: Vec<ResponseTool>,
     truncation: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokencraft_metadata: Option<super::routing_metadata::InlineRoutingMetadata>,
+}
+
+impl Envelope {
+    pub(super) fn with_routing(mut self, routing: Option<super::routing_metadata::InlineRoutingMetadata>) -> Self {
+        self.tokencraft_metadata = routing;
+        self
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -481,7 +578,7 @@ struct OutputText {
     #[serde(rename = "type")]
     kind: &'static str,
     text: String,
-    annotations: [Value; 0],
+    annotations: Vec<super::citations::ResponsesAnnotation>,
     logprobs: [Value; 0],
 }
 
@@ -498,30 +595,39 @@ struct TokenUsage {
 #[derive(Serialize, ToSchema)]
 #[schema(as = ResponsesInputTokenDetails)]
 struct InputDetails {
-    cached_tokens: u8,
+    /// Provider-reported input tokens read from its prompt cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_tokens: Option<i32>,
+    /// Provider-reported input tokens written to its prompt cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_write_tokens: Option<i32>,
 }
 
 #[derive(Serialize, ToSchema)]
 #[schema(as = ResponsesOutputTokenDetails)]
 struct OutputDetails {
-    reasoning_tokens: u8,
+    /// Provider-reported reasoning tokens included in output_tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<i32>,
 }
 
 pub(super) struct TextLifecycle<'a> {
     pub request: &'a str,
     pub model: &'a str,
     pub created: i64,
+    pub service_tier: Option<super::super::service_tier::ServiceTier>,
     pub settings: &'a Settings,
 }
 
 impl TextLifecycle<'_> {
-    fn response(&self) -> Envelope {
+    fn response(&self, metadata: RequestMetadata) -> Envelope {
         Envelope {
             id: self.id("resp"),
             object: "response",
             created_at: self.created,
             completed_at: None,
             model: self.model.to_owned(),
+            service_tier: self.service_tier,
             status: "in_progress",
             error: None,
             incomplete_details: None,
@@ -532,14 +638,15 @@ impl TextLifecycle<'_> {
             temperature: self.settings.temperature,
             top_p: self.settings.top_p,
             background: false,
-            store: false,
-            metadata: BTreeMap::new(),
+            store: self.settings.context.store,
+            metadata,
             parallel_tool_calls: self.settings.parallel_tool_calls,
-            previous_response_id: None,
+            previous_response_id: self.settings.context.previous_id(),
             text: self.settings.text.clone(),
             tool_choice: self.settings.tool_choice.clone(),
             tools: self.settings.tools.clone(),
             truncation: "disabled",
+            tokencraft_metadata: None,
         }
     }
 
@@ -548,78 +655,111 @@ impl TextLifecycle<'_> {
         result: ChatResult,
         finish_reason: &str,
         completed: i64,
-        tokens: Option<(i32, i32)>,
+        usage: Option<Usage>,
+        metadata: RequestMetadata,
     ) -> Envelope {
-        let mut response = self.response();
+        let mut response = self.response(metadata);
         response.completed_at = Some(completed);
-        response.incomplete_details = match finish_reason {
-            "length" => Some(IncompleteDetails {
-                reason: "max_output_tokens",
-            }),
-            "content_filter" => Some(IncompleteDetails {
-                reason: "content_filter",
-            }),
-            _ => None,
-        };
-        response.status = if response.incomplete_details.is_some() {
-            "incomplete"
-        } else {
-            "completed"
-        };
+        let projected = CompletionOutput::new(self.request, result, finish_reason, usage);
+        response.status = projected.status;
+        response.incomplete_details = projected.incomplete_details;
+        response.output = projected.output;
+        response.usage = projected.usage;
+        response
+    }
+
+    fn item(&self, status: &'static str, content: Vec<OutputText>) -> OutputMessage {
+        output_message(self.request, status, content)
+    }
+
+    fn id(&self, prefix: &str) -> String {
+        response_id(self.request, prefix)
+    }
+
+    fn function_id(&self, index: usize) -> String {
+        function_id(self.request, index)
+    }
+}
+
+struct CompletionOutput {
+    status: &'static str,
+    incomplete_details: Option<IncompleteDetails>,
+    output: Vec<OutputItem>,
+    usage: Option<TokenUsage>,
+}
+
+fn incomplete_details(finish_reason: &str) -> Option<IncompleteDetails> {
+    match finish_reason {
+        "length" => Some(IncompleteDetails { reason: "max_output_tokens" }),
+        "content_filter" => Some(IncompleteDetails { reason: "content_filter" }),
+        _ => None,
+    }
+}
+
+impl CompletionOutput {
+    fn new(request: &str, result: ChatResult, finish_reason: &str, usage: Option<Usage>) -> Self {
+        let incomplete_details = incomplete_details(finish_reason);
+        let status = if incomplete_details.is_some() { "incomplete" } else { "completed" };
+        let mut output = Vec::new();
         if !result.text.is_empty() || result.tool_calls.is_empty() {
-            response.output.push(OutputItem::Message(
-                self.item(response.status, vec![output_text(result.text)]),
+            output.push(OutputItem::Message(
+                output_message(request, status, vec![output_text(
+                    result.text, result.citations.into_iter().map(Into::into).collect(),
+                )]),
             ));
         }
-        response.output.extend(result.tool_calls.into_iter().enumerate().map(|(index, call)| {
+        output.extend(result.tool_calls.into_iter().enumerate().map(|(index, call)| {
             OutputItem::FunctionCall(OutputFunctionCall {
-                id: self.function_id(index),
+                id: function_id(request, index),
                 kind: "function_call",
-                status: response.status,
+                status,
                 call_id: call.id,
                 name: call.function.name,
                 arguments: call.function.arguments,
             })
         }));
-        response.usage = tokens.map(|(input_tokens, output_tokens)| TokenUsage {
-            input_tokens,
-            output_tokens,
-            total_tokens: i64::from(input_tokens) + i64::from(output_tokens),
-            input_tokens_details: InputDetails { cached_tokens: 0 },
-            output_tokens_details: OutputDetails {
-                reasoning_tokens: 0,
-            },
+        let usage = usage.map(|usage| {
+            let details = usage.prompt_tokens_details.unwrap_or_default();
+            TokenUsage {
+                input_tokens: usage.prompt_tokens,
+                output_tokens: usage.completion_tokens,
+                total_tokens: usage.total_tokens,
+                input_tokens_details: InputDetails {
+                    cached_tokens: details.cached_tokens,
+                    cache_write_tokens: details.cache_write_tokens,
+                },
+                output_tokens_details: OutputDetails {
+                    reasoning_tokens: usage.completion_tokens_details.map(|details| details.reasoning_tokens),
+                },
+            }
         });
-        response
-    }
-
-    fn item(&self, status: &'static str, content: Vec<OutputText>) -> OutputMessage {
-        OutputMessage {
-            id: self.id("msg"),
-            kind: "message",
-            role: "assistant",
-            status,
-            content,
-        }
-    }
-
-    fn id(&self, prefix: &str) -> String {
-        format!(
-            "{prefix}_{}",
-            self.request.strip_prefix("req_").unwrap_or(self.request)
-        )
-    }
-
-    fn function_id(&self, index: usize) -> String {
-        format!("{}_{index}", self.id("fc"))
+        Self { status, incomplete_details, output, usage }
     }
 }
 
-fn output_text(text: String) -> OutputText {
+fn output_message(request: &str, status: &'static str, content: Vec<OutputText>) -> OutputMessage {
+    OutputMessage {
+        id: response_id(request, "msg"),
+        kind: "message",
+        role: "assistant",
+        status,
+        content,
+    }
+}
+
+fn response_id(request: &str, prefix: &str) -> String {
+    format!("{prefix}_{}", request.strip_prefix("req_").unwrap_or(request))
+}
+
+fn function_id(request: &str, index: usize) -> String {
+    format!("{}_{index}", response_id(request, "fc"))
+}
+
+fn output_text(text: String, annotations: Vec<super::citations::ResponsesAnnotation>) -> OutputText {
     OutputText {
         kind: "output_text",
         text,
-        annotations: [],
+        annotations,
         logprobs: [],
     }
 }
@@ -640,8 +780,8 @@ struct StreamingTool {
 }
 
 impl Stream {
-    pub(super) fn created(&mut self, lifecycle: &TextLifecycle<'_>) -> [Event; 2] {
-        let envelope = lifecycle.response();
+    pub(super) fn created(&mut self, lifecycle: &TextLifecycle<'_>, metadata: RequestMetadata) -> [Event; 2] {
+        let envelope = lifecycle.response(metadata);
         [
             self.event("response.created", json!({"response":envelope})),
             self.event("response.in_progress", json!({"response":envelope})),
@@ -655,7 +795,7 @@ impl Stream {
         (index, [
             self.event("response.output_item.added", json!({"output_index":index,"item":item})),
             self.event("response.content_part.added", json!({
-                "output_index":index,"item_id":item.id,"content_index":0,"part":output_text(String::new())
+                "output_index":index,"item_id":item.id,"content_index":0,"part":output_text(String::new(), Vec::new())
             })),
         ])
     }

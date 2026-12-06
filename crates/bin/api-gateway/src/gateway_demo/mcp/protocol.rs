@@ -257,7 +257,8 @@ impl Tool {
                 let Ok(args) = decode(args) else {
                     return error(Some(id), -32602, $invalid);
                 };
-                let loaded = match gateway.$load($($context,)? grant, args).await {
+                // Keep each read's database state out of the shared tool future.
+                let loaded = match Box::pin(gateway.$load($($context,)? grant, args)).await {
                     Ok(loaded) => loaded,
                     Err(error) => return tool_result::<()>(id, Err(error)),
                 };
@@ -304,7 +305,7 @@ impl Tool {
                 let Ok(args) = decode(args) else {
                     return error(Some(id), -32602, "Invalid tool arguments");
                 };
-                let loaded = gateway.load_result(grant, &args).await;
+                let loaded = Box::pin(gateway.load_result(grant, &args)).await;
                 let current = match oauth::reauthenticate(
                     &gateway.state, settings, headers, grant, Permission::ReadRequests.as_str(),
                 ).await {
@@ -312,7 +313,7 @@ impl Tool {
                     Err(error) => return error,
                 };
                 let result = match loaded {
-                    Ok(result) => gateway.finish_result(&current, result).await,
+                    Ok(result) => Box::pin(gateway.finish_result(&current, result)).await,
                     Err(error) => Err(error),
                 };
                 match result {
@@ -331,7 +332,7 @@ impl Tool {
                 let Ok(args) = decode(args) else {
                     return error(Some(id), -32602, "Invalid tool arguments");
                 };
-                let report = match gateway.usage(grant, args).await {
+                let report = match Box::pin(gateway.usage(grant, args)).await {
                     Ok(report) => report,
                     Err(error) => return tool_result::<()>(id, Err(error)),
                 };
@@ -386,7 +387,7 @@ fn query_schema<T: IntoParams>() -> Value {
         let schema = match parameter.name.as_str() {
             "account_id" | "project_id" => return None,
             "provider" => Provider::schema(),
-            "group_by" => GroupBy::schema(),
+            "group_by" | "secondary_group_by" => GroupBy::schema(),
             _ => parameter.schema.expect("query parameter schema"),
         };
         let mut schema = serde_json::to_value(schema).expect("query schema serializes");
@@ -442,12 +443,19 @@ fn tool_result<T: Serialize>(id: ValueId, outcome: ApiResult<T>) -> Response {
         },
         Err(error) => {
             let text = match error {
-                ApiError::BadRequest(text) | ApiError::Forbidden(text) | ApiError::NotFound(text) | ApiError::Conflict(text)
+                ApiError::BadRequest(text) | ApiError::ChatRouteUnavailable(_, text)
+                | ApiError::Forbidden(text) | ApiError::OutboundChatTextBlocked(text)
+                | ApiError::NotFound(text) | ApiError::Conflict(text)
                 | ApiError::ArchiveRetrievalRequired(text) | ApiError::NotImplemented(text)
                 | ApiError::ServiceUnavailable(text) | ApiError::TooManyRequests { message: text, .. } => text,
+                ApiError::ContextLengthExceeded => "The request exceeds the offer context length. Shorten the input, lower the requested completion tokens, or choose a larger context window.".into(),
+                ApiError::MaxCompletionTokensExceeded => "The request exceeds the offer completion limit. Lower the requested completion tokens or choose an offer with a higher limit.".into(),
+                ApiError::PdfText(_) => error.message().into(),
                 ApiError::QuoteStale => crate::error::QUOTE_STALE_MESSAGE.into(),
                 ApiError::BudgetExceeded => crate::error::MONTHLY_BUDGET_MESSAGE.into(),
-                ApiError::ManagedCreditsPaused | ApiError::InsufficientCredits => error.message().into(),
+                ApiError::ScopeBudgetExceeded => crate::error::SCOPE_BUDGET_MESSAGE.into(),
+                ApiError::ManagedCreditsPaused | ApiError::InsufficientCredits | ApiError::ClientBudgetExceeded
+                | ApiError::CredentialBudgetExceeded | ApiError::PrincipalBudgetExceeded => error.message().into(),
                 ApiError::ActiveRequestLimit { .. } => crate::error::ACTIVE_REQUEST_LIMIT_MESSAGE.into(),
                 ApiError::SubmissionRateLimit(seconds) => format!(
                     "{}. Retry after {seconds}s with the same idempotency key.",

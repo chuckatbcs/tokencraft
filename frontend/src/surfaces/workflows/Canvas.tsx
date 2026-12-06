@@ -6,7 +6,7 @@ import { BOARD_LIMIT, CARD_ROW, CARD_WIDTH, loadPositions, placeCards, type Posi
 import { ComponentLibrary, type ComponentChoice } from "./ComponentLibrary";
 import { Connections } from "./Connections";
 import { ContractEditor } from "./ContractEditor";
-import { addLogic, addStep, addTool, nextId, pruneUnusedToolInputs, setBinding, updateStep, usd } from "./editor";
+import { addApproval, addDateTime, addLogic, addStep, addTool, nextId, pruneUnusedToolInputs, setBinding, updateStep, usd } from "./editor";
 import { StepInspector } from "./StepInspector";
 import type { ModelCatalog } from "@/surfaces/comparison/api";
 import type { Capabilities, Graph } from "./types";
@@ -80,6 +80,12 @@ export function Canvas({ graph, capabilities, outputCatalog, workflowId, onChang
     } else if (choice.kind === "condition" || choice.kind === "select") {
       if (!capabilities.logic_steps) return;
       next = addLogic(graph, choice.kind);
+    } else if (choice.kind === "date_time") {
+      if (!capabilities.date_time_step) return;
+      next = addDateTime(graph);
+    } else if (choice.kind === "approval") {
+      if (!capabilities.approval_step) return;
+      next = addApproval(graph);
     } else {
       if (!capabilities.primitives.some((primitive) => primitive.kind === choice.kind)) return;
       if (choice.model && !capabilities.models.some((model) => model.kind === choice.kind && model.id === choice.model)) return;

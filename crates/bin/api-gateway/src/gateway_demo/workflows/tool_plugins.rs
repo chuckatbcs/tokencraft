@@ -150,9 +150,12 @@ impl Bindings {
         None
     }
 
-    pub(super) fn validate(&self, graph: &Graph, account: &AccountId, project: &GatewayProjectId) -> ApiResult<()> {
+    pub(super) fn validate(&self, graph: &Graph, account: &AccountId, project: &GatewayProjectId, regional: bool) -> ApiResult<()> {
         for node in &graph.nodes {
             if let Some(call) = &node.tool {
+                if regional {
+                    return Err(ApiError::BadRequest("external workflow tools are unavailable in this processing-region cell".into()));
+                }
                 let (_, tool) = self.select(node, account, project, false)?;
                 for (name, field) in &call.parameter_inputs {
                     let reviewed = tool.parameters.properties.get(name);
@@ -424,10 +427,18 @@ pub(super) async fn discover(
     Query(query): Query<ToolQuery>,
     RoutePath(project): RoutePath<GatewayProjectId>,
     Extension(security): Extension<Arc<Security>>,
+    Extension(catalog): Extension<Arc<super::super::CatalogStore>>,
 ) -> ApiResult<Json<Vec<ToolView>>> {
     let console = ConsoleQuery { account_id: query.account_id };
     Project { pool: &state.pool, auth: &auth, query: &console, project: &project }
         .authorize(query.verify.is_some()).await?;
+    if catalog.current().cell_processing_regions.is_some() {
+        return if query.verify.is_some() {
+            Err(ApiError::NotFound("workflow tool binding".into()))
+        } else {
+            Ok(Json(Vec::new()))
+        };
+    }
     let mut tools = Vec::new();
     for connector in security.tools.visible(&console.account_id, &project) {
         if query.verify.as_ref().is_some_and(|name| name != &connector.name) {

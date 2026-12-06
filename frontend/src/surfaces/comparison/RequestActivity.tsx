@@ -1,8 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { useSearchParams } from "react-router-dom";
-import { Clock, Radio, RefreshCw } from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
+import { Clock, ListFilter, Radio, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Badge, Button, Card, Input, Textarea } from "@/components/ui";
-import { gatewayEnabled, type ProjectScope } from "@/lib/gateway";
+import { useAuth } from "@/lib/auth";
+import { gatewayEnabled, withProject, type ProjectScope } from "@/lib/gateway";
 import { outputSettingsSummary } from "@/lib/operation";
 import { historyKeyFilters } from "@/lib/keyAttribution";
 import { useKeyAttribution } from "@/lib/useKeyAttribution";
@@ -13,6 +14,8 @@ import { PolicySummary } from "./PolicySummary";
 import { ProviderRecheckControls } from "./ProviderRecheckControls";
 import { RequestWaterfall } from "@/surfaces/requests/RequestWaterfall";
 import { RequestDataHandling } from "@/surfaces/requests/RequestDataHandling";
+import { RequestClassifications } from "@/surfaces/requests/RequestClassifications";
+import { RequestMetadataPanel } from "@/surfaces/requests/RequestMetadataPanel";
 import { CopyRequestId } from "@/surfaces/requests/CopyRequestId";
 import { requestIsActive, useRequestStatus } from "@/surfaces/requests/useRequestListener";
 import { historySearch, setHistoryFilters } from "@/surfaces/requests/historyQuery";
@@ -20,6 +23,7 @@ import { diagnosticFromUrl } from "@/surfaces/requests/historyDiagnostics";
 import { useRequestHistory } from "@/surfaces/requests/useRequestHistory";
 import { RequestHistoryError } from "@/surfaces/requests/RequestHistoryError";
 import { RequestsWorkspace } from "@/surfaces/requests/RequestsWorkspace";
+import { RequestOverview } from "@/surfaces/requests/RequestOverview";
 import { fundingLabel } from "@/surfaces/providers/consumerApi";
 import { WorkflowRunLink } from "@/surfaces/requests/WorkflowRunLink";
 import { QuoteExpiry, useQuoteExpired } from "./QuoteExpiry";
@@ -33,13 +37,14 @@ const promptLimits = { chat: 5000, image: 4000, video: 2048, audio: 2048, mesh: 
 export type RequestDelivery = { id: string; status: "loading" | "ready" }
   | { id: string; status: "unavailable"; error: string };
 
-export function RequestActivity({ scope, quote, promptMode, readOnly = false, canManageRequests = false, boundClient, submissionClient, submissionActor, delivery, historyLookup }: {
+export function RequestActivity({ scope, quote, promptMode, readOnly = false, canManageRequests = false, boundClient, submissionClient, submissionActor, delivery, historyLookup, projectKeysUrl }: {
   scope: ProjectScope; quote?: ModelQuote | null; promptMode?: PromptMode; readOnly?: boolean;
   canManageRequests?: boolean; boundClient?: string | null;
   submissionClient?: { value: string; reference?: string; locked: boolean; onChange: (value: string) => void };
   submissionActor?: string;
   delivery?: RequestDelivery;
   historyLookup?: ReactNode;
+  projectKeysUrl?: string;
 }) {
   const selected = quote?.candidates.find((candidate) => candidate.selected);
   const live = selected?.live === true;
@@ -109,6 +114,7 @@ export function RequestActivity({ scope, quote, promptMode, readOnly = false, ca
     }
     const next = new URLSearchParams(params);
     next.set("request_id", id);
+    next.delete("step");
     next.set("project_id", scope.project_id);
     if (quote !== undefined) next.set("account_id", scope.account_id);
     setParams(next, { replace: isDashboard && Boolean(requestId) });
@@ -164,6 +170,7 @@ export function RequestActivity({ scope, quote, promptMode, readOnly = false, ca
         key={trace.id}
         scope={scope}
         trace={trace}
+        projectKeysUrl={projectKeysUrl}
         showDataHandling={gatewayEnabled && isDashboard}
         showWorkflow={gatewayEnabled && isDashboard && !readOnly && Boolean(trace.app_ref)}
         canceling={canceling || submitting}
@@ -178,6 +185,25 @@ export function RequestActivity({ scope, quote, promptMode, readOnly = false, ca
           refreshTrace();
         } : undefined}
         onRefresh={() => refreshTrace()}
+        activity={isDashboard ? {
+          browse: (filters) => {
+            const next = setHistoryFilters(new URLSearchParams(params), filters);
+            next.delete("request_id");
+            next.delete("step");
+            next.delete("diagnostic");
+            next.set("project_id", scope.project_id);
+            setParams(next);
+          },
+          canFilterKeys: attribution.history,
+          linkedStep: params.get("step") ?? undefined,
+          sampleLink: (id) => {
+            const next = new URLSearchParams(params);
+            next.set("project_id", scope.project_id);
+            next.set("request_id", id);
+            next.delete("step");
+            return `?${next}`;
+          },
+        } : undefined}
       />}
       {trace?.id !== requestId && !traceError && <p role="status" className="text-sm text-muted">{requestId ? "Reading the request…" : "Select a request from history."}</p>}
       {traceError && <div className="mt-4 flex flex-wrap items-center gap-3"><p role="alert" className="text-sm text-rose-500">{traceError}{retrying && " Reconnecting…"}</p><Button type="button" variant="outline" size="sm" onClick={() => refreshTrace()}>Refresh trace</Button></div>}
@@ -193,6 +219,7 @@ export function RequestActivity({ scope, quote, promptMode, readOnly = false, ca
       onClose={() => {
         const next = new URLSearchParams(params);
         next.delete("request_id");
+        next.delete("step");
         setParams(next, { replace: true });
       }}
     />;
@@ -294,7 +321,7 @@ function isFinished(trace: Trace) {
   return !requestIsActive(trace.status);
 }
 
-function TraceDetail({ trace, scope, showWorkflow, showDataHandling, canceling, onCancel, canManageRequests, onContentRemoved, onRefresh }: {
+function TraceDetail({ trace, scope, showWorkflow, showDataHandling, canceling, onCancel, canManageRequests, onContentRemoved, onRefresh, activity, projectKeysUrl }: {
   trace: Trace;
   scope: ProjectScope;
   showWorkflow: boolean;
@@ -304,14 +331,25 @@ function TraceDetail({ trace, scope, showWorkflow, showDataHandling, canceling, 
   canManageRequests: boolean;
   onContentRemoved?: (at: string) => void;
   onRefresh: () => void;
+  projectKeysUrl?: string;
+  activity?: {
+    browse: (filters: HistoryFilters) => void; canFilterKeys: boolean; linkedStep?: string; sampleLink: (id: string) => string;
+  };
 }) {
+  const { user, signOutStatus } = useAuth();
   const requestedOutput = outputSettingsSummary(trace.requested_output);
   const appliedOutput = outputSettingsSummary(trace.applied_output);
+  const outputHeading = useRef<HTMLHeadingElement>(null);
   return (
     <div>
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border py-4">
         <CopyRequestId id={trace.id} />
         <div className="flex flex-wrap items-center gap-2">
+          {trace.responses_background && onCancel && /^req_[0-9a-hjkmnp-tv-z]{26}$/.test(trace.id) &&
+            <Link className="text-sm text-brand hover:underline" to={`/playground?${new URLSearchParams({
+              ...scope, playground_mode: "responses", background_response: `resp_${trace.id.slice(4)}`,
+              ...(trace.client_ref && { response_client: trace.client_ref }),
+            })}`}>Open background job</Link>}
           <Badge tone={trace.status === "succeeded" ? "green" : "muted"}>{statusNames[trace.status]}</Badge>
           {trace.funding && <Badge tone="muted">{fundingLabel(trace.funding)}</Badge>}
           {trace.dispatch_paused && <Badge tone="amber">Dispatch paused by organization</Badge>}
@@ -322,6 +360,12 @@ function TraceDetail({ trace, scope, showWorkflow, showDataHandling, canceling, 
             <Button type="button" size="sm" variant="outline" disabled={canceling} onClick={onCancel}>Cancel request</Button>}
         </div>
       </div>
+      {activity && <RequestOverview trace={trace} onRelated={() => activity.browse({ model: trace.model, exact_model: "true" })} onOutput={trace.upstream || trace.mock_result ? () => {
+        outputHeading.current?.focus();
+      } : undefined} />}
+      <RequestGuardrailEvidence trace={trace} scope={scope} projectKeysUrl={projectKeysUrl} />
+      {trace.context_compression && <ContextCompression evidence={trace.context_compression} />}
+      {trace.tool_result_clipping && <ToolResultClipping evidence={trace.tool_result_clipping} />}
       {trace.funding?.mode === "provider_account" && trace.status === "failed" && (
         <p role="status" className="mb-3 text-sm text-muted">
           {trace.upstream?.error_code === "provider_rate_limited"
@@ -337,29 +381,37 @@ function TraceDetail({ trace, scope, showWorkflow, showDataHandling, canceling, 
         <ProviderRecheckControls scope={scope} requestId={trace.id} recheck={trace.recheck}
           canSchedule={canManageRequests} onRefresh={onRefresh} />
       )}
-      <RequestWaterfall scope={scope} requestId={trace.id} request={trace} canAnalyze={onCancel !== undefined} />
+      <RequestWaterfall scope={scope} requestId={trace.id} request={trace} canAnalyze={onCancel !== undefined}
+        sampleLink={activity?.sampleLink} linkedStep={activity?.linkedStep} />
       {showDataHandling && trace.upstream && <RequestDataHandling scope={scope} requestId={trace.id} />}
+      {showDataHandling && trace.upstream && trace.status === "succeeded" && <RequestClassifications scope={scope} trace={trace} />}
       <dl className="mt-4 grid grid-cols-2 gap-3 rounded-xl bg-surface2/70 p-4 text-xs">
         <div><dt className="text-muted">Model</dt><dd className="mt-1 font-medium">{trace.model}</dd></div>
-        <div><dt className="text-muted">Client reference</dt><dd className="mt-1 break-all font-mono">{trace.client_ref ?? "—"}</dd></div>
-        <div><dt className="text-muted">App reference</dt><dd className="mt-1 break-all font-mono">{trace.app_ref ?? "—"}</dd></div>
+        <AttributionField label="Client reference" value={trace.client_ref} filter="client_ref" onBrowse={activity?.browse} />
+        <AttributionField label="App reference" value={trace.app_ref} filter="app_ref" onBrowse={activity?.browse} />
         {trace.api_key_ref && <>
-          <div><dt className="text-muted">API key reference</dt><dd className="mt-1 break-all font-mono">{trace.api_key_ref}</dd></div>
-          <div><dt className="text-muted">Admitting credential</dt><dd className="mt-1 break-all font-mono">{trace.credential_id ?? "Unknown"}</dd></div>
+          <AttributionField label="API key reference" value={trace.api_key_ref} filter="api_key_ref" onBrowse={activity?.canFilterKeys ? activity.browse : undefined} />
+          <AttributionField label="Admitting credential" value={trace.credential_id} filter="credential_id"
+            placeholder="Unknown" onBrowse={activity?.canFilterKeys ? activity.browse : undefined} />
         </>}
         <div><dt className="text-muted">Provider</dt><dd className="mt-1">{providerLabel(trace.provider)}</dd></div>
-        <div><dt className="text-muted">{trace.funding?.mode === "provider_account" ? "Provider estimate" : "Quoted estimate"}</dt>
+        {!activity && <><div><dt className="text-muted">{trace.funding?.mode === "provider_account" ? "Provider estimate" : "Quoted estimate"}</dt>
           <dd className="mt-1 font-mono">{usd(trace.estimated_usd_nanos)}</dd></div>
         <div><dt className="text-muted">{trace.upstream ? "Provider-reported cost" : "Mock provider reported"}</dt>
           <dd className="mt-1 font-mono">{trace.upstream ? formatNanoUsd(trace.upstream.reported_usd_nanos) : usd(trace.mock_reported_usd_nanos)}</dd>
-        </div>
+        </div></>}
         {trace.client_budget && <div><dt className="text-muted">Client budget at admission</dt>
           <dd className="mt-1 font-mono">{usd(trace.client_budget.limit_usd_nanos)} · revision {trace.client_budget.revision}</dd>
         </div>}
-        {trace.supplier_settlement && <div><dt className="text-muted">Supplier settled</dt>
+        {!activity && trace.supplier_settlement && <div><dt className="text-muted">Supplier settled</dt>
           <dd className="mt-1 font-mono">{formatNanoUsd(trace.supplier_settlement.amount_usd_nanos)} · revision {trace.supplier_settlement.revision}</dd>
         </div>}
       </dl>
+      {user && !signOutStatus && !trace.content_removed_at && (trace.responses_background || trace.upstream?.adapter === "openai_compatible_chat"
+        || trace.upstream?.adapter === "openrouter_chat") && (
+        <RequestMetadataPanel key={JSON.stringify([user.id, scope.account_id, scope.project_id, trace.id, trace.client_ref])}
+          scope={scope} requestId={trace.id} clientRef={trace.client_ref} />
+      )}
       {(requestedOutput || appliedOutput) && (
         <dl aria-label="Output settings" className="mt-3 grid gap-2 rounded-xl border border-border p-3 text-xs sm:grid-cols-2">
           <div><dt className="text-muted">Requested output</dt>
@@ -370,16 +422,16 @@ function TraceDetail({ trace, scope, showWorkflow, showDataHandling, canceling, 
       )}
       {trace.correlation && (
         <dl aria-label="Trace correlation" className="mt-3 grid gap-2 rounded-xl border border-border p-3 text-xs sm:grid-cols-2">
-          <div><dt className="text-muted">Gateway trace ID</dt>
-            <dd className="mt-1 break-all font-mono">{trace.correlation.trace_id}</dd></div>
+          <AttributionField label="Gateway trace ID" value={trace.correlation.trace_id} filter="trace_id" />
           {trace.correlation.caller_trace_id && (
-            <div><dt className="text-muted">Caller trace ID</dt>
-              <dd className="mt-1 break-all font-mono">{trace.correlation.caller_trace_id}</dd></div>
+            <AttributionField label="Caller trace ID" value={trace.correlation.caller_trace_id} filter="trace_id" onBrowse={activity?.browse} />
           )}
         </dl>
       )}
       {trace.routing && <div className="mt-3"><PolicySummary routing={trace.routing} /></div>}
-      <ProviderTrace scope={scope} trace={trace} />
+      {activity && (trace.upstream || trace.mock_result) && <h3 ref={outputHeading} tabIndex={-1}
+        className="mt-5 scroll-mt-[calc(var(--workspace-top,0px)+1rem)] text-sm font-semibold">Output and provider usage</h3>}
+      <ProviderTrace scope={scope} trace={trace} previewImages={Boolean(activity)} />
       {trace.content_removed_at ? <p role="status" className="mt-3 text-xs text-muted">
         Stored content removed <time dateTime={trace.content_removed_at}>{new Date(trace.content_removed_at).toLocaleString()}</time>.
       </p> : onContentRemoved && trace.upstream && isFinished(trace) && trace.status !== "awaiting_reconciliation" && (
@@ -399,6 +451,80 @@ function TraceDetail({ trace, scope, showWorkflow, showDataHandling, canceling, 
       </p>}
     </div>
   );
+}
+
+function ContextCompression({ evidence }: { evidence: NonNullable<Trace["context_compression"]> }) {
+  const { messages_dropped, original_input_token_bound, sent_input_token_bound } = evidence;
+  return <section aria-label="Chat context compression" className="mb-3 space-y-1 rounded-lg border border-border bg-surface2/50 p-3">
+    <h3 className="text-sm font-semibold">Chat context compression</h3>
+    {messages_dropped > 0 ? <p className="text-sm text-muted">
+      {messages_dropped} {messages_dropped === 1 ? "message was" : "messages were"} dropped before dispatch.
+      {" "}The input bound went from {original_input_token_bound.toLocaleString()} to {sent_input_token_bound.toLocaleString()} tokens.
+    </p> : <p className="text-sm text-muted">The request opted in and retained every message.</p>}
+  </section>;
+}
+
+function ToolResultClipping({ evidence }: { evidence: NonNullable<Trace["tool_result_clipping"]> }) {
+  const { max_bytes_per_result, truncated_results, original_bytes, sent_bytes } = evidence;
+  return <section aria-label="Tool result text limit" className="mb-3 space-y-1 rounded-lg border border-border bg-surface2/50 p-3">
+    <h3 className="text-sm font-semibold">Tool result text limit</h3>
+    <p className="text-sm text-muted">{max_bytes_per_result.toLocaleString()} UTF-8 bytes per plain-text result.</p>
+    {truncated_results > 0 ? <p className="text-sm text-muted">
+      {truncated_results.toLocaleString()} {truncated_results === 1 ? "result was" : "results were"} shortened from {original_bytes.toLocaleString()} to {sent_bytes.toLocaleString()} bytes before routing.
+    </p> : <p className="text-sm text-muted">Every tool result was preserved.</p>}
+  </section>;
+}
+
+function RequestGuardrailEvidence({ trace, scope, projectKeysUrl }: { trace: Trace; scope: ProjectScope; projectKeysUrl?: string }) {
+  const error = trace.status === "failed" ? trace.upstream?.error_code : undefined;
+  const keyBlocked = error === "provider_blocked_by_credential_guardrail";
+  const keyApplied = trace.routing?.credential_guardrail === true;
+  const principalApplied = trace.routing?.principal_guardrail === true;
+  const applied = principalApplied || keyApplied;
+  const blocked = keyBlocked || error === "provider_blocked_by_principal_guardrail";
+  if (!applied && !blocked) return null;
+  const exactKey = keyApplied || keyBlocked;
+  const label = exactKey ? "Exact API credential routing guardrail" : "Service principal routing guardrail";
+  const reviewUrl = projectKeysUrl && trace.api_key_ref?.startsWith("svc_")
+    ? exactKey ? withProject(`/dashboard/${scope.account_id}/projects/routing`, scope.project_id) : projectKeysUrl
+    : undefined;
+  const Icon = blocked ? ShieldAlert : ShieldCheck;
+  return (
+    <section aria-label={label} className="mb-3 flex gap-3 rounded-lg border border-border bg-surface2/50 p-3">
+      <Icon aria-hidden className={`mt-0.5 h-4 w-4 shrink-0 ${blocked ? "text-amber-700 dark:text-amber-300" : "text-muted"}`} />
+      <div className="min-w-0 space-y-1">
+        <h3 className="text-sm font-semibold">{label}</h3>
+        {applied && <p className="text-xs text-muted">{keyApplied && principalApplied ? "The exact credential and principal guardrails applied"
+          : keyApplied ? "The exact credential guardrail applied" : "The principal guardrail applied"} at admission alongside organization and project policy.</p>}
+        {blocked && <>
+          <p className="text-sm font-medium">Route blocked by the guardrail at dispatch.</p>
+          {reviewUrl
+            ? <p className="text-xs text-muted">
+              Review the configured restrictions under <Link to={reviewUrl} className="font-medium text-brand underline underline-offset-2">
+                {exactKey ? "Routing and access" : "Project API keys"}</Link>.
+            </p>
+            : <p className="text-xs text-muted">Ask an organization owner or admin to review the current guardrail.</p>}
+        </>}
+      </div>
+    </section>
+  );
+}
+
+function AttributionField({ label, value, filter, placeholder = "—", onBrowse }: {
+  label: string; value?: string | null; placeholder?: string;
+  filter: "client_ref" | "app_ref" | "api_key_ref" | "credential_id" | "trace_id";
+  onBrowse?: (filters: HistoryFilters) => void;
+}) {
+  return <div className="min-w-0">
+    <dt className="text-muted">{label}</dt>
+    <dd className="mt-1 wrap-break-word font-mono">
+      {value && onBrowse ? <button type="button" className="inline-flex min-w-0 items-start gap-1 text-left text-brand"
+        aria-label={`Filter history by ${label} ${value}`} onClick={() => onBrowse({ [filter]: value })}>
+        <span className="min-w-0 wrap-break-word underline decoration-dotted underline-offset-4">{value}</span>
+        <ListFilter className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
+      </button> : value ?? placeholder}
+    </dd>
+  </div>;
 }
 
 function RemoveRequestContent({ scope, requestId, onRemoved }: {

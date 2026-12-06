@@ -47,7 +47,7 @@ export class ArtifactTransferError extends Error {
 }
 
 const maxArtifactBytes = 8 * 1024 * 1024;
-const mediaTypes = new Set(["image/png", "video/mp4", "audio/wav", "model/gltf-binary"]);
+const mediaTypes = new Set(["image/png", "image/svg+xml", "image/jpeg", "image/webp", "image/gif", "video/mp4", "audio/wav", "model/gltf-binary"]);
 
 export function validateArtifactRef(artifact: ArtifactRef) {
   if (!Number.isInteger(artifact?.slot) || artifact.slot < 0 || artifact.slot > 7

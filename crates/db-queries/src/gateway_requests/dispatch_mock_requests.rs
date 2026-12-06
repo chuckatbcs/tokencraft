@@ -17,6 +17,11 @@ pub async fn dispatch_mock_requests(pool: &PgPool) -> sqlx::Result<u64> {
                  SELECT 1 FROM gateway_dispatch_controls control WHERE control.account_id = r.account_id
                    AND (control.pause_all OR r.provider = ANY(control.paused_providers))
              )
+             AND NOT EXISTS (
+                 SELECT 1 FROM gateway_dispatch_offer_holds h WHERE h.account_id = r.account_id
+                   AND h.offer_id = r.offer_id AND (h.project_id IS NULL OR h.project_id = r.project_id)
+                   AND h.resume_at > statement_timestamp()
+             )
          ), ready AS (
            SELECT r.id FROM ranked
            JOIN gateway_requests r ON r.id = ranked.id

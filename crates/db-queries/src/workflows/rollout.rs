@@ -17,6 +17,11 @@ pub struct GenerationDependency {
     pub project_id: GatewayProjectId,
     pub model: String,
     pub kind: String,
+    pub pinned_offer_id: Option<String>,
+    pub search_max_results: Option<i32>,
+    pub decision_answer: Option<serde_json::Value>,
+    pub rerank_document_count: Option<i32>,
+    pub rerank_top_n: Option<i32>,
     pub first_frame: bool,
     pub frame_from_upload: bool,
     pub asset_roles: Vec<String>,
@@ -74,6 +79,16 @@ pub async fn generation_dependencies(conn: &mut PgConnection, limit: i64) -> Res
     sqlx::query_as(
         r#"WITH requirements AS (
              SELECT run.id, run.account_id, run.project_id, node->>'model' AS model, node->>'kind' AS kind,
+                    node->>'pinned_offer_id' AS pinned_offer_id,
+                    CASE WHEN node->>'kind' = 'web_search'
+                         THEN (settings#>>'{max_results,value}')::integer END AS search_max_results,
+                    CASE WHEN node->>'kind' = 'decision'
+                         THEN nullif(node->'decision_answer', 'null'::jsonb) END AS decision_answer,
+                    CASE WHEN node->>'kind' = 'rerank'
+                         THEN (SELECT count(*)::integer FROM generate_series(1, 8) candidate(number)
+                               WHERE settings ? ('document_' || candidate.number)) END AS rerank_document_count,
+                    CASE WHEN node->>'kind' = 'rerank'
+                         THEN (settings#>>'{top_n,value}')::integer END AS rerank_top_n,
                     coalesce(settings ? 'first_frame', false) AS first_frame,
                     coalesce(settings#>>'{first_frame,source}' = 'request', false) AS frame_from_upload,
                     ARRAY(
@@ -114,14 +129,14 @@ pub async fn generation_dependencies(conn: &mut PgConnection, limit: i64) -> Res
                CROSS JOIN LATERAL jsonb_array_elements(run.graph->'nodes') AS node
                CROSS JOIN LATERAL (SELECT node->'settings' AS settings) fields
               WHERE run.status IN ('queued', 'running', 'reconciling') AND run.deadline > now()
-                AND node->>'kind' IN ('text', 'image', 'video', 'speech_synthesis', 'transcription')
+                AND node->>'kind' IN ('text', 'image', 'video', 'speech_synthesis', 'transcription', 'web_search', 'web_fetch', 'decision', 'rerank')
            )
-           SELECT account_id, project_id, model, kind, first_frame, frame_from_upload, asset_roles, output_options, aspect_ratio, duration_seconds,
+           SELECT account_id, project_id, model, kind, pinned_offer_id, search_max_results, decision_answer, rerank_document_count, rerank_top_n, first_frame, frame_from_upload, asset_roles, output_options, aspect_ratio, duration_seconds,
                   resolution, max_output_tokens, prompt_bytes, speech_characters, transcribes_speech_wav, system_bytes, max_usd_nanos, count(DISTINCT id) AS runs
              FROM requirements
-            GROUP BY account_id, project_id, model, kind, first_frame, frame_from_upload, asset_roles, output_options, aspect_ratio, duration_seconds,
+            GROUP BY account_id, project_id, model, kind, pinned_offer_id, search_max_results, decision_answer, rerank_document_count, rerank_top_n, first_frame, frame_from_upload, asset_roles, output_options, aspect_ratio, duration_seconds,
                      resolution, max_output_tokens, prompt_bytes, speech_characters, transcribes_speech_wav, system_bytes, max_usd_nanos
-            ORDER BY account_id, project_id, model, kind, first_frame, frame_from_upload, asset_roles, output_options, aspect_ratio, duration_seconds,
+            ORDER BY account_id, project_id, model, kind, pinned_offer_id, search_max_results, decision_answer, rerank_document_count, rerank_top_n, first_frame, frame_from_upload, asset_roles, output_options, aspect_ratio, duration_seconds,
                      resolution, max_output_tokens, prompt_bytes, speech_characters, transcribes_speech_wav, system_bytes, max_usd_nanos
             LIMIT $1"#,
     )

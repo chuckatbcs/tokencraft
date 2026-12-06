@@ -20,8 +20,29 @@ export default function GatewayRequestsLayout() {
       )} />
       <nav aria-label="Requests navigation" className={sectionNavClass}>
         <NavLink to={withProject(withScope("/requests"), project?.id)} end className={sectionLinkClass}>History</NavLink>
+        {project && project.role !== "billing_viewer" && (
+          <NavLink to={withProject(withScope("/requests/compare"), project.id)} end className={sectionLinkClass}>Compare</NavLink>
+        )}
+        {project?.role !== "billing_viewer" && (
+          <NavLink to={withProject(withScope("/requests/sessions"), project?.id)} end className={sectionLinkClass}>Sessions</NavLink>
+        )}
+        {project && project.role !== "billing_viewer" && (
+          <NavLink to={withProject(withScope("/requests/upstream"), project.id)} end className={sectionLinkClass}>Upstream Requests</NavLink>
+        )}
+        {project && project.role !== "billing_viewer" && (
+          <NavLink to={withProject(withScope("/requests/routers"), project.id)} end className={sectionLinkClass}>Router activity</NavLink>
+        )}
         {project?.role !== "billing_viewer" && (
           <NavLink to={withProject(withScope("/requests/library"), project?.id)} end className={sectionLinkClass}>Library</NavLink>
+        )}
+        {project && project.role !== "billing_viewer" && (
+          <NavLink to={withProject(withScope("/requests/media"), project.id)} end className={sectionLinkClass}>Media comparison</NavLink>
+        )}
+        {project && project.role !== "billing_viewer" && (
+          <NavLink to={withProject(withScope("/requests/videos"), project.id)} end className={sectionLinkClass}>Videos</NavLink>
+        )}
+        {project?.role !== "billing_viewer" && (
+          <NavLink to={withProject(withScope("/requests/batches"), project?.id)} end className={sectionLinkClass}>Chat batches</NavLink>
         )}
         {project?.role === "admin" && (
           <NavLink to={withProject(withScope("/requests/exports"), project.id)} end className={sectionLinkClass}>Exports</NavLink>

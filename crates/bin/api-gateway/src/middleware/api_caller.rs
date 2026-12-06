@@ -28,7 +28,7 @@ use crate::error::ApiError;
 use crate::gateway_demo::{credential_read, CredentialRead};
 use crate::state::AppState;
 
-use super::current_user::AuthContext;
+use super::{current_user::AuthContext, key_network};
 
 pub const PROJECT_KEY_PREFIX: &str = "tc_project_";
 static KEY_USAGE_WRITES: Semaphore = Semaphore::const_new(1);
@@ -145,9 +145,11 @@ impl Caller {
       Some(PresentedKey::Account(secret)) => {
         let hash = sha256_hex(&secret);
         let key = credential_read(&state.pool, CredentialRead::AccountKey, async |connection| {
-          db_queries::api_keys::find_live_api_key_by_hash(connection, &hash)
+          let key = db_queries::api_keys::find_live_api_key_by_hash(&mut *connection, &hash)
             .await?
-            .ok_or_else(invalid_key)
+            .ok_or_else(invalid_key)?;
+          key_network::require(connection, &key.account_id).await?;
+          Ok(key)
         }).await?;
         record_key_use(state, &key);
         Ok(Self::ApiKey(key))

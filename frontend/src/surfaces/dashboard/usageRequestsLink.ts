@@ -1,7 +1,7 @@
 import type { ProjectScope } from "@/lib/gateway";
-import type { UsageReport } from "@/surfaces/comparison/api";
+import type { UsageGroupBy, UsageReport } from "@/surfaces/comparison/api";
 
-export function usageRequestsLink(scope: ProjectScope, report: UsageReport, group?: { key: string | null }) {
+export function usageRequestsLink(scope: ProjectScope, report: UsageReport, group?: { key: string | null; secondary_key?: string | null }) {
   const params = new URLSearchParams({
     project_id: scope.project_id,
     from: report.window.from,
@@ -15,14 +15,22 @@ export function usageRequestsLink(scope: ProjectScope, report: UsageReport, grou
   if (report.model) params.set("model", report.model);
 
   if (group) {
-    const { key } = group;
-    switch (report.group_by) {
+    applyDimension(params, report.group_by, group.key);
+    if (report.secondary_group_by && group.secondary_key !== undefined) {
+      applyDimension(params, report.secondary_group_by, group.secondary_key);
+    }
+  }
+  return `/dashboard/${encodeURIComponent(scope.account_id)}/requests?${params}`;
+}
+
+function applyDimension(params: URLSearchParams, dimension: UsageGroupBy, key: string | null) {
+  switch (dimension) {
       case "client":
       case "app": {
-        const reference = `${report.group_by}_ref`;
+        const reference = `${dimension}_ref`;
         if (key === null) {
           params.delete(reference);
-          params.set(`${report.group_by}_unattributed`, "true");
+          params.set(`${dimension}_unattributed`, "true");
         } else params.set(reference, key);
         break;
       }
@@ -47,7 +55,5 @@ export function usageRequestsLink(scope: ProjectScope, report: UsageReport, grou
           params.set("to", tomorrow.toISOString().slice(0, 10));
         }
         break;
-    }
   }
-  return `/dashboard/${encodeURIComponent(scope.account_id)}/requests?${params}`;
 }

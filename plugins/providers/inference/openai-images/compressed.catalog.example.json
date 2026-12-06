@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "openai_compressed_image_example",
+      "model": "openai-image-formats",
+      "provider": "openai",
+      "adapter": "connector_queue",
+      "local_binding": "openai-images-raster",
+      "upstream_model": "gpt-image-2.5-sunburst-2026-09-08",
+      "pricing": { "kind": "image", "usd_nanos_per_image": 150000000, "aspect_ratios": ["1:1", "3:2", "2:3"] },
+      "capabilities": [
+        {
+          "kind": "text_to_image",
+          "output": {
+            "formats": ["png", "jpeg", "webp"],
+            "backgrounds": ["opaque", "transparent"],
+            "compression_formats": ["jpeg", "webp"]
+          },
+          "max_output_count": 1
+        }
+      ]
+    }
+  ]
+}

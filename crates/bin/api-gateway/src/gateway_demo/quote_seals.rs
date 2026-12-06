@@ -9,7 +9,7 @@ use crate::error::{ApiError, ApiResult};
 const DOMAIN: &[u8] = b"tokencraft/scoped-quote/v2";
 // Keep the wire format recognizable for accepted requests admitted with an earlier seal.
 const PREFIX: &str = "quo_s1_";
-const TTL_SECONDS: i64 = 300;
+pub(super) const TTL_SECONDS: i64 = 300;
 const SEAL_BYTES: usize = 72;
 pub(super) const MAX_QUOTE_ID_BYTES: usize = PREFIX.len() + 96;
 
@@ -22,11 +22,25 @@ impl QuoteSeals {
         Self(hmac::Key::new(hmac::HMAC_SHA256, key.as_ref()))
     }
 
+    pub(super) fn routing_promotion_key(&self) -> hmac::Key {
+        let key = hmac::sign(&self.0, b"tokencraft/routing-policy-promotion/v1");
+        hmac::Key::new(hmac::HMAC_SHA256, key.as_ref())
+    }
+
     pub(super) fn seal(&self, quote: &mut Quote, scope: RequestScope<'_>) -> ApiResult<()> {
+        self.seal_until(quote, scope, None)
+    }
+
+    pub(super) fn seal_until(
+        &self, quote: &mut Quote, scope: RequestScope<'_>, evidence_expires_at: Option<DateTime<Utc>>,
+    ) -> ApiResult<()> {
         let now = Utc::now().timestamp();
         let expires = quote.candidates.iter()
             .filter(|candidate| candidate.reason == Reason::Eligible)
-            .filter_map(|candidate| candidate.rate_evidence.as_ref().map(|rate| rate.valid_until.timestamp()))
+            .flat_map(|candidate| [candidate.rate_evidence.as_ref().map(|rate| rate.valid_until), candidate.model_retire_at])
+            .flatten()
+            .chain(evidence_expires_at)
+            .map(|deadline| deadline.timestamp())
             .fold(now + TTL_SECONDS, i64::min);
         if expires <= now {
             return Err(ApiError::QuoteStale);

@@ -5,8 +5,9 @@ use chrono::{DateTime, Utc};
 use db_queries::gateway_requests::chat_streams;
 use reqwest::header;
 use serde::{de::IgnoredAny, Deserialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
+use crate::gateway_demo::chat::logprobs::StreamEvidence;
 use crate::gateway_demo::chat_input::{
     valid_tool_label, AudioOutput, ChatDelta, ChatParameters, FunctionCall, ImageOutput,
     OutputModality, ToolCall, ToolCallDelta, ToolType,
@@ -91,7 +92,7 @@ impl ChatClient {
                     if data == b"[DONE]" {
                         return Ok(state.outcome(true, &input.parameters, self.reports_billed_usd, model));
                     }
-                    if !state.accept(&data, &sink, &input.parameters).await? {
+                    if !state.accept(&data, &sink, &input.parameters, model).await? {
                         return Ok(state.outcome(false, &input.parameters, self.reports_billed_usd, model));
                     }
                     data.clear();
@@ -166,6 +167,7 @@ struct Choice {
     #[serde(default)]
     delta: Delta,
     finish_reason: Option<String>,
+    logprobs: Option<Box<RawValue>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -173,6 +175,8 @@ struct Delta {
     #[serde(flatten)]
     chat: ChatDelta,
     function_call: Option<IgnoredAny>,
+    #[serde(rename = "logprobs")]
+    _untrusted_logprobs: Option<IgnoredAny>,
 }
 
 #[derive(Default)]
@@ -231,6 +235,7 @@ struct Accumulator {
     billed_usd_nanos: Option<i64>,
     cost_conflict: bool,
     ordinal: i16,
+    logprobs: StreamEvidence,
 }
 
 impl Accumulator {
@@ -239,6 +244,7 @@ impl Accumulator {
         data: &[u8],
         sink: &StreamSink<'_>,
         parameters: &ChatParameters,
+        upstream_model: &str,
     ) -> sqlx::Result<bool> {
         let Ok(frame) = serde_json::from_slice::<Frame>(data) else {
             return Ok(false);
@@ -262,13 +268,16 @@ impl Accumulator {
         if let Some(provider) = provider_label(frame.provider.as_ref().and_then(Value::as_str)) {
             self.provider = Some(provider.to_owned());
         }
-        if let Some(usage) = frame.usage {
+        if let Some(mut usage) = frame.usage {
             if usage_footer && usage.cost.is_some() {
                 match usage.billed_usd_nanos() {
                     Some(amount) if self.billed_usd_nanos.is_none_or(|previous| previous == amount) =>
                         self.billed_usd_nanos = Some(amount),
                     _ => self.cost_conflict = true,
                 }
+            }
+            if self.finish_reason.is_none() && !frame.choices.iter().any(|choice| choice.finish_reason.is_some()) {
+                usage.completion_tokens_details = None;
             }
             self.usage = usage;
         }
@@ -278,18 +287,27 @@ impl Accumulator {
         if usage_footer {
             return Ok(true);
         }
-        let [choice] = frame.choices.as_slice() else {
+        if frame.choices.len() != 1 {
             return Ok(frame.choices.is_empty());
         };
+        let choice = frame.choices.into_iter().next().expect("exactly one provider choice");
         if self.finish_reason.is_some()
             || choice.index != 0
             || choice.delta.function_call.is_some()
         {
             return Ok(false);
         }
-        let delta = &choice.delta.chat;
+        let mut delta = choice.delta.chat;
+        if parameters.logprobs {
+            let raw = choice.logprobs.as_deref().filter(|_| self.model.as_deref() == Some(upstream_model)
+                && delta.tool_calls.is_empty() && delta.images.is_empty() && delta.audio.is_none());
+            delta.logprobs = self.logprobs.append(raw, parameters.top_logprobs,
+                delta.content.as_ref().is_some_and(|text| !text.is_empty()));
+        }
         let content = delta.content.as_deref().unwrap_or_default();
-        if !content.is_empty() || !delta.tool_calls.is_empty() || !delta.images.is_empty() || delta.audio.is_some() {
+        if !content.is_empty() || !delta.tool_calls.is_empty() || !delta.images.is_empty() || delta.audio.is_some()
+            || delta.logprobs.is_some()
+        {
             if self.text.len() + content.len() > MAX_RESULT || self.ordinal == MAX_CHUNKS
                 || delta.tool_calls.len() > 16
             {
@@ -383,23 +401,32 @@ impl Accumulator {
             ));
         let cost_usd_nanos = self.billed_usd_nanos.filter(|_| reports_billed_usd && !self.cost_conflict
             && self.model.as_deref() == Some(model));
+        let (cached_input_tokens, cache_write_input_tokens) = self.usage.prompt_cache();
+        let logprobs = (finished && self.model.as_deref() == Some(model)).then(|| self.logprobs.finish()).flatten();
         let completion = Completion {
+            response_healing: None,
+            tool_quality: None,
             result: ChatResult {
                 text: self.text,
                 finish_reason: self.finish_reason,
+                citations: Vec::new(),
                 tool_calls: tools.unwrap_or_default(),
                 images: self.images,
                 audio: self.audio,
+                logprobs,
             },
             handle,
             model: self.model,
             provider: self.provider,
             input_tokens: self.usage.prompt_tokens.filter(|value| *value >= 0),
             output_tokens: self.usage.completion_tokens.filter(|value| *value >= 0),
+            reasoning_tokens: finished.then(|| self.usage.reasoning_tokens()).flatten(),
+            cached_input_tokens,
+            cache_write_input_tokens,
             cost_usd_nanos,
         };
         if finished {
-            completion.settle(parameters, SubmitOutcome::Interrupted)
+            completion.settle(parameters, false, model, SubmitOutcome::Interrupted)
         } else {
             SubmitOutcome::Interrupted(completion)
         }

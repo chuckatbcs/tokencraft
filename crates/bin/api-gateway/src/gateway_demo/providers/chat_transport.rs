@@ -5,12 +5,14 @@ use std::{
 use chrono::{DateTime, Utc};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 
 use super::super::chat_input::{
     AudioOutput, ChatInput, ChatOptions, ChatParameters, ChatResult, ImageOutput, Message,
     OutputModality, ToolCall,
 };
+use super::super::chat::{citations, response_healing::{self, Outcome as HealingOutcome}};
+use super::super::chat::tool_quality::{self, Outcome as ToolQualityOutcome};
 use super::super::upstream_labels::provider_label;
 use super::local_chat::compute::ComputeStack;
 
@@ -32,34 +34,64 @@ const UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(5);
 
 pub struct Completion {
     pub result: ChatResult,
+    pub response_healing: Option<HealingOutcome>,
+    pub tool_quality: Option<ToolQualityOutcome>,
     pub handle: String,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub input_tokens: Option<i32>,
     pub output_tokens: Option<i32>,
+    pub reasoning_tokens: Option<i32>,
+    pub cached_input_tokens: Option<i32>,
+    pub cache_write_input_tokens: Option<i32>,
     pub cost_usd_nanos: Option<i64>,
 }
 
 impl Completion {
-    fn settle(self, parameters: &ChatParameters, malformed: impl FnOnce(Self) -> SubmitOutcome) -> SubmitOutcome {
+    fn settle(
+        mut self,
+        parameters: &ChatParameters,
+        heal: bool,
+        upstream_model: &str,
+        malformed: impl FnOnce(Self) -> SubmitOutcome,
+    ) -> SubmitOutcome {
+        if self.model.as_deref() == Some(upstream_model) {
+            self.tool_quality = tool_quality::classify(parameters, &self.result);
+        }
         let reason = self.result.finish_reason.as_deref();
         if reason == Some("stop") && self.result.tool_calls.is_empty() && parameters.requires_tool() {
-            return SubmitOutcome::InvalidCompletion(self);
+            self.response_healing = heal.then_some(HealingOutcome::Skipped);
+            return SubmitOutcome::InvalidCompletion(self, "provider_required_tool_missing");
         }
+        let eligible = reason == Some("stop") && self.result.tool_calls.is_empty()
+            && self.result.images.is_empty() && self.result.audio.is_none();
         if parameters.valid_completion(&self.result.text, &self.result.tool_calls, reason) {
-            SubmitOutcome::Completed(self)
-        } else {
-            malformed(self)
+            self.response_healing = heal.then_some(if eligible { HealingOutcome::Unchanged } else { HealingOutcome::Skipped });
+            return SubmitOutcome::Completed(self);
         }
+        if heal && eligible {
+            if let Some(text) = parameters.response_format.as_ref()
+                .and_then(|format| response_healing::repair(&self.result.text, format))
+            {
+                self.result.text = text;
+                self.result.citations.clear();
+                self.response_healing = Some(HealingOutcome::Repaired);
+                return SubmitOutcome::Completed(self);
+            }
+            self.response_healing = Some(HealingOutcome::Unrepairable);
+            return SubmitOutcome::InvalidCompletion(self, "provider_structured_output_invalid");
+        }
+        malformed(self)
     }
 }
 
 pub enum SubmitOutcome {
     Completed(Completion),
-    InvalidCompletion(Completion),
+    InvalidCompletion(Completion, &'static str),
     Interrupted(Completion),
     Rejected(&'static str),
     Uncertain(&'static str),
+    UnrecognizedToolReply(ToolQualityOutcome),
 }
 
 pub struct ChatClient {
@@ -178,12 +210,28 @@ impl ChatClient {
             }
         }
         let malformed = || SubmitOutcome::Uncertain("provider_response_unrecognized");
-        match completion(&body, &call.input.parameters) {
+        match completion(&body, &call.input.parameters, call.model) {
             Some(mut result) => {
                 if !self.reports_billed_usd || result.model.as_deref() != Some(call.model) {
                     result.cost_usd_nanos = None;
                 }
-                result.settle(&call.input.parameters, |_| malformed())
+                if let Some(spec) = &call.input.decision {
+                    return if spec.validate_result(&result.result).is_some() {
+                        SubmitOutcome::Completed(result)
+                    } else {
+                        SubmitOutcome::InvalidCompletion(result, "provider_decision_invalid")
+                    };
+                }
+                if let Some(extraction) = &call.input.extraction {
+                    return if extraction.validate_completion(&mut result.result, &call.input.messages) {
+                        SubmitOutcome::Completed(result)
+                    } else {
+                        SubmitOutcome::InvalidCompletion(result, "provider_extraction_invalid")
+                    };
+                }
+                result.settle(&call.input.parameters, call.input.response_healing, call.model, |reply| {
+                    reply.tool_quality.map_or_else(malformed, SubmitOutcome::UnrecognizedToolReply)
+                })
             }
             None => malformed(),
         }
@@ -331,7 +379,16 @@ impl ChatClient {
         struct WireRequest<'a> {
             model: &'a str,
             messages: &'a [Message],
-            max_tokens: u32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_tokens: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_completion_tokens: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reasoning_effort: Option<super::super::reasoning::ReasoningEffort>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            extra_body: Option<serde_json::Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            prompt_cache_key: Option<&'a str>,
             stream: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             stream_options: Option<StreamOptions>,
@@ -350,7 +407,11 @@ impl ChatClient {
         Ok(request.json(&WireRequest {
             model: call.model,
             messages: &input.messages,
-            max_tokens: input.max_tokens,
+            max_tokens: input.reasoning_effort.is_none().then_some(input.max_tokens),
+            max_completion_tokens: input.reasoning_effort.map(|_| input.max_tokens),
+            reasoning_effort: input.reasoning_effort,
+            extra_body: input.reasoning_budget.map(super::super::reasoning::Budget::wire_extra),
+            prompt_cache_key: input.prompt_cache_key.as_deref(),
             stream: call.stream,
             stream_options: call.stream.then_some(StreamOptions {
                 include_usage: true,
@@ -394,18 +455,22 @@ pub(super) fn authorization(key: &str) -> Result<header::HeaderValue, header::In
 }
 
 #[derive(Deserialize)]
-struct WireResponse {
+struct WireResponse<'a> {
     id: String,
     model: Option<String>,
     provider: Option<Value>,
-    choices: Vec<Choice>,
+    #[serde(borrow)]
+    choices: Vec<Choice<'a>>,
     usage: Option<Usage>,
 }
 
 #[derive(Deserialize)]
-struct Choice {
+struct Choice<'a> {
     finish_reason: Option<String>,
-    message: Reply,
+    #[serde(borrow)]
+    message: &'a RawValue,
+    #[serde(borrow)]
+    logprobs: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -418,14 +483,48 @@ struct Reply {
     audio: Option<AudioOutput>,
 }
 
+/// Parse optional evidence independently so invalid metadata cannot invalidate the answer.
+#[derive(Deserialize)]
+struct CitationMetadata<'a> {
+    role: String,
+    #[serde(borrow)]
+    annotations: Option<&'a RawValue>,
+}
+
 #[derive(Default, Deserialize)]
 struct Usage {
     prompt_tokens: Option<i32>,
     completion_tokens: Option<i32>,
+    completion_tokens_details: Option<Value>,
+    prompt_tokens_details: Option<Value>,
     cost: Option<Value>,
 }
 
 impl Usage {
+    fn reasoning_tokens(&self) -> Option<i32> {
+        let total = self.completion_tokens?;
+        let count = i32::try_from(
+            self.completion_tokens_details.as_ref()?.get("reasoning_tokens")?.as_i64()?,
+        ).ok()?;
+        (0..=total).contains(&count).then_some(count)
+    }
+
+    fn prompt_cache(&self) -> (Option<i32>, Option<i32>) {
+        let total = self.prompt_tokens.filter(|total| *total >= 0);
+        let (Some(total), Some(details)) = (total, self.prompt_tokens_details.as_ref()) else {
+            return (None, None);
+        };
+        let count = |key: &str| {
+            i32::try_from(details.get(key)?.as_i64()?).ok().filter(|value| (0..=total).contains(value))
+        };
+        let (read, write) = (count("cached_tokens"), count("cache_write_tokens"));
+        if i64::from(read.unwrap_or(0)) + i64::from(write.unwrap_or(0)) > i64::from(total) {
+            (None, None)
+        } else {
+            (read, write)
+        }
+    }
+
     fn billed_usd_nanos(&self) -> Option<i64> {
         let Value::Number(amount) = self.cost.as_ref()? else { return None };
         crate::gateway_demo::catalog_observations::json_number_with_scale(amount, 9)
@@ -433,7 +532,7 @@ impl Usage {
     }
 }
 
-fn completion(body: &[u8], parameters: &ChatParameters) -> Option<Completion> {
+fn completion(body: &[u8], parameters: &ChatParameters, upstream_model: &str) -> Option<Completion> {
     let mut reply: WireResponse = serde_json::from_slice(body).ok()?;
     let handle = safe_label(reply.id, 160)?;
     if reply.choices.len() != 1 {
@@ -443,7 +542,7 @@ fn completion(body: &[u8], parameters: &ChatParameters) -> Option<Completion> {
     if choice.finish_reason.as_deref() == Some("error") {
         return None;
     }
-    let Reply { content, tool_calls, images, audio } = choice.message;
+    let Reply { content, tool_calls, images, audio } = serde_json::from_str(choice.message.get()).ok()?;
     if tool_calls.len() > 16 || tool_calls.iter().any(|call| !call.valid())
         || (choice.finish_reason.as_deref() == Some("tool_calls")) != !tool_calls.is_empty()
         || (content.is_none() && tool_calls.is_empty() && images.is_empty() && audio.is_none())
@@ -458,20 +557,44 @@ fn completion(body: &[u8], parameters: &ChatParameters) -> Option<Completion> {
     if text.len() > MAX_RESULT {
         return None;
     }
+    let logprobs = if parameters.logprobs && !text.is_empty()
+        && tool_calls.is_empty() && images.is_empty() && audio.is_none()
+        && reply.model.as_deref() == Some(upstream_model)
+    {
+        choice.logprobs.and_then(|raw| crate::gateway_demo::chat::logprobs::read(raw, parameters.top_logprobs))
+    } else { None };
+    let citations = if choice.finish_reason.as_deref() == Some("stop")
+        && reply.model.as_deref() == Some(upstream_model)
+        && tool_calls.is_empty() && images.is_empty() && audio.is_none()
+    {
+        serde_json::from_str::<CitationMetadata<'_>>(choice.message.get()).ok()
+            .filter(|metadata| metadata.role == "assistant")
+            .map_or_else(Vec::new, |metadata| citations::read(&text, metadata.annotations))
+    } else {
+        Vec::new()
+    };
     let usage = reply.usage.unwrap_or_default();
+    let (cached_input_tokens, cache_write_input_tokens) = usage.prompt_cache();
     Some(Completion {
+        response_healing: None,
+        tool_quality: None,
         result: ChatResult {
             text,
             finish_reason: choice.finish_reason.and_then(|value| safe_label(value, 48)),
+            citations,
             tool_calls,
             images,
             audio,
+            logprobs,
         },
         handle,
         model: reply.model.and_then(|value| safe_label(value, 160)),
         provider: provider_label(reply.provider.as_ref().and_then(Value::as_str)).map(str::to_owned),
         input_tokens: usage.prompt_tokens.filter(|count| *count >= 0),
         output_tokens: usage.completion_tokens.filter(|count| *count >= 0),
+        reasoning_tokens: usage.reasoning_tokens(),
+        cached_input_tokens,
+        cache_write_input_tokens,
         cost_usd_nanos: usage.billed_usd_nanos(),
     })
 }
@@ -479,4 +602,60 @@ fn completion(body: &[u8], parameters: &ChatParameters) -> Option<Completion> {
 fn safe_label(value: String, max: usize) -> Option<String> {
     (!value.is_empty() && value.len() <= max && !value.chars().any(char::is_control))
         .then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Usage;
+    use serde_json::{json, Value};
+
+    fn prompt_cache(usage: Value) -> (Option<i32>, Option<i32>) {
+        serde_json::from_value::<Usage>(usage).unwrap().prompt_cache()
+    }
+
+    #[test]
+    fn prompt_cache_preserves_reported_zero_and_independent_counts() {
+        assert_eq!(prompt_cache(json!({
+            "prompt_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 10},
+        })), (Some(0), Some(10)));
+        assert_eq!(prompt_cache(json!({
+            "prompt_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": "0", "cache_write_tokens": 0},
+        })), (None, Some(0)));
+        assert_eq!(prompt_cache(json!({"prompt_tokens": 10})), (None, None));
+    }
+
+    #[test]
+    fn prompt_cache_rejects_counts_outside_reported_input() {
+        for usage in [
+            json!({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": -1, "cache_write_tokens": 11}}),
+            json!({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 5, "cache_write_tokens": 6}}),
+            json!({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0.0}}),
+            json!({"prompt_tokens": 10, "prompt_tokens_details": true}),
+            json!({"prompt_tokens": -1, "prompt_tokens_details": {"cached_tokens": 0}}),
+            json!({"prompt_tokens_details": {"cached_tokens": 0}}),
+        ] {
+            assert_eq!(prompt_cache(usage), (None, None));
+        }
+    }
+
+    #[test]
+    fn reasoning_tokens_require_an_integer_within_reported_output() {
+        for (total, detail, expected) in [
+            (json!(7), json!(0), Some(0)),
+            (json!(7), json!(7), Some(7)),
+            (json!(7), json!(8), None),
+            (json!(7), json!(-1), None),
+            (json!(7), json!(1.0), None),
+            (json!(7), json!("1"), None),
+            (json!(null), json!(0), None),
+        ] {
+            let usage: Usage = serde_json::from_value(json!({
+                "completion_tokens": total,
+                "completion_tokens_details": {"reasoning_tokens": detail},
+            })).unwrap();
+            assert_eq!(usage.reasoning_tokens(), expected);
+        }
+    }
 }

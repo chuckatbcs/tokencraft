@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{
-    header::{CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
+    header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
     HeaderMap, HeaderValue,
 };
 use axum::response::{IntoResponse, Response};
@@ -27,6 +27,10 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
 pub(super) const PNG: &str = "image/png";
+pub(super) const SVG: &str = "image/svg+xml";
+pub(super) const JPEG: &str = "image/jpeg";
+pub(super) const WEBP: &str = "image/webp";
+pub(super) const GIF: &str = "image/gif";
 pub(super) const MP4: &str = "video/mp4";
 pub(super) const WAV: &str = "audio/wav";
 pub(super) const GLB: &str = "model/gltf-binary";
@@ -62,9 +66,11 @@ impl DownloadCapacity {
 
 pub(super) struct FetchedImage {
     pub slot: i16,
+    pub content_type: &'static str,
     pub width: u32,
     pub height: u32,
     pub bytes: Vec<u8>,
+    pub animation: Option<super::capabilities::Animation>,
 }
 
 pub(super) struct FetchedVideo {
@@ -72,6 +78,7 @@ pub(super) struct FetchedVideo {
     pub height: u32,
     pub duration_ms: u32,
     pub bytes: Vec<u8>,
+    pub provider_reported_seed: Option<u32>,
 }
 
 pub(super) struct FetchedAudio {
@@ -88,7 +95,7 @@ pub(super) struct FetchedMesh {
 }
 
 pub(super) enum FetchedMedia {
-    Images(Vec<FetchedImage>),
+    Images { images: Vec<FetchedImage>, usage: Option<super::image_usage::ImageTokenUsage> },
     Video(FetchedVideo),
     Audio(FetchedAudio),
     Mesh(FetchedMesh),
@@ -113,6 +120,35 @@ pub struct MediaOutput {
     height: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animation: Option<super::capabilities::Animation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_reported_seed: Option<u32>,
+}
+
+impl MediaOutput {
+    pub(super) fn with_request_artifact_url(
+        mut self,
+        request: &GatewayRequestId,
+        scope_query: &str,
+    ) -> ApiResult<Self> {
+        let artifact = self.file.artifact.as_ref().ok_or_else(|| {
+            ApiError::Internal("image result is missing its verified artifact".into())
+        })?;
+        self.file.url = format!("/v1/requests/{request}/artifacts/{}{scope_query}", artifact.slot);
+        Ok(self)
+    }
+
+    pub(super) fn with_video_url(mut self, url: String) -> ApiResult<Self> {
+        self.video_artifact()?;
+        self.file.url = url;
+        Ok(self)
+    }
+
+    fn video_artifact(&self) -> ApiResult<&ArtifactRef> {
+        self.file.artifact.as_ref().filter(|artifact| self.file.content_type == MP4 && artifact.slot == 0)
+            .ok_or_else(|| ApiError::Internal("video result is missing its verified MP4 artifact".into()))
+    }
 }
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
@@ -159,18 +195,20 @@ pub(super) async fn prepare(
     media: FetchedMedia,
 ) -> Option<(MediaResult, Vec<NewArtifact>)> {
     match media {
-        FetchedMedia::Images(images) => {
+        FetchedMedia::Images { images, .. } => {
             let mut outputs = Vec::with_capacity(images.len());
             let mut stored = Vec::with_capacity(images.len());
             for image in images {
                 let (file, mut row) =
-                    store_file(pool, storage, cipher, request, image.slot, PNG, image.bytes).await?;
+                    store_file(pool, storage, cipher, request, image.slot, image.content_type, image.bytes).await?;
                 row.image_dimensions = Some((i32::try_from(image.width).ok()?, i32::try_from(image.height).ok()?));
                 outputs.push(MediaOutput {
                     file,
                     width: image.width,
                     height: image.height,
                     duration_ms: None,
+                    animation: image.animation,
+                    provider_reported_seed: None,
                 });
                 stored.push(row);
             }
@@ -183,6 +221,8 @@ pub(super) async fn prepare(
                 width: video.width,
                 height: video.height,
                 duration_ms: Some(video.duration_ms),
+                animation: None,
+                provider_reported_seed: video.provider_reported_seed,
             };
             Some((MediaResult::Video { video }, vec![row]))
         }
@@ -256,7 +296,7 @@ async fn store_file(
     ))
 }
 
-struct ArtifactBytes;
+pub(super) struct ArtifactBytes;
 
 impl utoipa::PartialSchema for ArtifactBytes {
     fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
@@ -278,6 +318,10 @@ impl utoipa::ToSchema for ArtifactBytes {}
         (status = 200, description = "Verified artifact bytes.",
             content(
                 (ArtifactBytes = "image/png"),
+                (ArtifactBytes = "image/svg+xml"),
+                (ArtifactBytes = "image/jpeg"),
+                (ArtifactBytes = "image/webp"),
+                (ArtifactBytes = "image/gif"),
                 (ArtifactBytes = "video/mp4"),
                 (ArtifactBytes = "audio/wav"),
                 (ArtifactBytes = "model/gltf-binary"),
@@ -358,6 +402,41 @@ async fn download_for_scope(
     let permit = DownloadCapacity::acquire(&capacity.warm)?;
     let (bytes, content_type, sha256) = read_warm_verified(input, ArtifactRead::ProjectDownload, Some(authority)).await?;
     respond(content_type, sha256, response_bytes::from_vec(bytes, permit))
+}
+
+pub(super) async fn download_speech(
+    input: ScopedDownload<'_>, output: &AudioOutput, capacity: &DownloadCapacity, authority: &Access,
+) -> ApiResult<Response> {
+    let invalid = || ApiError::Internal("speech result has an unexpected audio artifact".into());
+    let artifact = output.file.artifact.as_ref().ok_or_else(invalid)?;
+    if output.file.content_type != WAV || artifact.slot != input.slot {
+        return Err(invalid());
+    }
+    let permit = DownloadCapacity::acquire(&capacity.warm)?;
+    let (bytes, content_type, sha256) = read_warm_verified(input, ArtifactRead::ClientDownload, Some(authority)).await?;
+    if content_type != WAV || artifact.sha256 != sha256 || usize::try_from(artifact.byte_length).ok() != Some(bytes.len()) {
+        return Err(invalid());
+    }
+    let mut response = respond(content_type, sha256, response_bytes::from_vec(bytes, permit))?;
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok(response)
+}
+
+pub(super) async fn download_video(
+    input: ScopedDownload<'_>, output: &MediaOutput, capacity: &DownloadCapacity, authority: &Access,
+) -> ApiResult<Response> {
+    let artifact = output.video_artifact()?;
+    if input.slot != artifact.slot {
+        return Err(ApiError::Internal("video result has an unexpected artifact slot".into()));
+    }
+    let permit = DownloadCapacity::acquire(&capacity.warm)?;
+    let (bytes, content_type, sha256) = read_warm_verified(input, ArtifactRead::ClientDownload, Some(authority)).await?;
+    if content_type != MP4 || artifact.sha256 != sha256 || usize::try_from(artifact.byte_length).ok() != Some(bytes.len()) {
+        return Err(ApiError::Internal("could not verify stored video".into()));
+    }
+    let mut response = respond(content_type, sha256, response_bytes::from_vec(bytes, permit))?;
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok(response)
 }
 
 pub(super) async fn read_input_verified(input: ScopedDownload<'_>) -> ApiResult<(Vec<u8>, String, String)> {
@@ -557,6 +636,10 @@ fn respond(content_type: String, sha256: String, plain: Bytes) -> ApiResult<Resp
     let mut headers = HeaderMap::new();
     let (content_type, disposition) = match content_type.as_str() {
         PNG => (PNG, "attachment; filename=\"tokencraft-image.png\""),
+        SVG => (SVG, "attachment; filename=\"tokencraft-image.svg\""),
+        JPEG => (JPEG, "attachment; filename=\"tokencraft-image.jpg\""),
+        WEBP => (WEBP, "attachment; filename=\"tokencraft-image.webp\""),
+        GIF => (GIF, "attachment; filename=\"tokencraft-image.gif\""),
         MP4 => (MP4, "attachment; filename=\"tokencraft-video.mp4\""),
         WAV => (WAV, "attachment; filename=\"tokencraft-audio.wav\""),
         GLB => (GLB, "attachment; filename=\"tokencraft-mesh.glb\""),

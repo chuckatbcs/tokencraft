@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "bindings": [
+    {
+      "name": "openai-images-edit",
+      "revision": "openai-images-edit-v1",
+      "origin": "http://127.0.0.1:4025/",
+      "token_env": "TOKENCRAFT_CONNECTOR_TOKEN_OPENAI_IMAGES",
+      "receipt_lookup": true,
+      "accepts_image_edits": true
+    }
+  ]
+}

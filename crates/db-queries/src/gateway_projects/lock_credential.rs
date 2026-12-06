@@ -16,8 +16,10 @@ pub async fn lock_credential(
         r#"SELECT k.expires_at
            FROM gateway_project_keys k JOIN gateway_service_principals p
              ON (p.account_id, p.project_id, p.id) = (k.account_id, k.project_id, k.principal_id)
+           JOIN accounts a ON a.id = k.account_id
            WHERE k.id = $1 AND k.account_id = $2 AND k.project_id = $3 AND k.principal_id = $4
              AND k.revoked_at IS NULL AND p.revoked_at IS NULL
+             AND public.gateway_key_lifetime_permits(a.gateway_key_lifetime_days, k.created_at, k.expires_at)
              AND $6 = ANY(p.scopes) AND p.client_ref IS NOT DISTINCT FROM $5
            FOR SHARE OF k, p"#,
         key.as_str(),

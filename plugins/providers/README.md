@@ -2,7 +2,7 @@
 
 | Directory | When to use it |
 | --- | --- |
-| [Inference](inference/README.md) | Run a plugin that translates TokenCraft requests to a vendor API. Includes fal, Kinovi, and OpenRouter. |
+| [Inference](inference/README.md) | Run a plugin that translates TokenCraft requests to a vendor API. Includes fal, Kinovi, OpenAI Batch, OpenAI GPT Image, and OpenRouter. |
 | [Payment](payment/README.md) | Enable test checkout processors for optional prepaid credits. Includes Stripe, Square, and PayPal. |
 | [Compute](compute/README.md) | Connect a hosted chat service or queue connector, or choose a maintained workload profile. |
 

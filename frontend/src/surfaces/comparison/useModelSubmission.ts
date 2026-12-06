@@ -32,7 +32,7 @@ export function useModelSubmission(scope: ProjectScope, actor: string | undefine
     setPending(undefined);
   }
 
-  async function send(submission: PendingSubmission) {
+  async function send(submission: PendingSubmission, receiptOnly = false) {
     const { receipt, recoverable: recovering, original } = submission;
     const controller = new AbortController();
     const deadline = AbortSignal.timeout(RECEIPT_TIMEOUT_MS);
@@ -63,7 +63,7 @@ export function useModelSubmission(scope: ProjectScope, actor: string | undefine
       // Admission checks for an existing receipt before rejecting a stale quote.
       const quoteRejected = original && cause instanceof ApiError && cause.status === 409 && cause.code === "quote_stale";
       const retain = outcomeUnknown(cause) || (recovering && !quoteRejected);
-      if (retain) setPending({ ...submission, recoverable: true });
+      if (retain) setPending({ ...submission, original: receiptOnly ? undefined : original, recoverable: true });
       else clearReceipt(receipt.key);
       if (quoteRejected) {
         setStaleQuote(original.quote);
@@ -77,22 +77,23 @@ export function useModelSubmission(scope: ProjectScope, actor: string | undefine
     }
   }
 
-  function submit(quote: ModelQuote, options: ModelSubmissionOptions) {
-    if (!storageKey || pending || active.current || staleQuote === quote) return;
+  function submit(quote: ModelQuote, options: ModelSubmissionOptions, receiptOnly = false): boolean {
+    if (!storageKey || pending || active.current || staleQuote === quote) return false;
     const saved = pendingTabReceipt(storageKey);
     if (saved) {
       setPending({ receipt: saved, recoverable: true });
-      return;
+      return false;
     }
     if (quoteExpired(quote.expires_at)) {
       setError("Estimate expired. Refresh for a new request.");
-      return;
+      return false;
     }
     const original = { wire: prepareModelSubmission(scope, quote, options), quote };
     const receipt = storeTabReceipt(storageKey, { key: original.wire.key, stagedAt: Date.now() });
     const submission = { receipt, original, recoverable: false };
-    setPending(submission);
-    void send(submission);
+    setPending(receiptOnly ? { receipt, recoverable: false } : submission);
+    void send(submission, receiptOnly);
+    return true;
   }
 
   function retry() {

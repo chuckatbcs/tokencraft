@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use db::PgPool;
-use db_queries::{gateway_requests, gateway_webhooks};
+use db_queries::{gateway_chat_response_cache, gateway_requests, gateway_response_cache_activity, gateway_webhooks};
 use sqlx::{Postgres, Transaction};
 use tokio::time::{self, MissedTickBehavior};
 
@@ -45,6 +45,15 @@ async fn run_maintenance(pool: PgPool, readiness: Arc<Readiness>) {
         run_step(&pool, &readiness, "artifacts", gateway_requests::artifacts::purge_expired).await;
         run_step(&pool, &readiness, "assets", gateway_requests::assets::purge_expired).await;
         run_step(&pool, &readiness, "chat_streams", gateway_requests::chat_streams::purge_expired).await;
+        run_step(&pool, &readiness, "chat_session_routes", async |tx| {
+            gateway_requests::chat_session_routes::prune(&mut **tx).await
+        }).await;
+        run_step(&pool, &readiness, "chat_response_cache", async |tx| {
+            gateway_chat_response_cache::prune(&mut **tx).await
+        }).await;
+        run_step(&pool, &readiness, "response_cache_activity", async |tx| {
+            gateway_response_cache_activity::prune(&mut **tx).await
+        }).await;
     }
 }
 

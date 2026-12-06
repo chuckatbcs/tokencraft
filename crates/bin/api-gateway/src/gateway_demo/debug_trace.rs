@@ -15,6 +15,7 @@ use super::catalog::digest;
 use super::handlers::parse_request_id;
 use super::quote::{Quote, Reason, Workload};
 use super::requests::{self, EventKind, RequestStatus, RequestView, TimelineEvent};
+use super::routing_decision_timing::RoutingDecisionTiming;
 use super::routing_policy::{Setting, Source};
 use super::upstream_labels::{model_label, provider_label};
 use crate::error::{ApiError, ApiResult};
@@ -58,6 +59,8 @@ pub(super) struct Evidence {
     summary: summary::Summary,
     #[serde(skip_serializing_if = "Option::is_none")]
     routing: Option<provider_path::DiagnosticPath>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_decision: Option<RoutingDecisionTiming>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -246,10 +249,20 @@ pub(super) async fn load(
     id: GatewayRequestId,
     analysis_available: bool,
 ) -> ApiResult<(Snapshot, Option<String>)> {
+    load_scoped(pool, scope, id, analysis_available, true).await
+}
+
+async fn load_scoped(
+    pool: &db::PgPool,
+    scope: RequestScope<'_>,
+    id: GatewayRequestId,
+    analysis_available: bool,
+    include_delivery: bool,
+) -> ApiResult<(Snapshot, Option<String>)> {
     let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
     let row = gateway_requests::get_request_trace(&mut *tx, scope, &id).await?
         .ok_or_else(|| ApiError::NotFound("request not found".into()))?;
-    let delivery = if row.request.webhook_subscription_id.is_some() {
+    let delivery = if include_delivery && row.request.webhook_subscription_id.is_some() {
         gateway_webhooks::find_request_delivery(&mut *tx, scope, &id).await?
     } else {
         None
@@ -264,6 +277,7 @@ pub(super) async fn load(
     let observed_at = Utc::now();
     tx.commit().await?;
 
+    let routing_decision = RoutingDecisionTiming::recorded(&row);
     let request = RequestView::try_from(row.request)?;
     let compute_attempts = row.compute_attempts.map(serde_json::from_value).transpose()
         .map_err(|_| ApiError::Internal("invalid stored compute evidence".into()))?
@@ -271,7 +285,7 @@ pub(super) async fn load(
     let retries = row.route_retries.map(serde_json::from_value::<Vec<RouteRetry>>).transpose()
         .map_err(|_| ApiError::Internal("invalid stored route retry".into()))?
         .unwrap_or_default();
-    let mut evidence = assemble(id, &request, delivery.as_ref(), attempts);
+    let mut evidence = assemble(id, &request, delivery.as_ref(), attempts, routing_decision);
     let compute = compute::add_steps(&mut evidence.steps, compute_attempts, request.status);
     if !compute.is_empty() {
         evidence.coverage.push(
@@ -330,6 +344,7 @@ fn assemble(
     request: &RequestView,
     delivery: Option<&Delivery>,
     mut attempts: Vec<DeliveryAttempt>,
+    routing_decision: Option<RoutingDecisionTiming>,
 ) -> Evidence {
     let accepted = &request.events[0];
     let dispatch = request.events.iter().find(|event| matches!(
@@ -351,7 +366,8 @@ fn assemble(
     let mut admission = Step::point("admission", "Request accepted", "gateway").at(accepted.at)
         .status("Recorded", Tone::Ok);
     admission.log(Log::from_event(accepted));
-    let route = route_step(&request.quote, accepted.at);
+    let mut route = route_step(&request.quote, accepted.at);
+    route.optional("Routing decision (µs)", routing_decision.map(|timing| timing.duration_us));
 
     let queue_boundary = dispatch.or(terminal);
     let queue_status = match (dispatch.is_some(), request.status) {
@@ -459,7 +475,11 @@ fn assemble(
 
     let mut coverage = vec![
         "Step logs summarize durable lifecycle and delivery records.",
-        "Routing duration and provider-internal timings are unavailable.",
+        if routing_decision.is_some() {
+            "Routing decision duration measures gateway admission routing separately from queue and provider intervals."
+        } else {
+            "Routing duration and provider-internal timings are unavailable."
+        },
         "Provider response content, client references, credentials, payloads and destination URLs are excluded.",
         "Provider-reported cost and administrator-recorded supplier settlements are recorded separately.",
     ];
@@ -500,10 +520,12 @@ fn assemble(
         coverage,
         summary,
         routing: None,
+        routing_decision,
     }
 }
 
 fn route_step(quote: &Quote, at: DateTime<Utc>) -> Step {
+    let performance_sort = quote.performance_sort();
     let mut step = Step::point("routing", "Route recorded", "routing policy").at(at)
         .after("admission").status("Quote snapshot", Tone::Neutral);
     step.log(Log {
@@ -512,7 +534,12 @@ fn route_step(quote: &Quote, at: DateTime<Utc>) -> Step {
     step.field("Quote ID", &quote.id);
     step.field("Catalog revision", &quote.catalog_revision);
     step.field("Requested model", &quote.input.model);
-    if quote.input.is_auto() {
+    step.optional("Model routing shortcut", quote.chat_routing_shortcut.map(|shortcut| shortcut.as_str()));
+    step.optional("Resolved release model", quote.resolved_model.as_deref());
+    if !quote.resolved_model_order.is_empty() {
+        step.field("Resolved release order", quote.resolved_model_order.join(", "));
+    }
+    if quote.input.selects_model() {
         step.optional(
             "Selected model",
             quote.selected_candidate().and_then(|candidate| candidate.model.as_deref()),
@@ -521,8 +548,29 @@ fn route_step(quote: &Quote, at: DateTime<Utc>) -> Step {
     step.optional("Pinned offer", quote.pinned_offer_id.as_deref());
     step.field("Organization policy revision", quote.routing.as_ref().map_or(0, |routing| routing.organization_revision));
     step.field("Project policy revision", quote.routing.as_ref().map_or(0, |routing| routing.project_revision));
+    if !quote.input.service_tier.is_default() {
+        step.field("Service tier", quote.input.service_tier.as_str());
+    }
+    if let Some(effort) = quote.input.reasoning_effort {
+        step.field("Reasoning effort", effort.as_str());
+    }
+    if let Some(tokens) = quote.input.reasoning_max_tokens {
+        step.field("Reasoning token budget", tokens);
+    }
+    if let Some(clipping) = quote.tool_result_clipping {
+        step.field("Tool result byte cap", clipping.max_bytes_per_result);
+        step.field("Tool results truncated", clipping.truncated_results);
+        if clipping.truncated_results > 0 {
+            step.field("Original tool result bytes", clipping.original_bytes);
+            step.field("Forwarded tool result bytes", clipping.sent_bytes);
+        }
+    }
     if let Some(routing) = &quote.routing {
-        if let Some(preference) = &routing.provider_preference {
+        if let Some(decision) = routing.chat_provider_sort {
+            step.field("Project chat sort", decision.sort.label());
+            step.field("Project chat sort source", decision.source.label());
+        }
+        if let Some(preference) = routing.provider_preference.as_ref().filter(|_| performance_sort.is_none()) {
             let order = preference.value.iter().map(|provider| provider.as_str()).collect::<Vec<_>>().join(", ");
             step.field("Route preference", if order.is_empty() { "Lowest estimated cost".into() } else { order });
             step.field("Preference source", preference.source.label());
@@ -578,13 +626,39 @@ fn route_step(quote: &Quote, at: DateTime<Utc>) -> Step {
     step.optional("Cost cap (nano-USD)", quote.input.max_total_usd_nanos);
     step.optional("Temperature", quote.chat_options.temperature);
     step.optional("Top p", quote.chat_options.top_p);
-    if let Some(window) = &quote.performance_window {
-        let ranking = match quote.routing.as_ref().and_then(|routing| routing.route_ranking.as_ref()) {
+    step.optional("Frequency penalty", quote.chat_options.frequency_penalty);
+    step.optional("Presence penalty", quote.chat_options.presence_penalty);
+    step.optional("Seed", quote.chat_options.seed);
+    if let Some(targets) = quote.provider_routing.as_ref().and_then(|routing| routing.performance_targets()) {
+        step.optional("First-output target (p90 ms)", targets.max_first_output_p90_ms);
+        step.optional("Throughput target (p10 tokens/s)", targets.min_throughput_p10_tokens_per_second);
+    }
+    if quote.provider_routing.as_ref().and_then(|routing| routing.ordered_offers()).is_some() {
+        step.field("Ranking", "Exact offer order");
+    } else if let Some(window) = &quote.performance_window {
+        if let Some(outcome) = window.targets_outcome {
+            step.field("Performance targets", outcome.label());
+        }
+        let ranking = if let Some(sort) = performance_sort {
+            if window.applied {
+                sort.label()
+            } else {
+                step.field("Requested ranking", sort.label());
+                let has_alternative = quote.selected_candidate().is_some_and(|selected| {
+                    quote.candidates.iter().any(|candidate| candidate.comparable_to(selected))
+                });
+                step.field("Ranking fallback", window.effective_cost_fallback.map_or_else(|| {
+                    if has_alternative { "Insufficient recent observations for the comparable offers" }
+                    else { "Only one eligible comparable offer" }
+                }, super::route_performance::effective_cost::Fallback::label));
+                "Estimated cost"
+            }
+        } else { match quote.routing.as_ref().and_then(|routing| routing.route_ranking.as_ref()) {
             Some(setting) if window.applied && setting.value == super::routing_policy::RouteRanking::CostPerCompletion =>
                 "Settled cost per completion",
             _ if window.applied => "Recent queue reliability",
             _ => "Estimated cost",
-        };
+        }};
         step.field("Ranking", ranking);
     }
     for candidate in &quote.candidates {
@@ -594,26 +668,44 @@ fn route_step(quote: &Quote, at: DateTime<Utc>) -> Step {
             Reason::Eligible => "Eligible",
             Reason::ProviderExcluded => "Provider excluded",
             Reason::ProviderPolicyExcluded => "Blocked by routing policy",
+            Reason::ServiceTierExcluded => "Different service tier",
+            Reason::ReasoningEffortUnsupported => "Requested reasoning effort unsupported",
+            Reason::ReasoningBudgetUnsupported => "Requested reasoning token budget unsupported",
+            Reason::QuantizationUnsupported => "Requested quantization unavailable",
+            Reason::ProviderUnitPriceExceeded => "Provider unit price ceiling exceeded",
+            Reason::ContextLengthExceeded => "Combined input and completion exceeds context length",
+            Reason::MaxCompletionTokensExceeded => "Requested completion exceeds provider limit",
             Reason::ProviderRegionUnmet => "Processing region requirement unmet",
             Reason::ProviderRetentionUnmet => "Upstream retention requirement unmet",
+            Reason::ProviderRetentionPurposeUnmet => "Upstream retention-purpose requirement unmet",
+            Reason::ProviderTrainingUnmet => "Declared no-training requirement unmet",
+            Reason::ProviderAssuranceUnmet => "Current provider assurance requirement unmet",
             Reason::WorkloadUnsupported => "Workload unsupported",
             Reason::OperationUnsupported => "Operation, asset, or output settings unsupported",
             Reason::AspectRatioUnsupported => "Aspect ratio unsupported",
             Reason::AboveCostCap => "Above cost cap",
             Reason::PriceStale => "Price expired",
             Reason::QueueCoolingDown => "Provider queue cooling down",
+            Reason::OfferDispatchHeld => "Provider offer held by an operator",
             Reason::ProviderCredentialUnavailable => "Provider credential unavailable",
+            Reason::ProviderCredentialModelExcluded => "Provider credential does not allow this model",
             Reason::InsufficientModelRatings => "Fewer than ten community ratings",
             Reason::BelowModelQuality => "Below the community quality threshold",
+            Reason::CodingBenchmarkUnavailable => "Reviewed coding benchmark score unavailable or expired",
+            Reason::BelowCodingScore => "Below the requested coding benchmark score",
             Reason::BelowModelUsage => "Below the community usage threshold",
             Reason::InsufficientOfferEvidence => "Insufficient recent comparable provider outcomes",
             Reason::BelowOfferSuccessRate => "Below the requested provider success threshold",
             Reason::AboveOfferMedianLatency => "Above the requested provider completion time threshold",
+            Reason::ModelRetired => "The model's scheduled retirement has passed",
         };
         let label = format!("Offer {} ({})", candidate.offer_id, candidate.provider.as_str());
         let mut decision = reason.to_owned();
         if let Some(rank) = candidate.preference_rank {
             decision.push_str(&format!(" · preference {rank}"));
+        }
+        if let Some(priority) = candidate.coding_priority {
+            decision.push_str(&format!(" · coding priority {priority}"));
         }
         if let Some(amount) = candidate.estimated_usd_nanos {
             decision.push_str(&format!(" · {amount} nano-USD estimate"));
@@ -631,8 +723,20 @@ fn route_step(quote: &Quote, at: DateTime<Utc>) -> Step {
         if let Some(reference) = &candidate.artcraft_reference {
             decision.push_str(&format!(" · ArtCraft preset {} ({})", reference.offer_id, reference.revision));
         }
+        if let Some(quality) = &candidate.tool_quality {
+            decision.push_str(&format!(" · {} of {} observed tool-bearing replies met the contract", quality.valid, quality.samples));
+        }
+        if let Some(evidence) = &candidate.effective_cost {
+            decision.push_str(&format!(" · {} nano-USD list estimate", evidence.list_estimate_usd_nanos));
+            if let (Some(samples), Some(amount)) = (evidence.samples, evidence.p90_estimated_usd_nanos) {
+                decision.push_str(&format!(" · {amount} nano-USD p90 cache forecast from {samples} complete usage reports"));
+            }
+        }
         if let Some(samples) = &candidate.performance {
             decision.push_str(&format!(" · {} of {} acknowledged runs completed", samples.succeeded, samples.samples));
+            if let Some(score) = samples.balanced {
+                decision.push_str(&format!(" · {} / 10000 balanced penalty", score.score_bps));
+            }
             if let Some(median) = samples.median_ms {
                 decision.push_str(&format!(" · {median} ms median completion"));
             }
@@ -670,6 +774,7 @@ fn add_provider_fields(step: &mut Step, request: &RequestView) {
         step.optional("Normalized error", upstream.error_code.as_deref());
         step.optional("Input tokens", upstream.input_tokens);
         step.optional("Output tokens", upstream.output_tokens);
+        step.optional("Reasoning tokens", upstream.reasoning_tokens);
         step.optional("Provider-reported cost (nano-USD)", upstream.reported_usd_nanos.as_deref());
         if let Some(charge) = &upstream.provider_charge {
             step.field("Provider-reported charge", format!("{} {}", charge.quantity, charge.unit));

@@ -22,12 +22,13 @@ from smoke_workflow_contract import (
 )
 
 
-def fixture_png(rgb, width, height):
+def fixture_png(color, width, height):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc32(kind + data))
 
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", compress((b"\0" + bytes(rgb) * width) * height)) + chunk(b"IEND", b""))
+    color_type = 6 if len(color) == 4 else 2
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0))
+            + chunk(b"IDAT", compress((b"\0" + bytes(color) * width) * height)) + chunk(b"IEND", b""))
 
 
 def square_png(rgb):

@@ -13,6 +13,8 @@ use super::artifacts::MediaResult;
 use super::availability::{AvailabilityInput, RouteAvailability};
 use super::catalog::{digest, valid_identifier, Adapter, Catalog};
 use super::catalog_refresh::CatalogStore;
+use super::chat::{compression::{self, AppliedCompression}, model_routing, presets::PresetReference, provider_routing::{self, ProviderRouting}};
+use super::chat::tool_result_limit;
 use super::chat_input::{self, validate_messages, ChatInput, ChatOptions, ChatParameters, ChatResult, Message};
 use super::plugin_inference::{AdmissionInference, PluginInput};
 use super::providers::{
@@ -21,10 +23,11 @@ use super::providers::{
     DispatchInputKind, ProviderRuntime,
 };
 use super::quote::{Quote, QuoteInput, QuoteProfile, QuoteTarget, Reason, Workload};
+use super::chat::responses::context as response_context;
 use super::routing_policy::Policies;
 use super::upstream_labels::provider_label;
 use super::webhooks::WebhookConfig;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{AdmissionRejection as Reject, ApiError, ApiResult};
 use crate::middleware::trace_context::{TraceContext, TRACE_ID_HEADER};
 
 pub(crate) const APP_REF: &str = "x-tokencraft-app-ref";
@@ -94,6 +97,20 @@ pub(super) enum QuoteSelection {
     WorkflowPinned,
     WorkflowFrame,
     Chat,
+    Decision(super::decisions::AnswerSpec),
+    Extraction(super::extractions::Selection),
+    Classification(super::classifiers::Selection),
+    Synthesis(super::chat_synthesis::Selection),
+    ConfiguredChat {
+        provider: Option<ProviderRouting>,
+        preset: Option<PresetReference>,
+        model_fallbacks: Vec<String>,
+        session_id: Option<String>,
+        response_healing: bool,
+        context_compression: bool,
+        prompt_cache_key: Option<String>,
+        tool_result_max_bytes: Option<u16>,
+    },
 }
 
 impl QuoteSelection {
@@ -101,6 +118,7 @@ impl QuoteSelection {
         match self {
             Self::Declared(id) | Self::DeclaredMedia(id) | Self::Consumer { quote_id: id, .. } => Some(id),
             Self::ImageEdit { quote_id, .. } => quote_id.as_ref(),
+            Self::Synthesis(selection) => Some(&selection.quote_id),
             _ => None,
         }
     }
@@ -235,6 +253,12 @@ pub struct AcceptedRequest {
     #[schema(value_type = String)]
     pub project_id: GatewayProjectId,
     pub status_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) context_compression: Option<AppliedCompression>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) tool_result_clipping: Option<tool_result_limit::Applied>,
+    #[serde(skip)]
+    pub(super) resolved_model: Option<String>,
     #[serde(skip)]
     trace_id: Option<String>,
 }
@@ -284,7 +308,31 @@ pub(super) async fn submit(
     idempotency_key: &str,
     request: AdmissionInput,
 ) -> ApiResult<(AcceptedRequest, bool)> {
-    submit_inner(pool, catalog, webhooks, providers, seals, access, idempotency_key, request, None, Vec::new())
+    // Keep the common admission state out of outer route futures, including MCP.
+    Box::pin(submit_inner(pool, catalog, webhooks, providers, seals, access, idempotency_key, request,
+        CompatibleAdmission::default(), None, Vec::new()))
+        .await.map_err(|error| super::write_capacity::WriteKind::Admission.backpressure(error))
+}
+
+#[derive(Default)]
+pub(super) struct CompatibleAdmission {
+    pub responses_background: bool,
+    pub metadata: super::request_metadata::RequestMetadata,
+    pub response_context: response_context::Context,
+}
+
+pub(super) async fn submit_compatible_chat(
+    pool: &db::PgPool,
+    catalog: &CatalogStore,
+    webhooks: Option<&WebhookConfig>,
+    providers: &ProviderRuntime,
+    access: &Access,
+    idempotency_key: &str,
+    request: AdmissionInput,
+    options: CompatibleAdmission,
+) -> ApiResult<(AcceptedRequest, bool)> {
+    Box::pin(submit_inner(pool, catalog, webhooks, Some(providers), None, access, idempotency_key, request,
+        options, None, Vec::new()))
         .await.map_err(|error| super::write_capacity::WriteKind::Admission.backpressure(error))
 }
 
@@ -305,7 +353,7 @@ pub(super) async fn submit_workflow(
     request: AdmissionInput,
 ) -> ApiResult<(AcceptedRequest, bool)> {
     let WorkflowAdmission { pool, catalog, providers, access, idempotency_key, run, lease, first_frame, assets } = context;
-    submit_inner(pool, catalog, None, providers, None, access, idempotency_key, request,
+    submit_inner(pool, catalog, None, providers, None, access, idempotency_key, request, CompatibleAdmission::default(),
         Some((run, lease, first_frame)), assets).await
         .map_err(|error| super::write_capacity::WriteKind::Admission.backpressure(error))
 }
@@ -319,6 +367,7 @@ async fn submit_inner(
     access: &Access,
     idempotency_key: &str,
     mut request: AdmissionInput,
+    compatible: CompatibleAdmission,
     workflow: Option<(&ids::WorkflowRunId, i64, Option<Vec<u8>>)>,
     workflow_assets: Vec<super::operation_assets::WorkflowAsset>,
 ) -> ApiResult<(AcceptedRequest, bool)> {
@@ -336,6 +385,13 @@ async fn submit_inner(
         }
     }
     let pinned_offer = request.pinned_offer_id.as_deref();
+    let search = matches!(request.input.workload, Workload::Inference { operation: super::capabilities::OperationKind::WebSearch, .. });
+    let fetch = matches!(request.input.workload, Workload::Inference { operation: super::capabilities::OperationKind::WebFetch, .. });
+    let exact_web = search || fetch;
+    if exact_web && (pinned_offer.is_none() || !request.input.fallback_offer_ids.is_empty() || request.inference.is_none()) {
+        let operation = if fetch { "web fetch" } else { "web search" };
+        return Err(ApiError::BadRequest(format!("{operation} requires typed input and one exact reviewed offer")));
+    }
     if !request.input.fallback_offer_ids.is_empty()
         && !matches!(&request.selection, QuoteSelection::Declared(id) if super::quote_seals::is_sealed(id))
     {
@@ -348,27 +404,73 @@ async fn submit_inner(
         }
     }
     let workflow_pinned = matches!(request.selection, QuoteSelection::WorkflowPinned);
+    let workflow_decision = workflow.is_some() && matches!(request.selection, QuoteSelection::Decision(_));
     let editing = matches!(request.selection, QuoteSelection::ImageEdit { .. })
         || request.input.operation.as_ref().is_some_and(|operation| {
             operation.kind == super::capabilities::OperationKind::ImageEdit
         });
     let first_frame = workflow.as_ref().and_then(|(_, _, frame)| frame.as_ref());
-    if workflow_pinned && (workflow.is_none() || pinned_offer.is_none()) {
+    if (workflow_pinned || workflow_decision) && (workflow.is_none() || pinned_offer.is_none()) {
         return Err(ApiError::BadRequest("workflow execution requires a selected offer".into()));
     }
     if matches!(request.selection, QuoteSelection::WorkflowFrame) && first_frame.is_none() {
         return Err(ApiError::BadRequest("workflow frame routing requires a private first frame".into()));
     }
     if pinned_offer.is_some_and(|id| !super::catalog::valid_identifier(id))
-        || (pinned_offer.is_some() && !workflow_pinned && !matches!(request.selection, QuoteSelection::Declared(_)))
+        || (pinned_offer.is_some() && !exact_web && !workflow_pinned && !workflow_decision
+            && !matches!(request.selection, QuoteSelection::Declared(_)))
     {
         return Err(ApiError::BadRequest("supply a valid pinned_offer_id with a native quote".into()));
     }
     request.validate_prompts()?;
     if let Some(messages) = &request.messages {
-        chat_input::bind_operation(&mut request.input.operation, messages, &request.chat_parameters)?;
+        chat_input::bind_operation(&mut request.input.operation, messages, &request.chat_parameters, request.chat_options)?;
     }
-    request.input.normalize()?;
+    let prompt_cache = match &mut request.selection {
+        QuoteSelection::ConfiguredChat { prompt_cache_key, .. } => prompt_cache_key.take(),
+        _ => None,
+    }.map(|group| {
+        let runtime = providers.ok_or_else(|| ApiError::BadRequest("chat execution is not enabled".into()))?;
+        let credential = access.admitting_key_id.as_deref()
+            .ok_or_else(|| ApiError::Forbidden("prompt_cache_key requires an API credential".into()))?;
+        super::chat::prompt_cache_key::Group::new(
+            runtime, RequestScope { client_ref: client, ..access.scope() }, app, credential, &group,
+        )
+    }).transpose()?;
+    if prompt_cache.is_some() {
+        use super::capabilities::{Feature, OperationInput, OperationKind};
+        let operation = request.input.operation.get_or_insert_with(|| {
+            let mut operation = OperationInput::new(OperationKind::Chat);
+            operation.features.insert(Feature::TextOutput);
+            operation
+        });
+        operation.features.insert(Feature::PromptCacheKey);
+    }
+    super::chat::shortcuts::normalize_intent(&mut request.input, &request.selection)?;
+    let response_healing = matches!(request.selection, QuoteSelection::ConfiguredChat { response_healing: true, .. });
+    let context_compression = matches!(request.selection, QuoteSelection::ConfiguredChat { context_compression: true, .. });
+    let tool_result_max_bytes = match &request.selection {
+        QuoteSelection::ConfiguredChat { tool_result_max_bytes, .. } => *tool_result_max_bytes,
+        _ => None,
+    };
+    let mut affinity = match &mut request.selection {
+        QuoteSelection::ConfiguredChat { session_id, .. } => session_id.take(),
+        _ => None,
+    }.map(|session| {
+        let runtime = providers.ok_or_else(|| ApiError::BadRequest("chat execution is not enabled".into()))?;
+        let credential = access.admitting_key_id.as_deref()
+            .ok_or_else(|| ApiError::Forbidden("session_id requires an API credential".into()))?;
+        let identity = super::chat::session_affinity::Identity::new(
+            runtime,
+            RequestScope { client_ref: client, ..access.scope() },
+            &access.actor_id,
+            credential,
+            &request.input.model,
+            &session,
+            request.input.service_tier,
+        )?;
+        Ok::<_, ApiError>((identity, runtime, credential))
+    }).transpose()?;
     let subscription: Option<GatewayWebhookSubscriptionId> = request
         .webhook_subscription_id
         .as_deref()
@@ -474,6 +576,42 @@ async fn submit_inner(
                 &subscription,
                 &fingerprint,
             )),
+            QuoteSelection::Decision(spec) if workflow_decision => serde_json::to_vec(&(
+                "workflow_decision_v1", &request.input, &client, pinned_offer, spec, &fingerprint,
+            )),
+            QuoteSelection::Decision(spec) => serde_json::to_vec(&(
+                "decision_v1", &request.input, &client, spec, &fingerprint,
+            )),
+            QuoteSelection::Extraction(extraction) => serde_json::to_vec(&(
+                if extraction.source_evidence { "extraction_evidence_v1" } else { "extraction_v1" },
+                &request.input, &client, &extraction.fields, &fingerprint,
+            )),
+            QuoteSelection::Classification(classifier) => serde_json::to_vec(&(
+                "classification_v1", classifier.provenance(), &request.input, &client, &fingerprint,
+            )),
+            QuoteSelection::Synthesis(synthesis) => {
+                let runtime = providers.ok_or_else(|| ApiError::ServiceUnavailable("chat execution is unavailable".into()))?;
+                serde_json::to_vec(&("chat-synthesis-v1", synthesis.intent(runtime)?, &client))
+            }
+            QuoteSelection::ConfiguredChat { provider, preset, model_fallbacks, .. } if model_fallbacks.is_empty() => serde_json::to_vec(&(
+                "configured_chat_v1",
+                &request.input,
+                provider,
+                preset,
+                &client,
+                &subscription,
+                &fingerprint,
+            )),
+            QuoteSelection::ConfiguredChat { provider, preset, model_fallbacks, .. } => serde_json::to_vec(&(
+                "chat_model_fallback_v1",
+                &request.input,
+                model_fallbacks,
+                provider,
+                preset,
+                &client,
+                &subscription,
+                &fingerprint,
+            )),
             QuoteSelection::Advised(selection) => serde_json::to_vec(&(
                 "advisor_media_v1",
                 selection.source,
@@ -501,12 +639,40 @@ async fn submit_inner(
         Some(offer) => digest(format!("{intent}:offer:{offer}")),
         None => intent,
     };
+    let intent = match &affinity {
+        Some((session, ..)) => digest(format!("{intent}:session:{}", session.intent)),
+        None => intent,
+    };
+    let intent = if response_healing { digest(format!("{intent}:response-healing-v1")) } else { intent };
+    let intent = if context_compression { digest(format!("{intent}:context-compression-v1")) } else { intent };
+    let intent = match tool_result_max_bytes {
+        Some(limit) => digest(format!("{intent}:tool-result-limit-v1:{limit}")),
+        None => intent,
+    };
+    let intent = match &prompt_cache {
+        Some(group) => digest(format!("{intent}:prompt-cache-key-v1:{}", group.intent)),
+        None => intent,
+    };
+    let intent = if compatible.responses_background { digest(format!("{intent}:responses-background-v1")) } else { intent };
+    let request_labels = (!compatible.metadata.is_empty()).then(|| compatible.metadata.encode()).transpose()?;
+    let intent = if let Some(labels) = request_labels.as_deref() {
+        let runtime = providers.ok_or_else(|| ApiError::BadRequest("chat execution is not enabled".into()))?;
+        let fingerprint = runtime.payloads.fingerprint(labels);
+        digest(format!("{intent}:request-metadata-v1:{fingerprint}"))
+    } else {
+        intent
+    };
+    let intent = compatible.response_context.bind_intent(intent, access.admitting_key_id.as_deref());
     let idempotency_digest = digest(idempotency_key);
     let key = AdmissionKey {
         scope: access.scope(),
         actor_id: &access.actor_id,
         idempotency_digest: &idempotency_digest,
     };
+    // The fingerprint above covers the original messages. Only dispatch and
+    // retained prompt history use the projected, bounded representation.
+    let tool_result_clipping = tool_result_max_bytes.zip(request.messages.as_deref_mut())
+        .map(|(limit, messages)| tool_result_limit::apply(messages, limit));
     if let QuoteSelection::ImageEdit { source, .. } = &request.selection {
         // An exact replay matches the validated source digest in the committed intent.
         // Decode a new source outside the transaction so admission locks stay short.
@@ -588,7 +754,7 @@ async fn submit_inner(
                 chat_input::materialize_assets(
                     pool, scope, access, providers, request.input.operation.as_ref(), messages,
                 ).await?;
-                if matches!(request.selection, QuoteSelection::Chat) {
+                if matches!(request.selection, QuoteSelection::Chat | QuoteSelection::ConfiguredChat { .. } | QuoteSelection::Extraction(_)) {
                     let bound = chat_input::message_input_bound(messages)
                         .ok_or_else(|| ApiError::BadRequest("chat assets exceed the input limit".into()))?;
                     *max_input_tokens = bound + request.chat_parameters.input_bound().unwrap_or(0);
@@ -632,6 +798,9 @@ async fn submit_inner(
     if workflow.is_none() {
         gateway_requests::lock_admission_key(tx, key).await?;
         access.lock_mutation_subject(tx).await?;
+        if compatible.response_context.active() || matches!(request.selection, QuoteSelection::Synthesis(_)) {
+            access.lock_request_read_authority(tx).await?;
+        }
     } else {
         // The parent's accepted run and current worker lease authorize its children.
         gateway_routing_policies::lock_for_admission(&mut **tx, key.scope.account).await?;
@@ -651,7 +820,7 @@ async fn submit_inner(
     let attachments = attachments?;
     let frame_dimensions = frame_dimensions?;
     let chat_asset_archive = chat_asset_archive?;
-    let infer_with_scope = inferred_payload?;
+    let mut infer_with_scope = inferred_payload?;
     if workflow.is_none() && db::admission_control::lock_and_read_pause(tx).await? {
         // The pause can wait behind an earlier admission of this same intent.
         return replay(tx, access, key, &intent).await?
@@ -659,25 +828,119 @@ async fn submit_inner(
             .ok_or(ApiError::AdmissionsPaused);
     }
 
+    let upload_ids = super::operation_assets::upload_ids(request.input.operation.as_ref());
+    let routing_started = std::time::Instant::now();
     let snapshot = catalog_store.current();
     let catalog = snapshot.as_ref();
-    let policies = Policies::load(&mut **tx, key.scope).await?;
+    // The encrypted inference intent already binds this value. Add it after the
+    // original digest so accepted speech requests replay across catalog changes.
+    let mut legacy_speech_quote = None;
+    if let Some(voice) = request.inference.as_ref().and_then(AdmissionInference::speech_voice) {
+        if request.selection.declared_quote().is_some() {
+            legacy_speech_quote = Some(request.input.clone());
+        }
+        if let Some(operation) = &mut request.input.operation {
+            operation.speech_voice = Some(voice.to_owned());
+        }
+    }
+    let mut policies = Policies::load_for(&mut **tx, key.scope, access).await?;
+    let evidence_scope = RequestScope { client_ref: client, ..key.scope };
+    let mut synthesis_panel = if let QuoteSelection::Synthesis(selection) = &request.selection {
+        access.lock_submission_authority(tx).await?;
+        let _permit = super::read_capacity::reserve_result_buffer()?;
+        let runtime = providers.ok_or_else(|| ApiError::ServiceUnavailable("chat execution is unavailable".into()))?;
+        let mut panel = selection.prepare(tx, runtime, evidence_scope, catalog).await?;
+        panel.route_input(&mut request.input, &policies)?;
+        request.messages = Some(panel.take_messages());
+        Some(panel)
+    } else {
+        None
+    };
+    let shortcut = super::chat::shortcuts::apply(&mut request.input, &mut request.selection, catalog, evidence_scope, &policies)?;
+    let response_turn = if compatible.response_context.store {
+        Some(request.messages.as_deref().and_then(chat_input::Message::final_user_text)
+            .ok_or_else(|| ApiError::BadRequest("stored responses require one user text turn".into()))?)
+    } else {
+        None
+    };
+    if let Some(parent) = compatible.response_context.parent.as_ref() {
+        let runtime = providers.ok_or_else(|| ApiError::BadRequest("chat execution is not enabled".into()))?;
+        let history = response_context::for_admission(tx, runtime, evidence_scope, access, parent).await?;
+        let assembled = request.messages.as_mut().ok_or_else(|| ApiError::Internal("response input is unavailable".into()))?;
+        let first_inherited = assembled.len().saturating_sub(1);
+        let inherited = first_inherited..first_inherited + history.len();
+        response_context::prepend_history(assembled, history);
+        let oversized = || ApiError::BadRequest("response context exceeds the supported text input limit".into());
+        let original = chat_input::message_input_bound(assembled).ok_or_else(oversized)?;
+        if let Some(rules) = policies.outbound_chat_rules()? {
+            rules.enforce(assembled).map_err(|id| {
+                ApiError::OutboundChatTextBlocked(format!("Project chat content rule '{id}' blocked user text."))
+            })?;
+        }
+        let routed = chat_input::message_input_bound(assembled).ok_or_else(oversized)?;
+        assembled.drain(inherited);
+        let Workload::Text { max_input_tokens, .. } = &mut request.input.workload else {
+            return Err(ApiError::Internal("response context requires a text workload".into()));
+        };
+        *max_input_tokens = original.max(routed) + request.chat_parameters.input_bound().unwrap_or(0);
+    } else if let Some(messages) = request.messages.as_deref_mut().filter(|_| synthesis_panel.is_none()) {
+        if let Some(rules) = policies.outbound_chat_rules()? {
+            let exact = matches!(&request.selection, QuoteSelection::Extraction(selection) if selection.source_evidence);
+            super::extractions::enforce_source_policy(&rules, messages, exact).map_err(|error| match error {
+                super::extractions::SourcePolicyError::Blocked(id) =>
+                    ApiError::OutboundChatTextBlocked(format!("Project chat content rule '{id}' blocked user text.")),
+                super::extractions::SourcePolicyError::Changed =>
+                    ApiError::OutboundChatTextBlocked("Source evidence requires unchanged input under the project chat content policy.".into()),
+            })?;
+        }
+    }
+    if let Some(super::plugin_inference::Payload::ChatBatch { rows }) = infer_with_scope.as_mut() {
+        if let Some(rules) = policies.outbound_chat_rules()? {
+            super::provider_chat_batch::enforce_outbound(rows, &rules).map_err(|id| {
+                ApiError::OutboundChatTextBlocked(format!("Project chat content rule '{id}' blocked user text."))
+            })?;
+        }
+    }
+    let compatible_provider = match &request.selection {
+        QuoteSelection::Chat => Some(None),
+        QuoteSelection::ConfiguredChat { provider, .. } => Some(provider.as_ref()),
+        _ => None,
+    };
+    if let Some(provider) = compatible_provider {
+        policies.apply_chat_provider_default(&request.input, provider, affinity.is_some())?;
+    }
     if let QuoteSelection::Advised(selection) = &request.selection {
         selection.validate_policy(&policies)?;
     }
     let profile = match &request.selection {
-        QuoteSelection::Chat => QuoteProfile::Chat,
+        QuoteSelection::Chat | QuoteSelection::ConfiguredChat { .. }
+        | QuoteSelection::Decision(_) | QuoteSelection::Extraction(_) | QuoteSelection::Classification(_)
+        | QuoteSelection::Synthesis(_) => QuoteProfile::Chat,
+        QuoteSelection::Automatic if exact_web => QuoteProfile::Native,
         QuoteSelection::Automatic | QuoteSelection::DeclaredMedia(_) | QuoteSelection::Advised(_)
         | QuoteSelection::ImageEdit { .. } => QuoteProfile::QueueMedia,
         QuoteSelection::Declared(_) | QuoteSelection::Consumer { .. }
         | QuoteSelection::WorkflowPinned | QuoteSelection::WorkflowFrame => QuoteProfile::Native,
     };
     let chat = profile == QuoteProfile::Chat;
-    let evidence_scope = RequestScope { client_ref: client, ..key.scope };
-    let availability = RouteAvailability::load(&mut **tx, AvailabilityInput {
+    let tool_quality_cohort = providers.and_then(|runtime| {
+        super::chat::tool_quality::cohort(runtime, evidence_scope, &request.chat_parameters)
+    });
+    let model_order = match &request.selection {
+        QuoteSelection::ConfiguredChat { model_fallbacks, .. } if !model_fallbacks.is_empty() => {
+            std::iter::once(&request.input.model).chain(model_fallbacks).cloned().collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    };
+    let availability = RouteAvailability::load_for_models(&mut **tx, AvailabilityInput {
         scope: evidence_scope, catalog, providers, quote: &request.input, policies: &policies,
-    }).await?;
-    let quote = if let QuoteSelection::Consumer { funding, .. } = &request.selection {
+    }, &model_order).await?;
+    let mut quote = if !model_order.is_empty() {
+        let QuoteSelection::ConfiguredChat { provider, .. } = &request.selection else { unreachable!() };
+        model_routing::quote_with_tool_quality(&mut **tx, AvailabilityInput {
+            scope: evidence_scope, catalog, providers, quote: &request.input, policies: &policies,
+        }, &availability, &model_order, provider.as_ref(), tool_quality_cohort.as_deref()).await?
+    } else if let QuoteSelection::Consumer { funding, .. } = &request.selection {
         super::consumer_funding::quote(
             tx, catalog, providers, access, evidence_scope, &policies, &availability, request.input, funding,
         ).await?
@@ -713,15 +976,25 @@ async fn submit_inner(
         }
         media_quote(catalog, request.input, key.scope, &policies, providers, &availability, editing)?
     } else {
-        let target = match pinned_offer {
-            Some(offer) => QuoteTarget::Offer(offer),
-            None if chat => QuoteTarget::Chat,
-            None => QuoteTarget::Any,
+        let target = match (&request.selection, pinned_offer) {
+            (_, Some(offer)) => QuoteTarget::Offer(offer),
+            (QuoteSelection::ConfiguredChat { provider: Some(routing), .. }, _) => QuoteTarget::RoutedChat(routing),
+            (_, None) if chat => QuoteTarget::Chat,
+            _ => QuoteTarget::Any,
         };
-        catalog.scoped_quote(request.input, key.scope, &policies, &availability, target)?
+        let quote_scope = if synthesis_panel.is_some() { evidence_scope } else { key.scope };
+        catalog.scoped_quote(request.input, quote_scope, &policies, &availability, target)?
     };
-    let ranked =
-        super::route_performance::rank(&mut **tx, evidence_scope, catalog, providers, quote).await?;
+    if context_compression {
+        let messages = request.messages.as_mut()
+            .ok_or_else(|| ApiError::Internal("context compression requires chat messages".into()))?;
+        compression::apply(catalog, key.scope, &policies, &availability, &mut quote, messages)?;
+    }
+    let ranked = if model_order.is_empty() {
+        super::route_performance::rank_with_tool_quality(
+            &mut **tx, evidence_scope, catalog, providers, quote, tool_quality_cohort.as_deref(),
+        ).await?
+    } else { quote };
     let mut quote = match &request.selection {
         QuoteSelection::Advised(selection) => super::adaptive::concrete_quote(
             tx,
@@ -732,25 +1005,75 @@ async fn submit_inner(
         ).await?,
         _ => ranked,
     };
+    let mut quote_duration = routing_started.elapsed();
     if let QuoteSelection::ImageEdit { source, .. } = &request.selection {
         source.bind_quote(&mut quote);
     }
+    if let Some(panel) = &synthesis_panel {
+        panel.bind_quote(&mut quote);
+    }
     let mut legacy_quote = false;
     if let Some(quote_id) = request.selection.declared_quote() {
-        if super::quote_seals::is_sealed(quote_id) {
-            let seals = seals.ok_or_else(|| ApiError::Internal("quote signer unavailable".into()))?;
-            let expires = seals.verify(quote_id, &quote, evidence_scope, Utc::now())?;
+        let verify = |quote: &Quote| -> ApiResult<Option<chrono::DateTime<Utc>>> {
+            if super::quote_seals::is_sealed(quote_id) {
+                let seals = seals.ok_or_else(|| ApiError::Internal("quote signer unavailable".into()))?;
+                seals.verify(quote_id, quote, evidence_scope, Utc::now()).map(Some)
+            } else if &quote.id == quote_id {
+                Ok(None)
+            } else {
+                Err(ApiError::QuoteStale)
+            }
+        };
+        let expires = match verify(&quote) {
+            Err(ApiError::QuoteStale) if legacy_speech_quote.is_some() => {
+                let started = std::time::Instant::now();
+                let general = catalog.scoped_quote(legacy_speech_quote.expect("speech quote input"), key.scope,
+                    &policies, &availability, pinned_offer.map_or(QuoteTarget::Any, QuoteTarget::Offer))?;
+                let general = super::route_performance::rank(&mut **tx, evidence_scope, catalog, providers, general).await?;
+                quote_duration += started.elapsed();
+                if quote.selected_offer_id != general.selected_offer_id
+                    || quote.selected_candidate().is_none()
+                    || quote.fallback_max_estimated_usd_nanos != general.fallback_max_estimated_usd_nanos
+                {
+                    return Err(ApiError::QuoteStale);
+                }
+                verify(&general)?
+            }
+            result => result?,
+        };
+        if let Some(expires) = expires {
             quote.id.clone_from(quote_id);
             quote.expires_at = Some(expires);
         } else {
-            if &quote.id != quote_id {
-                return Err(ApiError::QuoteStale);
-            }
             legacy_quote = true;
         }
     }
     quote.chat_options = request.chat_options;
+    quote.tool_result_clipping = tool_result_clipping;
+    quote.chat_routing_shortcut = shortcut;
     quote.profile = Some(profile);
+    quote.responses_background = compatible.responses_background;
+    if let QuoteSelection::Decision(spec) = &request.selection {
+        quote.decision = Some(spec.clone());
+    }
+    if let QuoteSelection::Extraction(selection) = &request.selection {
+        quote.extraction = Some(selection.fields.clone());
+        quote.extraction_source_evidence = selection.source_evidence;
+    }
+    if let QuoteSelection::Classification(classifier) = &request.selection {
+        quote.classification = Some(classifier.provenance().clone());
+    }
+    let route_selection_started = std::time::Instant::now();
+    if let Some((session, runtime, credential)) = &mut affinity {
+        if let Some(model) = &quote.resolved_model {
+            session.pin_route(runtime, model);
+        }
+        super::chat::session_affinity::apply(&mut **tx, evidence_scope, credential, session, catalog, runtime, &mut quote).await?;
+    }
+    if let QuoteSelection::ConfiguredChat { preset, .. } = &request.selection {
+        provider_routing::approve_fallbacks(&mut quote, catalog, providers);
+        quote.chat_preset.clone_from(preset);
+    }
     quote.fallback_max_estimated_usd_nanos = quote.fallback_reservation();
     if quote.input.provider.as_ref().is_some_and(|provider| !policies.allows_provider(provider)) {
         return Err(ApiError::Forbidden("the requested provider is blocked by routing policy".into()));
@@ -763,26 +1086,37 @@ async fn submit_inner(
             if quote.input.provider.as_ref().is_some_and(|provider| quote.candidates.iter().any(|candidate| {
                 &candidate.provider == provider && candidate.reason == Reason::ProviderPolicyExcluded
             })) {
-                return ApiError::Forbidden("the requested provider is blocked by routing policy".into());
+                return ApiError::ChatRouteUnavailable(Reject::ProviderPolicy, "the requested provider is blocked by routing policy".into());
             }
             if quote.candidates.iter().any(|candidate| candidate.reason == Reason::ProviderCredentialUnavailable) {
                 return ApiError::ProviderCredentialUnavailable;
             }
+            if quote.candidates.iter().any(|candidate| candidate.reason == Reason::ProviderCredentialModelExcluded) {
+                return ApiError::ChatRouteUnavailable(Reject::ProviderPolicy,
+                    "the provider credential does not allow the requested model".into());
+            }
             if quote.candidates.iter().any(|candidate| candidate.reason == Reason::QueueCoolingDown) {
                 return ApiError::ServiceUnavailable("eligible provider queues are cooling down; request a fresh quote".into());
             }
-            if quote.input.is_auto() && quote.candidates.iter().any(|candidate| matches!(
+            if quote.candidates.iter().any(|candidate| candidate.reason == Reason::OfferDispatchHeld) {
+                return ApiError::ServiceUnavailable("an operator paused the matching provider offer; request a fresh quote after the hold".into());
+            }
+            if quote.input.selects_model() && quote.candidates.iter().any(|candidate| matches!(
                 candidate.reason, Reason::InsufficientModelRatings | Reason::BelowModelQuality | Reason::BelowModelUsage
             )) {
                 return ApiError::BadRequest("no eligible model meets the community thresholds".into());
             }
             if quote.input.offer_thresholds.is_some() {
-                return ApiError::BadRequest("no eligible route meets the requested offer thresholds".into());
+                return ApiError::ChatRouteUnavailable(Reject::OfferRequirements, "no eligible route meets the requested offer thresholds".into());
+            }
+            if quote.candidates.iter().any(|candidate| candidate.reason == Reason::ProviderAssuranceUnmet) {
+                return ApiError::ChatRouteUnavailable(Reject::DataHandling, "no offer has a current review covering the required data handling".into());
             }
             if quote.candidates.iter().any(|candidate| matches!(
                 candidate.reason, Reason::ProviderRegionUnmet | Reason::ProviderRetentionUnmet
+                    | Reason::ProviderRetentionPurposeUnmet | Reason::ProviderTrainingUnmet
             )) {
-                return ApiError::BadRequest("no offer meets the provider data handling requirements".into());
+                return ApiError::ChatRouteUnavailable(Reject::DataHandling, "no offer meets the provider data handling requirements".into());
             }
             if chat
                 && quote
@@ -790,9 +1124,43 @@ async fn submit_inner(
                     .iter()
                     .any(|candidate| candidate.reason == Reason::AboveCostCap)
             {
-                ApiError::BadRequest("no chat offer meets the estimated cost cap".into())
+                ApiError::ChatRouteUnavailable(Reject::EstimateCap, "no chat offer meets the estimated cost cap".into())
+            } else if quote.candidates.iter().any(|candidate| candidate.reason == Reason::ReasoningEffortUnsupported) {
+                ApiError::BadRequest("no eligible offer supports the requested reasoning effort".into())
+            } else if quote.candidates.iter().any(|candidate| candidate.reason == Reason::ReasoningBudgetUnsupported) {
+                ApiError::BadRequest("no eligible offer declares the requested reasoning token budget".into())
+            } else if quote.candidates.iter().any(|candidate| candidate.reason == Reason::QuantizationUnsupported) {
+                ApiError::BadRequest("no eligible offer declares the requested quantization".into())
+            } else if quote.candidates.iter().any(|candidate| candidate.reason == Reason::ProviderUnitPriceExceeded) {
+                ApiError::BadRequest("no eligible chat offer meets the requested provider unit price ceilings".into())
+            } else if request.chat_options.has_advanced_sampling()
+                && quote.candidates.iter().any(|candidate| candidate.reason == Reason::OperationUnsupported)
+            {
+                ApiError::BadRequest("no eligible chat offer supports the requested sampling controls and operation together".into())
+            } else if request.chat_parameters.logprobs && quote.candidates.iter().any(|candidate| candidate.reason == Reason::OperationUnsupported) {
+                ApiError::BadRequest("no eligible chat offer supports the requested logprobs and operation together".into())
+            } else if let Some(error) = quote.candidates.iter().find_map(|candidate| candidate.reason.chat_limit_error()) {
+                error
+            } else if quote.input.is_zero_rated() {
+                ApiError::BadRequest("no zero-rated chat offer matches this request".into())
+            } else if quote.candidates.iter().any(|candidate| matches!(
+                candidate.reason, Reason::CodingBenchmarkUnavailable | Reason::BelowCodingScore
+            )) {
+                ApiError::ChatRouteUnavailable(Reject::OfferRequirements, "no reviewed coding offer meets the requested benchmark score".into())
+            } else if quote.input.is_auto_code() {
+                ApiError::BadRequest("no reviewed coding offer matches this request and estimate cap".into())
+            } else if !quote.model_order.is_empty() {
+                ApiError::ChatRouteUnavailable(Reject::NoEligibleOffer, "none of the requested chat models has an eligible offer".into())
+            } else if !quote.input.selects_model() && !quote.input.is_chat_router()
+                && quote.candidates.iter().any(|candidate| candidate.reason == Reason::ModelRetired)
+            {
+                ApiError::BadRequest("the requested model has reached its scheduled retirement".into())
+            } else if quote.candidates.iter().all(|candidate| candidate.service_tier != quote.input.service_tier) {
+                ApiError::ChatRouteUnavailable(Reject::NoEligibleOffer, "no offer matches the requested service tier".into())
+            } else if quote.provider_routing.is_some() {
+                ApiError::ChatRouteUnavailable(Reject::OfferRequirements, "no chat offer matches the requested provider routing controls".into())
             } else {
-                ApiError::BadRequest("no offer matches this quote".into())
+                ApiError::ChatRouteUnavailable(Reject::NoEligibleOffer, "no offer matches this quote".into())
             }
         })?;
     let estimate = selected
@@ -804,6 +1172,7 @@ async fn submit_inner(
         .iter()
         .find(|offer| offer.id == selected.offer_id)
         .ok_or_else(|| ApiError::Internal("selected offer is missing from catalog".into()))?;
+    let routing_decision_us = super::routing_decision_timing::observe(quote_duration, route_selection_started.elapsed());
     let snapshot = serde_json::to_value(&quote)
         .map_err(|_| ApiError::Internal("could not encode quote snapshot".into()))?;
     let id = GatewayRequestId::generate();
@@ -887,14 +1256,67 @@ async fn submit_inner(
             if !validate_messages(&messages, remaining_input_budget) {
                 return Err(ApiError::BadRequest("supply valid messages within the quoted input limit".into()));
             }
-            let body = serde_json::to_vec(&ChatInput {
+            let mut input = ChatInput {
                 messages,
                 max_tokens: max_output_tokens,
+                prompt_cache_key: None,
+                reasoning_effort: quote.input.reasoning_effort,
+                reasoning_budget: None,
                 options: request.chat_options,
                 parameters: request.chat_parameters,
                 stream: request.stream,
-            })
-            .map_err(|_| ApiError::Internal("could not encode provider payload".into()))?;
+                response_healing,
+                decision: None,
+                extraction: None,
+            };
+            let encode_error = |_| ApiError::Internal("could not encode provider payload".into());
+            let quantizations = quote.provider_routing.as_ref().and_then(ProviderRouting::quantizations);
+            let max_price = quote.provider_routing.as_ref().and_then(ProviderRouting::max_price);
+            if runtime.content_archive.is_some() && chat_asset_archive.is_none()
+                && (compatible.response_context.parent.is_some() || quote.input.reasoning_max_tokens.is_some()
+                    || quote.decision.is_some() || quote.extraction.is_some() || prompt_cache.is_some()
+                    || quantizations.is_some() || max_price.is_some())
+            {
+                let archive = serde_json::to_vec(&input).map_err(encode_error)?;
+                archived_input = Some(runtime.payloads.seal(id.as_str(), "input", archive)
+                    .ok_or_else(|| ApiError::Internal("could not seal archived structured input".into()))?);
+            }
+            let body = if let Some(decision) = &quote.decision {
+                serde_json::to_vec(&super::decisions::Dispatch { chat: &input, decision }).map_err(encode_error)?
+            } else if let Some(extraction) = &quote.extraction {
+                serde_json::to_vec(&super::extractions::Dispatch {
+                    chat: &input, extraction, source_evidence: quote.extraction_source_evidence,
+                }).map_err(encode_error)?
+            } else if quantizations.is_some() || max_price.is_some() {
+                serde_json::to_vec(&super::chat::quantization::Dispatch {
+                    chat: &input, requested_quantizations: quantizations, max_price,
+                    prompt_cache_namespace: prompt_cache.as_ref().map(|group| &group.namespace),
+                }).map_err(encode_error)?
+            } else if let Some(group) = &prompt_cache {
+                serde_json::to_vec(&super::chat::prompt_cache_key::Dispatch {
+                    chat: &input, prompt_cache_namespace: &group.namespace,
+                }).map_err(encode_error)?
+            } else if let QuoteSelection::Classification(classifier) = &request.selection {
+                // The worker must reload the authorized source. Do not store a copy in this child.
+                input.messages.clear();
+                serde_json::to_vec(&super::classifiers::Dispatch { chat: &input, classification: &classifier.reference }).map_err(encode_error)?
+            } else if let (QuoteSelection::Synthesis(selection), Some(panel)) = (&request.selection, synthesis_panel.take()) {
+                selection.dispatch(input, &panel, client, remaining_input_budget)?
+            } else {
+                serde_json::to_vec(&input).map_err(encode_error)?
+            };
+            let body = if let Some(tokens) = quote.input.reasoning_max_tokens {
+                let budget = offer.reasoning_budget(tokens)
+                    .ok_or_else(|| ApiError::Internal("selected offer lacks the reasoning token budget".into()))?;
+                super::reasoning::Dispatch::wrap(budget, &body)?
+            } else {
+                body
+            };
+            let body = if let Some(parent) = compatible.response_context.parent.as_ref() {
+                response_context::Dispatch::wrap(parent, remaining_input_budget, &body)?
+            } else {
+                body
+            };
             let dispatch = runtime.payloads.seal_dispatch(
                 id.as_str(), DispatchInputKind::Chat, body, verified_for_fallback(),
             )?;
@@ -923,6 +1345,8 @@ async fn submit_inner(
                 },
                 Workload::Image { count, .. } => ConnectorInput::Image {
                     prompt: prompt(request.image_prompt)?, count: *count, aspect_ratio: ratio()?,
+                    preview: quote.input.operation.as_ref()
+                        .is_some_and(|operation| operation.features.contains(&super::capabilities::Feature::ImagePreviews)),
                     output: selected.applied_output.clone(), assets: Vec::new(),
                 },
                 Workload::Video { duration_seconds, resolution, .. } => ConnectorInput::Video {
@@ -990,6 +1414,7 @@ async fn submit_inner(
     let limits = super::client_budgets::admission_limits(tx, evidence_scope, workflow_app.as_deref()).await?;
     let trace = TraceContext::admission();
     let new_request = NewGatewayRequest {
+        chat_session_group_id: affinity.as_ref().map(|(session, ..)| session.group_id.as_str()),
         id: &id,
         key,
         intent_digest: &intent,
@@ -997,7 +1422,7 @@ async fn submit_inner(
         client_ref: client,
         app_ref: app,
         webhook_subscription: subscription.as_ref(),
-        model: &offer.model,
+        model: if quote.input.is_chat_router() { quote.selected_model() } else { &offer.model },
         offer_id: &offer.id,
         provider: offer.provider.as_str(),
         quote: &snapshot,
@@ -1009,6 +1434,7 @@ async fn submit_inner(
         workflow_app_id: workflow_app.as_deref(),
         client_budget: limits.evidence,
         credential: availability.credential(&offer.id),
+        routing_decision_us,
         correlation: RequestCorrelation {
             trace_id: &trace.trace_id,
             admission_span_id: &trace.span_id,
@@ -1030,24 +1456,40 @@ async fn submit_inner(
     }
     let inserted = gateway_requests::insert_request(&mut **tx, new_request).await?;
     if inserted {
+        if let Some(turn) = response_turn {
+            let runtime = providers.ok_or_else(|| ApiError::Internal("chat execution is unavailable".into()))?;
+            response_context::enroll(tx, runtime, &id, &compatible.response_context, turn).await?;
+        }
+        if let Some(labels) = request_labels {
+            let sealed = providers.and_then(|runtime| runtime.payloads.seal(id.as_str(), super::request_metadata::PAYLOAD_FIELD, labels))
+                .ok_or_else(|| ApiError::Internal("could not seal request metadata".into()))?;
+            gateway_requests::metadata::insert(tx, &id, &sealed).await?;
+        }
         super::request_capacity::enforce(tx, key.scope, &policies, &offer.provider).await?;
         if let Some((run, _)) = workflow_budget.filter(|_| estimate > 0) {
             if !db_queries::workflows::consume_budget(&mut **tx, run, estimate).await? {
                 return Err(ApiError::BudgetExceeded);
             }
         }
-        if !gateway_requests::monthly_budget::within_limits(
+        let principal_budget = super::principal_budgets::admission_limit(tx, access, evidence_scope).await?;
+        use gateway_requests::monthly_budget::BudgetCheck;
+        match gateway_requests::monthly_budget::within_limits(
             tx,
             evidence_scope,
-            policies.organization.policy.monthly_estimated_budget_usd_nanos,
-            policies.project.policy.monthly_estimated_budget_usd_nanos,
+            policies.organization.policy.scope_budgets(),
+            policies.project.policy.scope_budgets(),
             &limits.clients,
+            principal_budget,
             workflow_budget.map(|(_, month)| month),
         )
-        .await?
-        {
-            return Err(ApiError::BudgetExceeded);
+        .await? {
+            BudgetCheck::WithinLimit => (),
+            BudgetCheck::MonthlyExceeded => return Err(ApiError::BudgetExceeded),
+            BudgetCheck::ScopeExceeded => return Err(ApiError::ScopeBudgetExceeded),
+            BudgetCheck::ClientExceeded => return Err(ApiError::ClientBudgetExceeded),
+            BudgetCheck::PrincipalExceeded => return Err(ApiError::PrincipalBudgetExceeded),
         }
+        super::credential_budgets::enforce(tx, access, reservation.max(estimate) > 0).await?;
         if matches!(quote.funding, Some(super::consumer_funding::Funding::ManagedCredits { .. })) {
             use db_queries::gateway_credits::{Reservation, reserve};
             match reserve(tx, &id).await? {
@@ -1061,7 +1503,7 @@ async fn submit_inner(
         provider_payload.as_ref().filter(|_| inserted)
     {
         let approved_fallback_targets =
-            super::providers::approved_targets(catalog, providers, &quote.input.fallback_offer_ids)?;
+            super::providers::approved_targets(catalog, providers, &quote.input.fallback_offer_ids, quote.input.service_tier)?;
         gateway_requests::create_provider_run(
             &mut **tx,
             NewProviderRun {
@@ -1070,15 +1512,20 @@ async fn submit_inner(
                 upstream_model,
                 payload,
                 approved_fallback_targets: approved_fallback_targets.as_ref(),
+                chat_session_digest: affinity.as_ref().map(|(session, ..)| session.route.as_str()),
+                tool_quality_cohort: tool_quality_cohort.as_deref(),
             },
         )
         .await?;
+        if let QuoteSelection::Classification(classifier) = &request.selection {
+            classifier.enroll(tx, key.scope, &id).await?;
+        }
         if let Some(assets) = staged_assets.as_deref() {
             gateway_requests::workflow_frames::insert(&mut **tx, &id, assets).await?;
         }
         if let Some(store) = providers.and_then(|runtime| runtime.content_archive.as_ref()) {
-            if offer.adapter == Adapter::OpenAiCompatibleChat
-                || (offer.adapter == Adapter::ConnectorQueue && store.retain_media)
+            if quote.classification.is_none() && (offer.adapter == Adapter::OpenAiCompatibleChat
+                || (offer.adapter == Adapter::ConnectorQueue && store.retain_media))
             {
                 let retained = archived_input.as_deref().unwrap_or(payload);
                 if retained.len() > super::content_history::MAX_INPUT || (staged_assets.is_some() && archived_input.is_none()) {
@@ -1096,6 +1543,7 @@ async fn submit_inner(
                 .ok_or_else(lease_ended)?;
         }
         access.lock_submission_authority(tx).await?;
+        super::operation_assets::confirm_uploads(&mut **tx, evidence_scope, &upload_ids).await?;
         // Admission waits can outlast the quote deadline or the loaded revision.
         if admission_deadline.is_some_and(|deadline| Utc::now() >= deadline)
             || catalog_store.current().revision != catalog.revision
@@ -1114,15 +1562,21 @@ async fn submit_inner(
     }
     admission.commit().await?;
     tracing::debug!(request_id = %id, trace_id = %trace.trace_id, span_id = %trace.span_id, "request admitted");
-    Ok((accepted(id, key.scope.project, Some(trace.trace_id)), false))
+    Ok((accepted(id, key.scope.project, Some(trace.trace_id), quote.resolved_model, quote.context_compression, quote.tool_result_clipping), false))
 }
 
-fn accepted(id: GatewayRequestId, project_id: &GatewayProjectId, trace_id: Option<String>) -> AcceptedRequest {
+fn accepted(
+    id: GatewayRequestId, project_id: &GatewayProjectId, trace_id: Option<String>, resolved_model: Option<String>,
+    context_compression: Option<AppliedCompression>, tool_result_clipping: Option<tool_result_limit::Applied>,
+) -> AcceptedRequest {
     AcceptedRequest {
         status_url: format!("/v1/requests/{id}"),
         project_id: project_id.clone(),
         id,
         trace_id,
+        resolved_model,
+        context_compression,
+        tool_result_clipping,
     }
 }
 
@@ -1152,7 +1606,7 @@ pub(super) async fn recover_receipt(
         let checked_at = Utc::now();
         let admission = gateway_requests::find_admission(&mut **transaction, key).await?;
         read.finish().await?;
-        let receipt = admission.map(|row| accepted(row.id, key.scope.project, row.trace_id));
+        let receipt = admission.map(|row| accepted_from_admission(row, key.scope.project)).transpose()?;
         Ok((receipt, checked_at))
     }).await
 }
@@ -1193,7 +1647,15 @@ fn replay_receipt(existing: Admission, key: AdmissionKey<'_>, intent: &str) -> A
         ));
     }
     tracing::debug!(request_id = %existing.id, execution_trace_id = ?existing.trace_id, "request receipt replayed");
-    Ok(accepted(existing.id, key.scope.project, existing.trace_id))
+    accepted_from_admission(existing, key.scope.project)
+}
+
+fn accepted_from_admission(row: Admission, project: &GatewayProjectId) -> ApiResult<AcceptedRequest> {
+    let context_compression = row.context_compression.map(serde_json::from_value).transpose()
+        .map_err(|_| ApiError::Internal("invalid recorded context compression".into()))?;
+    let tool_result_clipping = row.tool_result_clipping.map(serde_json::from_value).transpose()
+        .map_err(|_| ApiError::Internal("invalid recorded tool result clipping".into()))?;
+    Ok(accepted(row.id, project, row.trace_id, row.resolved_model, context_compression, tool_result_clipping))
 }
 
 pub(super) fn validate_app_ref(value: Option<&str>) -> ApiResult<()> {
@@ -1244,7 +1706,16 @@ pub async fn cancel(
     access: &Access,
     id: &GatewayRequestId,
 ) -> ApiResult<RequestView> {
-    let scope = access.scope();
+    cancel_scoped(pool, access, None, id).await
+}
+
+pub(super) async fn cancel_scoped(
+    pool: &db::PgPool,
+    access: &Access,
+    client_ref: Option<&str>,
+    id: &GatewayRequestId,
+) -> ApiResult<RequestView> {
+    let scope = access.for_client(client_ref)?;
     let kind = super::write_capacity::WriteKind::Cancellation;
     async {
         let mut cancellation = kind.begin(pool, scope.account).await?;
@@ -1322,7 +1793,10 @@ pub struct RequestView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) app_ref: Option<String>,
     #[schema(value_type = super::catalog::Provider)]
-    provider: String,
+    pub(super) provider: String,
+    /// Active catalog model for a chat request that selects among models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_model: Option<String>,
     /// Current route estimate when an approved fallback was scheduled.
     #[serde(skip_serializing_if = "Option::is_none")]
     active_estimated_usd_nanos: Option<i64>,
@@ -1379,11 +1853,19 @@ pub(super) struct ModelRequestView {
     #[serde(skip_serializing_if = "Option::is_none")]
     client_budget: Option<AppliedClientBudget>,
     model: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    responses_background: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    image_previews: bool,
     estimated_usd_nanos: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     funding: Option<super::consumer_funding::Funding>,
     routing: Option<super::routing_policy::Resolution>,
     chat_options: ChatOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_compression: Option<AppliedCompression>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_result_clipping: Option<tool_result_limit::Applied>,
     #[serde(skip_serializing_if = "super::capabilities::OutputOptions::is_empty")]
     requested_output: super::capabilities::OutputOptions,
     #[serde(skip_serializing_if = "super::capabilities::OutputOptions::is_empty")]
@@ -1398,12 +1880,25 @@ pub(super) struct ModelRequestView {
 
 #[derive(Serialize)]
 struct ModelProcessing {
+    adapter: String,
     result_expires_at: Option<DateTime<Utc>>,
     reported_usd_nanos: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_charge: Option<ProviderChargeView>,
     input_tokens: Option<i32>,
     output_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_usage: Option<super::image_usage::ImageTokenUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_input_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_write_input_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_cost: Option<super::prompt_cache_cost::Effect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_healing: Option<super::chat::response_healing::Outcome>,
     finish_reason: Option<String>,
     queue_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1415,9 +1910,8 @@ struct ModelProcessing {
 impl From<RequestView> for ModelRequestView {
     fn from(request: RequestView) -> Self {
         let created_at = request.accepted_at();
+        let estimate = request.estimated_usd_nanos();
         let quote = request.quote;
-        let estimate = request.active_estimated_usd_nanos.or_else(|| quote.selected_candidate()
-            .and_then(|candidate| candidate.estimated_usd_nanos));
         let requested_output = quote.input.operation.as_ref().map(|operation| operation.output.clone())
             .unwrap_or_default();
         let applied_output = quote.selected_candidate().map(|candidate| candidate.applied_output.clone())
@@ -1438,11 +1932,16 @@ impl From<RequestView> for ModelRequestView {
             recheck: request.recheck,
             correlation: request.correlation,
             client_budget: request.client_budget,
-            model: quote.selected_model().to_owned(),
+            model: request.active_model.unwrap_or_else(|| quote.selected_model().to_owned()),
+            responses_background: quote.responses_background,
+            image_previews: quote.input.operation.as_ref()
+                .is_some_and(|operation| operation.features.contains(&super::capabilities::Feature::ImagePreviews)),
             estimated_usd_nanos: estimate,
             funding: quote.funding,
             routing: quote.routing,
             chat_options: quote.chat_options,
+            context_compression: quote.context_compression,
+            tool_result_clipping: quote.tool_result_clipping,
             requested_output,
             applied_output,
             mock_reported_usd_nanos: request.mock_reported_usd_nanos,
@@ -1450,11 +1949,18 @@ impl From<RequestView> for ModelRequestView {
             supplier_settlement: request.supplier_settlement,
             content_removed_at: request.content_removed_at,
             upstream: request.upstream.map(|upstream| ModelProcessing {
+                adapter: upstream.adapter,
                 result_expires_at: upstream.result_expires_at,
                 reported_usd_nanos: upstream.reported_usd_nanos,
                 provider_charge: upstream.provider_charge,
                 input_tokens: upstream.input_tokens,
                 output_tokens: upstream.output_tokens,
+                image_usage: upstream.image_usage,
+                reasoning_tokens: upstream.reasoning_tokens,
+                cached_input_tokens: upstream.cached_input_tokens,
+                cache_write_input_tokens: upstream.cache_write_input_tokens,
+                prompt_cache_cost: upstream.prompt_cache_cost,
+                response_healing: upstream.response_healing,
                 finish_reason: upstream.finish_reason,
                 queue_state: upstream.queue_state,
                 error_code: upstream.error_code,
@@ -1484,11 +1990,24 @@ pub struct UpstreamView {
     pub(super) requested_model: Option<String>,
     pub(super) reported_model: Option<String>,
     pub(super) reported_provider: Option<String>,
-    finish_reason: Option<String>,
+    pub(super) finish_reason: Option<String>,
     pub(super) error_code: Option<String>,
     pub(super) result_expires_at: Option<DateTime<Utc>>,
     pub(super) input_tokens: Option<i32>,
     pub(super) output_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) image_usage: Option<super::image_usage::ImageTokenUsage>,
+    /// Provider-reported reasoning tokens included in output_tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reasoning_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cached_input_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cache_write_input_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) prompt_cache_cost: Option<super::prompt_cache_cost::Effect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) response_healing: Option<super::chat::response_healing::Outcome>,
     pub(super) reported_usd_nanos: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) provider_charge: Option<ProviderChargeView>,
@@ -1603,6 +2122,11 @@ pub struct RequestEvents {
 }
 
 impl RequestView {
+    pub(super) fn estimated_usd_nanos(&self) -> Option<i64> {
+        self.active_estimated_usd_nanos.or_else(|| self.quote.selected_candidate()
+            .and_then(|candidate| candidate.estimated_usd_nanos))
+    }
+
     pub(super) fn fixture_output(&self) -> bool {
         self.mock_result.is_some()
     }
@@ -1648,14 +2172,24 @@ impl TryFrom<RequestRow> for RequestView {
     type Error = ApiError;
 
     fn try_from(row: RequestRow) -> ApiResult<Self> {
-        let quote: Quote = serde_json::from_value(row.quote)
+        let quote = Quote::deserialize(&row.quote)
             .map_err(|_| ApiError::Internal("could not decode stored quote snapshot".into()))?;
+        let prompt_cache_cost = super::prompt_cache_cost::recorded(&row, &quote);
         let mut events = vec![TimelineEvent {
             sequence: 1,
             kind: EventKind::Accepted,
             at: row.created_at,
         }];
         let mock = row.adapter == "mock";
+        let image_usage = if row.adapter == "connector_queue" && row.completed_at.is_some()
+            && matches!(quote.input.workload, Workload::Image { .. })
+        {
+            row.input_tokens.zip(row.output_tokens).and_then(|(input, output)| {
+                super::image_usage::ImageTokenUsage::recorded(input, output, row.input_image_tokens, row.input_text_tokens)
+            })
+        } else {
+            None
+        };
         if let Some(at) = row.submitted_at {
             events.push(TimelineEvent {
                 sequence: 2,
@@ -1763,6 +2297,7 @@ impl TryFrom<RequestRow> for RequestView {
                 },
                 Workload::Inference { .. } => unreachable!("inference is not a simulated workload"),
             });
+        let active_model = quote.can_switch_models().then(|| super::catalog::public_model_id(&row.model).to_owned());
         Ok(Self {
             id: row.id,
             project_id: row.project_id,
@@ -1771,6 +2306,7 @@ impl TryFrom<RequestRow> for RequestView {
             credential_id: row.credential_id,
             app_ref: row.app_ref,
             provider: row.provider,
+            active_model,
             active_estimated_usd_nanos: row.fallback_estimate,
             cost_state: row.cost_state,
             webhook_subscription_id: row.webhook_subscription_id,
@@ -1806,6 +2342,12 @@ impl TryFrom<RequestRow> for RequestView {
                 result_expires_at: row.result_expires_at,
                 input_tokens: row.input_tokens,
                 output_tokens: row.output_tokens,
+                image_usage,
+                reasoning_tokens: row.reasoning_tokens,
+                cached_input_tokens: row.cached_input_tokens,
+                cache_write_input_tokens: row.cache_write_input_tokens,
+                prompt_cache_cost,
+                response_healing: row.response_healing.as_deref().and_then(super::chat::response_healing::Outcome::parse),
                 reported_usd_nanos: row.upstream_usd_nanos.map(|cost| cost.to_string()),
                 provider_charge: match (row.charge_unit, row.charge_quantity, row.charge_observed_at) {
                     (Some(unit), Some(quantity), Some(observed_at)) => Some(ProviderChargeView { unit, quantity, observed_at }),

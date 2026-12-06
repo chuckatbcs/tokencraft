@@ -15,7 +15,7 @@ use super::access::{self, Access, GatewayCaller, Permission, ScopeQuery};
 use super::capabilities::{
     AssetReference, AssetSource, InputKind, InputMetadata, OperationInput, OperationKind, OutputFormat,
 };
-use super::catalog::{Provider, valid_identifier};
+use super::catalog::{Provider, digest, valid_identifier};
 use super::catalog_refresh::CatalogStore;
 use super::data_handling::DataRequirements;
 use super::handlers::{idempotency_key, receipt, single_header};
@@ -23,8 +23,13 @@ use super::operation_assets::WorkflowAsset;
 use super::providers::ProviderRuntime;
 use super::quote::{QuoteInput, Workload};
 use super::quote_seals::QuoteSeals;
+use super::rerank::documents::{self as rerank, Document as RerankDocument, QueueDocument};
+use super::provider_chat_batch as batch;
 use super::requests::{self, AdmissionInput, QuoteSelection};
+use super::transcript::{TimestampGranularities, Transcript};
 use super::webhooks::WebhookConfig;
+use super::web_search::{self, WebSearchHit, WebSearchQuery};
+use super::web_fetch::{WebFetchInput, WebFetchPage};
 use super::{CLIENT_REF, WEBHOOK_SUBSCRIPTION_ID};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -43,6 +48,8 @@ pub(crate) enum PluginInput {
         audio: AssetSource,
         byte_length: u32,
         language: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timestamp_granularities: Option<TimestampGranularities>,
     },
     Embeddings {
         input: Vec<String>,
@@ -50,8 +57,15 @@ pub(crate) enum PluginInput {
     },
     Rerank {
         query: String,
-        documents: Vec<String>,
+        documents: Vec<RerankDocument>,
         top_n: Option<u16>,
+    },
+    WebSearch(WebSearchQuery),
+    WebFetch(WebFetchInput),
+    /// Submit one asynchronous batch to the selected native supplier route.
+    ChatBatch {
+        #[schema(min_items = 1, max_items = 32)]
+        rows: Vec<batch::Row>,
     },
 }
 
@@ -62,6 +76,9 @@ pub(crate) enum MeteringUnit {
     AudioBytes,
     TextBytes,
     Documents,
+    TokenBudget,
+    SearchRequests,
+    FetchRequests,
 }
 
 pub(super) fn unit(operation: OperationKind) -> Option<MeteringUnit> {
@@ -70,6 +87,9 @@ pub(super) fn unit(operation: OperationKind) -> Option<MeteringUnit> {
         OperationKind::Transcription => MeteringUnit::AudioBytes,
         OperationKind::Embeddings => MeteringUnit::TextBytes,
         OperationKind::Rerank => MeteringUnit::Documents,
+        OperationKind::WebSearch => MeteringUnit::SearchRequests,
+        OperationKind::WebFetch => MeteringUnit::FetchRequests,
+        OperationKind::ChatBatch => MeteringUnit::TokenBudget,
         _ => return None,
     })
 }
@@ -82,6 +102,13 @@ pub(super) struct Terms {
 pub(super) enum AdmissionInference {
     Native(PluginInput),
     WorkflowTranscription { asset: WorkflowAsset, language: Option<String> },
+    InlineTranscription { audio: InlineAudio, language: Option<String>, timestamps: Option<TimestampGranularities> },
+}
+
+pub(super) struct InlineAudio {
+    bytes: Vec<u8>,
+    media_type: &'static str,
+    sha256: String,
 }
 
 impl From<PluginInput> for AdmissionInference {
@@ -91,21 +118,42 @@ impl From<PluginInput> for AdmissionInference {
 }
 
 impl AdmissionInference {
+    pub(super) fn speech_voice(&self) -> Option<&str> {
+        match self {
+            Self::Native(PluginInput::SpeechSynthesis { voice, .. }) => Some(voice),
+            _ => None,
+        }
+    }
+
+    pub(super) fn inline_transcription(
+        bytes: Vec<u8>, media_type: &'static str, language: Option<String>,
+        timestamps: Option<TimestampGranularities>,
+    ) -> ApiResult<Self> {
+        let size = u32::try_from(bytes.len()).map_err(|_| invalid_input())?;
+        transcription_units(size, language.as_deref())?;
+        if !InputKind::ReferenceAudio.accepts(media_type) || !super::workflows::asset_matches_type(media_type, &bytes) {
+            return Err(ApiError::BadRequest("audio bytes do not match the declared input format".into()));
+        }
+        let audio = InlineAudio { sha256: digest(&bytes), bytes, media_type };
+        Ok(Self::InlineTranscription { audio, language, timestamps })
+    }
+
     pub(super) fn terms(&self) -> ApiResult<Terms> {
-        let (asset, language) = match self {
+        let (role, bytes, media_type, language, timestamps) = match self {
             Self::Native(input) => return input.terms(),
-            Self::WorkflowTranscription { asset, language } => (asset, language),
+            Self::WorkflowTranscription { asset, language } => (asset.role, &asset.bytes, asset.media_type.as_str(), language, None),
+            Self::InlineTranscription { audio, language, timestamps } => (InputKind::ReferenceAudio, &audio.bytes, audio.media_type, language, timestamps.clone()),
         };
-        let byte_length = u32::try_from(asset.bytes.len()).map_err(|_| invalid_input())?;
+        let byte_length = u32::try_from(bytes.len()).map_err(|_| invalid_input())?;
         let units = transcription_units(byte_length, language.as_deref())?;
-        if asset.role != InputKind::ReferenceAudio || !asset.role.accepts(&asset.media_type) {
+        if role != InputKind::ReferenceAudio || !role.accepts(media_type) {
             return Err(invalid_input());
         }
         let mut operation = OperationInput::new(OperationKind::Transcription);
         operation.output.format = Some(OutputFormat::Json);
         operation.verified_inputs.push(InputMetadata {
             kind: InputKind::ReferenceAudio,
-            media_type: asset.media_type.clone(),
+            media_type: media_type.into(),
             byte_length,
             dimensions: None,
         });
@@ -116,6 +164,8 @@ impl AdmissionInference {
                 units: units as u32,
                 results: None,
                 dimensions: None,
+                timestamp_granularities: timestamps,
+                batch_order_sha256: None,
             },
         })
     }
@@ -126,12 +176,24 @@ impl AdmissionInference {
             Self::WorkflowTranscription { asset, language } => serde_json::to_vec(&(
                 "workflow_transcription_v1", &asset.origin, &asset.media_type, &asset.sha256, language,
             )),
+            Self::InlineTranscription { audio, language, timestamps: None } => serde_json::to_vec(&(
+                "inline_transcription_v1", audio.media_type, &audio.sha256, language,
+            )),
+            Self::InlineTranscription { audio, language, timestamps: Some(timestamps) } => serde_json::to_vec(&(
+                "inline_transcription_verbose_v1", audio.media_type, &audio.sha256, language, timestamps,
+            )),
         }
     }
 
     pub(super) fn retained_reference(&self) -> serde_json::Result<Option<Vec<u8>>> {
         match self {
             Self::Native(input @ PluginInput::Transcription { .. }) => serde_json::to_vec(input).map(Some),
+            Self::Native(PluginInput::Rerank { documents, .. }) if documents.iter().any(RerankDocument::is_image) => {
+                let assets: Vec<_> = documents.iter().enumerate().filter_map(|(index, document)| {
+                    Some(serde_json::json!({ "index": index, "asset": document.asset()? }))
+                }).collect();
+                serde_json::to_vec(&serde_json::json!({ "type": "rerank", "documents": assets })).map(Some)
+            }
             Self::Native(_) => Ok(None),
             Self::WorkflowTranscription { asset, language } => serde_json::to_vec(&serde_json::json!({
                 "type": "transcription",
@@ -139,6 +201,19 @@ impl AdmissionInference {
                 "byte_length": asset.bytes.len(),
                 "language": language,
             })).map(Some),
+            Self::InlineTranscription { audio, language, timestamps } => {
+                let mut reference = serde_json::json!({
+                    "type": "transcription",
+                    "media_type": audio.media_type,
+                    "byte_length": audio.bytes.len(),
+                    "sha256": audio.sha256,
+                    "language": language,
+                });
+                if let Some(timestamps) = timestamps {
+                    reference["timestamp_granularities"] = serde_json::to_value(timestamps)?;
+                }
+                serde_json::to_vec(&reference).map(Some)
+            }
         }
     }
 
@@ -152,7 +227,10 @@ impl AdmissionInference {
         match self {
             Self::Native(input) => input.materialize(pool, scope, access, providers).await,
             Self::WorkflowTranscription { asset, language } => Ok(transcription_payload(
-                asset.media_type.clone(), &asset.bytes, language.clone(),
+                asset.media_type.clone(), &asset.bytes, language.clone(), None,
+            )),
+            Self::InlineTranscription { audio, language, timestamps } => Ok(transcription_payload(
+                audio.media_type.into(), &audio.bytes, language.clone(), timestamps.clone(),
             )),
         }
     }
@@ -171,10 +249,13 @@ fn transcription_units(byte_length: u32, language: Option<&str>) -> ApiResult<us
     Ok(byte_length as usize)
 }
 
-fn transcription_payload(media_type: String, bytes: &[u8], language: Option<String>) -> Payload {
+fn transcription_payload(
+    media_type: String, bytes: &[u8], language: Option<String>, timestamp_granularities: Option<TimestampGranularities>,
+) -> Payload {
     Payload::Transcription {
         audio: AudioAsset { media_type, data_base64: STANDARD.encode(bytes) },
         language,
+        timestamp_granularities,
     }
 }
 
@@ -185,6 +266,9 @@ impl PluginInput {
             Self::Transcription { .. } => OperationKind::Transcription,
             Self::Embeddings { .. } => OperationKind::Embeddings,
             Self::Rerank { .. } => OperationKind::Rerank,
+            Self::WebSearch(_) => OperationKind::WebSearch,
+            Self::WebFetch(_) => OperationKind::WebFetch,
+            Self::ChatBatch { .. } => OperationKind::ChatBatch,
         }
     }
 
@@ -196,6 +280,7 @@ impl PluginInput {
         } else {
             OutputFormat::Json
         });
+        let mut batch_order_sha256 = None;
         let invalid = invalid_input;
         let (units, results, dimensions) = match self {
             Self::SpeechSynthesis { text, voice } => {
@@ -208,6 +293,7 @@ impl PluginInput {
                 audio,
                 byte_length,
                 language,
+                ..
             } => {
                 let units = transcription_units(*byte_length, language.as_deref())?;
                 operation.assets.push(AssetReference {
@@ -236,8 +322,8 @@ impl PluginInput {
             } => {
                 if !(1..=64).contains(&documents.len())
                     || !valid_text(query)
-                    || documents.iter().any(|text| !valid_text(text))
-                    || documents.iter().map(String::len).sum::<usize>() + query.len()
+                    || documents.iter().filter_map(RerankDocument::text).any(|text| !valid_text(text))
+                    || documents.iter().filter_map(RerankDocument::text).map(str::len).sum::<usize>() + query.len()
                         > MAX_TEXT_BYTES
                 {
                     return Err(invalid());
@@ -246,7 +332,18 @@ impl PluginInput {
                 if !(1..=documents.len() as u16).contains(&top_n) {
                     return Err(invalid());
                 }
+                rerank::add_assets(&mut operation, documents)?;
                 (documents.len(), Some(top_n), None)
+            }
+            Self::WebSearch(query) => (1, Some(query.clone().normalize()?), None),
+            Self::WebFetch(input) => {
+                input.clone().normalize()?;
+                (1, Some(1), None)
+            }
+            Self::ChatBatch { rows } => {
+                let (units, count, digest) = batch::terms(rows)?;
+                batch_order_sha256 = Some(digest);
+                (units as usize, Some(count), None)
             }
         };
         if units == 0 || (kind != OperationKind::Transcription && units > MAX_TEXT_BYTES) {
@@ -259,6 +356,11 @@ impl PluginInput {
                 units: units as u32,
                 results,
                 dimensions,
+                timestamp_granularities: match self {
+                    Self::Transcription { timestamp_granularities, .. } => timestamp_granularities.clone(),
+                    _ => None,
+                },
+                batch_order_sha256,
             },
         })
     }
@@ -276,6 +378,7 @@ impl PluginInput {
                 audio,
                 byte_length,
                 language,
+                timestamp_granularities,
             } => {
                 let (bytes, media_type, _) = super::operation_assets::read_asset(
                     pool,
@@ -295,7 +398,7 @@ impl PluginInput {
                         "audio asset type or size does not match the inference quote".into(),
                     ));
                 }
-                transcription_payload(media_type, &bytes, language)
+                transcription_payload(media_type, &bytes, language, timestamp_granularities)
             }
             Self::Embeddings { input, dimensions } => Payload::Embeddings { input, dimensions },
             Self::Rerank {
@@ -304,12 +407,17 @@ impl PluginInput {
                 top_n,
             } => {
                 let top_n = top_n.unwrap_or(documents.len().min(10) as u16);
-                Payload::Rerank {
-                    query,
-                    documents,
-                    top_n,
+                if documents.iter().any(RerankDocument::is_image) {
+                    Payload::RerankReferences { query, documents, top_n }
+                } else {
+                    let documents = documents.iter().filter_map(RerankDocument::text)
+                        .map(|text| QueueDocument::Text(text.to_owned())).collect();
+                    Payload::Rerank { query, documents, top_n }
                 }
             }
+            Self::ChatBatch { rows } => Payload::ChatBatch { rows },
+            Self::WebSearch(query) => Payload::WebSearch(query),
+            Self::WebFetch(input) => Payload::WebFetch(input),
         })
     }
 }
@@ -324,6 +432,8 @@ pub(super) enum Payload {
     Transcription {
         audio: AudioAsset,
         language: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timestamp_granularities: Option<TimestampGranularities>,
     },
     Embeddings {
         input: Vec<String>,
@@ -331,9 +441,18 @@ pub(super) enum Payload {
     },
     Rerank {
         query: String,
-        documents: Vec<String>,
+        documents: Vec<QueueDocument>,
         top_n: u16,
     },
+    /// Gateway-only sealed input. The connector receives Rerank after scoped resolution.
+    RerankReferences {
+        query: String,
+        documents: Vec<RerankDocument>,
+        top_n: u16,
+    },
+    ChatBatch { rows: Vec<batch::Row> },
+    WebSearch(WebSearchQuery),
+    WebFetch(WebFetchInput),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -350,24 +469,41 @@ fn valid_text(text: &str) -> bool {
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum StructuredResult {
-    Transcription {
-        text: String,
-    },
+    Transcription(Transcript),
     Embeddings {
         #[serde(deserialize_with = "embedding_vectors")]
         embeddings: Vec<Vec<f32>>,
+        #[serde(default, deserialize_with = "embedding_usage", skip_serializing_if = "Option::is_none")]
+        usage: Option<EmbeddingUsage>,
     },
     Rerank {
         ranking: Vec<Ranking>,
     },
+    ChatBatch { rows: Vec<batch::RowResult> },
+    WebSearch { results: Vec<WebSearchHit> },
+    WebFetch { #[schema(required = true)] page: Option<WebFetchPage> },
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+pub(crate) struct EmbeddingUsage {
+    /// Input tokens explicitly reported by the connector.
+    prompt_tokens: i32,
+    total_tokens: i32,
+}
+
+fn embedding_usage<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<EmbeddingUsage>, D::Error> {
+    let value = serde_json::Value::deserialize(decoder)?;
+    Ok(serde_json::from_value::<EmbeddingUsage>(value).ok().filter(|usage| {
+        usage.prompt_tokens >= 0 && usage.prompt_tokens == usage.total_tokens
+    }))
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Ranking {
-    index: u16,
+    pub(super) index: u16,
     #[serde(deserialize_with = "ranking_score")]
-    score: f64,
+    pub(super) score: f64,
 }
 
 // The JSON precision feature buffers decimal tokens as numbers in tagged results.
@@ -396,17 +532,25 @@ fn ranking_score<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<f64, D:
 }
 
 impl StructuredResult {
-    pub(super) fn validate(&self, terms: &Workload) -> bool {
+    pub(super) fn reported_input_tokens(&self) -> Option<i32> {
+        match self {
+            Self::Embeddings { usage: Some(usage), .. } => Some(usage.prompt_tokens),
+            _ => None,
+        }
+    }
+
+    pub(super) fn validate(&mut self, terms: &Workload) -> bool {
         match (self, terms) {
             (
-                Self::Transcription { text },
+                Self::Transcription(transcript),
                 Workload::Inference {
                     operation: OperationKind::Transcription,
+                    timestamp_granularities,
                     ..
                 },
-            ) => !text.contains('\0') && text.len() <= MAX_TEXT_BYTES,
+            ) => transcript.validate(timestamp_granularities.as_ref()),
             (
-                Self::Embeddings { embeddings },
+                Self::Embeddings { embeddings, .. },
                 Workload::Inference {
                     operation: OperationKind::Embeddings,
                     results: Some(count),
@@ -442,6 +586,19 @@ impl StructuredResult {
                             && seen.insert(item.index)
                     })
             }
+            (
+                Self::ChatBatch { rows },
+                Workload::Inference {
+                    operation: OperationKind::ChatBatch, results: Some(count),
+                    batch_order_sha256: Some(digest), ..
+                },
+            ) => batch::valid_results(rows, *count, digest),
+            (
+                Self::WebSearch { results },
+                Workload::Inference { operation: OperationKind::WebSearch, units: 1, results: Some(count), .. },
+            ) => web_search::valid_hits(results, *count),
+            (Self::WebFetch { page }, Workload::Inference { operation: OperationKind::WebFetch, units: 1, results: Some(1), .. }) =>
+                page.as_ref().is_none_or(WebFetchPage::valid),
             _ => false,
         }
     }
@@ -452,11 +609,65 @@ impl StructuredResult {
 pub(crate) struct InferenceRequest {
     model: String,
     input: PluginInput,
+    #[serde(skip)]
+    provider: Option<Provider>,
     quote_id: Option<String>,
     pinned_offer_id: Option<String>,
     max_total_usd_nanos: Option<i64>,
     preferred_providers: Option<Vec<Provider>>,
+    /// Ordered alternatives approved by the same signed native quote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fallback_offer_ids: Vec<String>,
     data_requirements: Option<DataRequirements>,
+}
+
+pub(super) struct InferenceAdmission {
+    model: String,
+    input: AdmissionInference,
+    provider: Option<Provider>,
+    quote_id: Option<String>,
+    pinned_offer_id: Option<String>,
+    max_total_usd_nanos: Option<i64>,
+    preferred_providers: Option<Vec<Provider>>,
+    fallback_offer_ids: Vec<String>,
+    data_requirements: Option<DataRequirements>,
+}
+
+impl From<InferenceRequest> for InferenceAdmission {
+    fn from(request: InferenceRequest) -> Self {
+        Self {
+            model: request.model, input: request.input.into(), provider: request.provider,
+            quote_id: request.quote_id, pinned_offer_id: request.pinned_offer_id,
+            max_total_usd_nanos: request.max_total_usd_nanos, preferred_providers: request.preferred_providers,
+            fallback_offer_ids: request.fallback_offer_ids,
+            data_requirements: request.data_requirements,
+        }
+    }
+}
+
+impl InferenceAdmission {
+    pub(super) fn pinned_web(
+        model: String, offer: String, input: PluginInput, quote_id: Option<String>, max_total_usd_nanos: Option<i64>,
+        data_requirements: Option<DataRequirements>,
+    ) -> Self {
+        Self {
+            model, input: input.into(), provider: None, preferred_providers: None,
+            max_total_usd_nanos, quote_id, pinned_offer_id: Some(offer), fallback_offer_ids: Vec::new(), data_requirements,
+        }
+    }
+
+    pub(super) fn compatible(
+        model: String,
+        input: AdmissionInference,
+        provider: Option<Provider>,
+        preferred_providers: Option<Vec<Provider>>,
+        max_total_usd_nanos: Option<i64>,
+    ) -> Self {
+        Self {
+            model, input, provider, preferred_providers, max_total_usd_nanos,
+            quote_id: None, pinned_offer_id: None, fallback_offer_ids: Vec::new(), data_requirements: None,
+        }
+    }
 }
 
 pub(super) struct Gateway<'a> {
@@ -470,11 +681,17 @@ pub(super) struct Gateway<'a> {
 impl Gateway<'_> {
     pub(super) async fn enqueue(
         &self,
-        body: InferenceRequest,
+        body: impl Into<InferenceAdmission>,
         access: &Access,
         headers: &HeaderMap,
         key: &str,
     ) -> ApiResult<(requests::AcceptedRequest, bool)> {
+        let mut body = body.into();
+        match &mut body.input {
+            AdmissionInference::Native(PluginInput::WebSearch(input)) => { input.normalize()?; }
+            AdmissionInference::Native(PluginInput::WebFetch(input)) => input.normalize()?,
+            _ => {},
+        }
         let client = single_header(headers, CLIENT_REF)?;
         let terms = body.input.terms()?;
         let selection = body
@@ -484,11 +701,15 @@ impl Gateway<'_> {
             selection,
             pinned_offer_id: body.pinned_offer_id,
             input: QuoteInput {
+                service_tier: Default::default(),
+                reasoning_effort: None,
+                reasoning_max_tokens: None,
+                coding_benchmark: None,
                 model: body.model,
                 workload: terms.workload,
-                provider: None,
+                provider: body.provider,
                 preferred_providers: body.preferred_providers,
-                fallback_offer_ids: Vec::new(),
+                fallback_offer_ids: body.fallback_offer_ids,
                 offer_thresholds: None,
                 max_total_usd_nanos: body.max_total_usd_nanos,
                 data_requirements: body.data_requirements,
@@ -507,7 +728,7 @@ impl Gateway<'_> {
             video_prompt: None,
             audio_prompt: None,
             mesh_prompt: None,
-            inference: Some(body.input.into()),
+            inference: Some(body.input),
             stream: false,
         };
         requests::submit(
@@ -524,12 +745,12 @@ impl Gateway<'_> {
     }
 }
 
-/// Enqueue a speech, transcription, embeddings, or reranking operation.
+/// Enqueue connector inference, including embeddings, reranking, speech, and governed web retrieval.
 #[utoipa::path(
     post, path = "/v1/inference", operation_id = "createConnectorInference",
     tag = "native", request_body = InferenceRequest,
-    security(("api_key" = []), ("project_api_key" = [])),
-    params(("Idempotency-Key" = String, Header, description = "Stable key for the request intent.")),
+    security(("api_key" = []), ("project_api_key" = []), ("session_cookie" = [])),
+    params(ScopeQuery, ("Idempotency-Key" = String, Header, description = "Stable key for the request intent.")),
     responses(
         (status = 202, description = "The inference job was admitted.", body = requests::AcceptedRequest),
         (status = 200, description = "The original admitted job.", body = requests::AcceptedRequest),

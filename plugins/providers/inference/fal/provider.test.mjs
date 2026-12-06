@@ -46,6 +46,20 @@ test('enforces the image prompt limit in UTF-8 bytes', () => {
   assert.equal(provider.input({ model, input: { ...jobInput, prompt: prompt + 'x' } }), undefined);
 });
 
+test('maps verified PNG background modes for GPT Image 1.5 on the selected size', () => {
+  const provider = fal({ origin: 'http://127.0.0.1', key: 'test-vendor-key', artifactOrigins: [] });
+  const model = 'fal-ai/gpt-image-1.5';
+  const input = { ...jobInput, aspect_ratio: '3:2', output: { format: 'png', background: 'transparent' } };
+  assert.deepEqual(provider.input({ model, input }), {
+    prompt: input.prompt, image_size: '1536x1024', quality: 'low', output_format: 'png', background: 'transparent',
+  });
+  assert.equal(provider.input({ model, input: { ...input, count: 2 } }), undefined);
+  assert.equal(provider.input({ model, input: { ...input, output: { ...input.output, format: 'jpeg' } } }), undefined);
+  assert.equal(provider.input({ model, input: { ...input, output: { background: 'opaque' } } }).background, 'opaque');
+  assert.equal(provider.input({ model, input: { ...input, output: {} } }).background, undefined);
+  assert.equal(provider.model(model).statusPath, model);
+});
+
 test('maps the fixed Veo preset without admitting a different duration or reference', () => {
   const provider = fal({ origin: 'http://127.0.0.1', key: 'test-vendor-key', artifactOrigins: [] });
   const model = 'fal-ai/veo3.1/fast';
@@ -56,6 +70,20 @@ test('maps the fixed Veo preset without admitting a different duration or refere
   assert.equal(provider.input({ model, input: { ...input, duration_seconds: 8 } }), undefined);
   assert.equal(provider.input({ model, input: { ...input, first_frame: {} } }), undefined);
   assert.equal(provider.model(model).statusPath, 'fal-ai/veo3.1');
+});
+
+test('Wan 2.6 forwards zero and omits an unset seed', () => {
+  const provider = fal({ origin: 'http://127.0.0.1', key: 'test-vendor-key', artifactOrigins: [] });
+  const model = 'wan/v2.6/text-to-video';
+  const input = { kind: 'video', prompt: 'a synthetic moving shape', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p' };
+  assert.deepEqual(provider.input({ model, input }), {
+    prompt: input.prompt, duration: '5', aspect_ratio: '16:9', resolution: '720p', enable_prompt_expansion: false,
+    multi_shots: false, enable_safety_checker: true,
+  });
+  assert.equal(provider.input({ model, input: { ...input, output: { seed: 0 } } }).seed, 0);
+  assert.equal(provider.input({ model, input: { ...input, output: { seed: 2 ** 32 } } }), undefined);
+  assert.equal(provider.input({ model, input: { ...input, first_frame: {} } }), undefined);
+  assert.equal(provider.model(model).statusPath, 'wan/v2.6');
 });
 
 test('requires the dedicated PNG input for single-frame video', () => {

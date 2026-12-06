@@ -52,6 +52,7 @@ pub(super) async fn read(
     row: &Run,
     graph: &Graph,
     progress: Option<&runner::State>,
+    pending_review: Option<&str>,
 ) -> ApiResult<Execution> {
     let steps = progress.map_or(&[][..], |state| state.steps.as_slice());
     let digests: Vec<_> = graph.nodes.iter().map(|node| digest(runner::step_key(&row.id, &node.id))).collect();
@@ -95,13 +96,14 @@ pub(super) async fn read(
                 == Some(node.id.as_str());
             let result = progress.and_then(|state| state.outputs.get(&node.id));
             let condition_result = match (node.kind, result) {
-                (Kind::Condition, Some(Output::Boolean { value })) => Some(*value),
+                (Kind::Condition | Kind::Approval, Some(Output::Boolean { value })) => Some(*value),
                 _ => None,
             };
             let skipped = progress.is_some_and(|state| state.skipped.contains(&node.id));
             let status = match (failed, step.map(|step| step.status.as_str()).or_else(|| tool.map(|step| step.status.as_str()))) {
                 (_, _) if skipped => "skipped",
                 (_, _) if reused => "reused",
+                (_, _) if pending_review == Some(node.id.as_str()) => "awaiting_review",
                 (true, _) | (_, Some("failed")) => "failed",
                 (_, Some("succeeded")) => "succeeded",
                 _ if result.is_some() => "succeeded",

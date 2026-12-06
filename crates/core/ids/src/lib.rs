@@ -27,6 +27,7 @@ define_id!(pub struct GatewayProjectId => "proj");
 define_id!(pub struct GatewayMcpGrantId => "mcpgrant");
 define_id!(pub struct GatewayPrincipalId => "svc");
 define_id!(pub struct GatewayProjectKeyId => "pkey");
+define_id!(pub struct GatewayManagementKeyId => "mkey");
 define_id!(pub struct GatewayWebhookSubscriptionId => "whs");
 define_id!(pub struct GatewayWebhookDeliveryId => "whd");
 define_id!(pub struct GatewayExportId => "exp");

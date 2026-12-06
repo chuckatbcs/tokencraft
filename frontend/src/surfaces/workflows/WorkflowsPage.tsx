@@ -53,7 +53,8 @@ function Editor({ scope, actor, initial, capabilities, admin, onBack }: {
     openView("runs", id);
   });
   const dirty = graph !== workflow.draft;
-  const reuseSource = !dirty && lastTest?.id === run && lastTest?.revision === workflow.revision ? lastTest : undefined;
+  const reuseSource = !dirty && lastTest?.id === run && lastTest?.revision === workflow.revision
+    && !workflow.draft.nodes.some((node) => node.kind === "approval") ? lastTest : undefined;
 
   useEffect(() => () => mutation.current?.abort(), []);
 
@@ -172,7 +173,7 @@ function Editor({ scope, actor, initial, capabilities, admin, onBack }: {
     </div>}
     {view === "build" && <Canvas workflowId={workflow.id} graph={graph} capabilities={capabilities} outputCatalog={outputCatalog}
       onChange={edit} />}
-    {view === "runs" && <Runs key={runListRevision} scope={scope} id={workflow.id} graph={workflow.draft}
+    {view === "runs" && <Runs key={runListRevision} scope={scope} id={workflow.id} graph={workflow.draft} admin={admin}
       selected={run} onSelect={(id) => openView("runs", id)} onReuse={reuseSource && !test.pending ? () => setModal("reuse") : undefined} />}
     {view === "endpoint" && <Endpoint scope={scope} workflow={workflow} admin={admin} onUpdate={(next) => {
       if (!mutation.current && currentGraph.current === workflow.draft) {

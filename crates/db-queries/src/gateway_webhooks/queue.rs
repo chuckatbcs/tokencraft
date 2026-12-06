@@ -8,10 +8,16 @@ const CLAIM_LOOKAHEAD: i64 = 8;
 pub struct Claim {
     pub id: String,
     pub subject_id: String,
+    pub is_test: bool,
     pub is_workflow: bool,
     pub trace_id: Option<String>,
     pub admission_span_id: Option<String>,
     pub subscription_id: String,
+    pub account_id: String,
+    pub project_id: String,
+    pub client_ref: Option<String>,
+    pub format: String,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
     pub destination_id: String,
     pub destination_url: String,
     pub payload: String,
@@ -55,6 +61,8 @@ pub async fn claim(
     let tries = ready.attempt_count - ready.attempt_baseline;
     let stop_reason = if ready.revoked_at.is_some() {
         Some("subscription_revoked")
+    } else if ready.signing_version_changed {
+        Some("signing_version_changed")
     } else if ready.expired {
         Some("retry_window_expired")
     } else if tries >= MAX_ATTEMPTS {
@@ -96,10 +104,16 @@ pub async fn claim(
     Ok(ClaimOutcome::Claimed(Claim {
         id: ready.id,
         subject_id: ready.subject_id,
+        is_test: ready.is_test,
         is_workflow: ready.is_workflow,
         trace_id: ready.trace_id,
         admission_span_id: ready.admission_span_id,
         subscription_id: ready.subscription_id,
+        account_id: ready.account_id,
+        project_id: ready.project_id,
+        client_ref: ready.client_ref,
+        format: ready.format,
+        occurred_at: ready.occurred_at,
         destination_id: ready.destination_id,
         destination_url: ready.destination_url,
         payload: ready.payload,
@@ -108,6 +122,16 @@ pub async fn claim(
         attempt,
         tries_in_cycle: tries + 1,
     }))
+}
+
+pub async fn freeze_trace_payload(pool: &PgPool, claim: &Claim, payload: &str) -> sqlx::Result<bool> {
+    let row = sqlx::query!(
+        "UPDATE gateway_webhook_deliveries SET payload = $4
+         WHERE id = $1 AND subscription_id = $2 AND attempt_count = $3 AND state = 'sending'
+           AND NOT is_test AND format = 'otlp' AND payload = ''",
+        claim.id, claim.subscription_id, claim.attempt, payload,
+    ).execute(pool).await?;
+    Ok(row.rows_affected() == 1)
 }
 
 async fn lease(
@@ -147,23 +171,37 @@ pub enum DeliveryResult {
     NetworkError {
         retry_after_ms: i32,
     },
+    Timeout { retry_after_ms: i32 },
+    TracePreparationError { retry_after_ms: i32 },
+    CatalogVisibilityLost,
+    CatalogPreparationError { retry_after_ms: i32 },
     DestinationUnavailable,
 }
 
 pub async fn finish(pool: &PgPool, claim: &Claim, result: DeliveryResult) -> sqlx::Result<bool> {
-    let (outcome, status, delay, cooldown) = match result {
-        DeliveryResult::Delivered(status) => ("delivered", Some(status), None, None),
+    let (outcome, status, delay, cooldown, reason) = match result {
+        DeliveryResult::Delivered(status) => ("delivered", Some(status), None, None, None),
         DeliveryResult::HttpError {
             status,
             retry_after_ms,
             receiver_cooldown_ms,
-        } => ("http_error", Some(status), retry_after_ms, receiver_cooldown_ms),
+        } => ("http_error", Some(status), retry_after_ms, receiver_cooldown_ms, Some("http_error")),
         DeliveryResult::NetworkError { retry_after_ms } => {
-            ("network_error", None, Some(retry_after_ms), None)
+            ("network_error", None, Some(retry_after_ms), None, Some("network_error"))
         }
-        DeliveryResult::DestinationUnavailable => ("destination_unavailable", None, None, None),
+        DeliveryResult::Timeout { retry_after_ms } => {
+            ("timeout", None, Some(retry_after_ms), None, Some("timeout"))
+        }
+        DeliveryResult::TracePreparationError { retry_after_ms } => {
+            ("trace_preparation_error", None, Some(retry_after_ms), None, Some("trace_preparation_error"))
+        }
+        DeliveryResult::CatalogVisibilityLost => ("destination_unavailable", None, None, None, Some("catalog_visibility_changed")),
+        DeliveryResult::CatalogPreparationError { retry_after_ms } => (
+            "destination_unavailable", None, Some(retry_after_ms), None, Some("catalog_preparation_error"),
+        ),
+        DeliveryResult::DestinationUnavailable => ("destination_unavailable", None, None, None, Some("destination_unavailable")),
     };
-    let error = (outcome != "delivered").then_some(outcome);
+    let signed = matches!(outcome, "delivered" | "http_error" | "network_error" | "timeout");
     let retry_delay = delay.filter(|_| claim.tries_in_cycle < MAX_ATTEMPTS);
     let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     // Expiry allows another claim. The attempt number fences this result only
@@ -177,7 +215,7 @@ pub async fn finish(pool: &PgPool, claim: &Claim, result: DeliveryResult) -> sql
              finished_at = CASE WHEN $4 IS NULL THEN clock_timestamp() ELSE NULL END,
              last_error = $3
          WHERE id = $1 AND attempt_count = $2 AND state = 'sending'",
-        claim.id, claim.attempt, error, retry_delay,
+        claim.id, claim.attempt, reason, retry_delay,
     )
     .execute(&mut *tx)
     .await?;
@@ -185,12 +223,15 @@ pub async fn finish(pool: &PgPool, claim: &Claim, result: DeliveryResult) -> sql
     if recorded {
         sqlx::query!(
             "UPDATE gateway_webhook_attempts
-             SET finished_at = clock_timestamp(), outcome = $3, http_status = $4
+             SET finished_at = clock_timestamp(), outcome = $3, http_status = $4,
+                 signing_version = $5, signed_with_previous = $6
              WHERE delivery_id = $1 AND number = $2",
             claim.id,
             claim.attempt,
             outcome,
             status,
+            signed.then_some(claim.signing_version),
+            signed.then_some(claim.sign_with_previous),
         )
         .execute(&mut *tx)
         .await?;

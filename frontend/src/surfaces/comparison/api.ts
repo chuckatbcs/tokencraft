@@ -1,8 +1,10 @@
 import { gatewayRequest as request, gatewayResponse, gatewayRoutingPreview, isGatewayEndpointUnavailable, isProviderId, lookupGatewayReceipt, type ProjectScope, type Provider } from "@/lib/gateway";
 import { ApiError } from "@/lib/api";
 import { parseRetryAfter } from "@/lib/retryAfter";
+import type { ModelMetadata } from "@/lib/model-metadata";
 import type { DataHandling, DataRequirements, PolicyResolution, PolicySetting } from "@/lib/routing-policy";
-import type { GenerationAsset, OperationCapability, OperationInput, OutputOptions } from "@/lib/operation";
+import type { Animation, GenerationAsset, OperationCapability, OperationInput, OutputOptions } from "@/lib/operation";
+import type { ServiceTier } from "@/lib/service-tier";
 import { imageEditPath, imageEditPreviewBody, readModelReceipt, type ModelSubmission } from "./modelSubmission";
 import type { RequestFunding } from "@/surfaces/providers/consumerApi";
 export { gatewayEnabled, errorMessage } from "@/lib/gateway";
@@ -35,6 +37,10 @@ type ArtCraftReference = {
   public_key_sha256?: string;
 };
 
+type ChatLimits = { context_length?: number; max_completion_tokens?: number };
+export const chatQuantizations = ["int4", "int8", "fp4", "mxfp4", "nvfp4", "fp6", "fp8", "mxfp8", "fp16", "bf16", "fp32"] as const;
+export type ChatQuantization = typeof chatQuantizations[number];
+
 export type Offer = {
   id: string;
   model: string;
@@ -42,9 +48,12 @@ export type Offer = {
   adapter: "mock" | "openrouter_chat" | "fal_queue" | "kinovi_queue" | "openai_compatible_chat" | "connector_queue";
   upstream_model?: string;
   pricing: Pricing;
+  chat_limits?: ChatLimits;
+  quantization?: ChatQuantization;
   data_handling?: DataHandling;
   artcraft_reference?: ArtCraftReference;
   capabilities?: OperationCapability[];
+  service_tier?: ServiceTier;
 };
 export type PromptMode = "chat" | "image" | "video" | "audio" | "mesh";
 export type Catalog = {
@@ -61,18 +70,26 @@ type Workload =
   | { kind: "mesh"; format: string }
   | { kind: "text"; max_input_tokens: number; max_output_tokens: number };
 
-export type QuoteInput = { model: string; provider: Provider | null; preferred_providers?: Provider[]; fallback_offer_ids?: string[]; offer_thresholds?: { min_success_rate_bps?: number; max_median_latency_ms?: number }; min_quality?: number; min_usage_accounts?: number; max_total_usd_nanos: number | null; workload: Workload; data_requirements?: DataRequirements; operation?: OperationInput };
-export type Reason = "eligible" | "provider_excluded" | "provider_policy_excluded" | "provider_region_unmet" | "provider_retention_unmet" | "workload_unsupported" | "operation_unsupported" | "aspect_ratio_unsupported" | "above_cost_cap" | "price_stale" | "queue_cooling_down" | "provider_credential_unavailable" | "insufficient_model_ratings" | "below_model_quality" | "below_model_usage" | "insufficient_offer_evidence" | "below_offer_success_rate" | "above_offer_median_latency";
+export type QuoteInput = { model: string; provider: Provider | null; preferred_providers?: Provider[]; fallback_offer_ids?: string[]; offer_thresholds?: { min_success_rate_bps?: number; max_median_latency_ms?: number }; min_quality?: number; min_usage_accounts?: number; max_total_usd_nanos: number | null; workload: Workload; data_requirements?: DataRequirements; operation?: OperationInput; service_tier?: ServiceTier };
+export type Reason = "eligible" | "provider_excluded" | "provider_policy_excluded" | "model_retired" | "provider_region_unmet" | "provider_retention_unmet" | "provider_retention_purpose_unmet" | "provider_training_unmet" | "provider_assurance_unmet" | "service_tier_excluded" | "reasoning_effort_unsupported" | "reasoning_budget_unsupported" | "quantization_unsupported" | "provider_unit_price_exceeded" | "context_length_exceeded" | "max_completion_tokens_exceeded" | "workload_unsupported" | "operation_unsupported" | "aspect_ratio_unsupported" | "above_cost_cap" | "price_stale" | "queue_cooling_down" | "offer_dispatch_held" | "provider_credential_unavailable" | "provider_credential_model_excluded" | "insufficient_model_ratings" | "below_model_quality" | "below_model_usage" | "coding_benchmark_unavailable" | "below_coding_score" | "insufficient_offer_evidence" | "below_offer_success_rate" | "above_offer_median_latency";
 type OfferPerformance = {
   samples: number;
   succeeded: number;
   unconfirmed: number;
   median_ms: number | null;
   latency_basis?: "provider_send_to_completion";
+  chat?: ChatPerformanceEvidence;
+  balanced?: { score_bps: number };
   cost?: {
     settled: number;
     settled_usd_nanos: string | null;
   };
+};
+
+export type ChatPerformanceEvidence = {
+  completion: { samples: number; p90_ms: number | null };
+  first_output: { samples: number; p90_ms: number | null };
+  throughput: { samples: number; p10_tokens_per_second: number | null; p50_tokens_per_second: number | null };
 };
 
 type PerformanceWindow = {
@@ -80,6 +97,9 @@ type PerformanceWindow = {
   minimum_samples: number;
   maximum_samples: number;
   applied: boolean;
+  targets_outcome?: "met" | "no_match" | "insufficient_evidence";
+  effective_cost_fallback?: "incomparable_workload" | "too_few_comparable_offers" | "too_many_comparable_offers"
+    | "unverified_binding" | "missing_reviewed_cache_rates" | "insufficient_usage_evidence";
 };
 
 export type ModelCommunityRating = {
@@ -92,21 +112,33 @@ export type Candidate = {
   offer_id: string;
   model?: string;
   provider: Provider;
+  service_tier?: ServiceTier;
   live?: boolean;
   self_hosted?: boolean;
   output_size?: { width: number; height: number };
   data_handling?: DataHandling;
+  chat_limits?: ChatLimits;
+  quantization?: ChatQuantization;
   reason: Reason;
   estimated_usd_nanos: number | null;
   catalog_rate_status?: "unverified" | "verified";
   applied_aspect_ratio: string | null;
   offer_tolerance?: PolicySetting;
   preference_rank?: number;
+  coding_priority?: number;
+  coding_benchmark?: { series_id: string; score_bps: number; as_of: string };
   available_after?: string;
+  model_retire_at?: string;
   rate_evidence?: { valid_until: string };
   performance?: OfferPerformance;
+  effective_cost?: { list_estimate_usd_nanos: number; samples?: number; p90_estimated_usd_nanos?: number };
   capability?: OperationCapability;
   applied_output?: OutputOptions;
+};
+
+export type SynthesisEvidence = {
+  batch_id: string;
+  sources: { ordinal: number; request_id: string; model: string }[];
 };
 
 export type Quote = {
@@ -114,6 +146,7 @@ export type Quote = {
   expires_at?: string;
   currency: "USD";
   input: QuoteInput;
+  resolved_model?: string;
   selected_offer_id: string | null;
   pinned_offer_id?: string;
   profile?: "native" | "queue_media" | "chat";
@@ -125,7 +158,11 @@ export type Quote = {
   fallback_max_estimated_usd_nanos?: number;
   routing?: PolicyResolution;
   performance_window?: PerformanceWindow;
-  chat_options?: { temperature?: number; top_p?: number };
+  chat_options?: { temperature?: number; top_p?: number; frequency_penalty?: number; presence_penalty?: number; seed?: number };
+  chat_preset?: { slug: string; revision: number };
+  chat_routing_shortcut?: "floor" | "nitro";
+  model_order?: string[];
+  synthesis?: SynthesisEvidence;
   funding?: RequestFunding;
 };
 
@@ -139,12 +176,26 @@ export type RoutePreview = {
 export type ModelCatalog = {
   revision: string;
   providers?: Provider[];
+  total_count?: number;
+  price_sort_at?: string;
   models: {
-    id: string; image: boolean; text: boolean; aspect_ratios: string[];
+    id: string; resolved_model?: string; model_metadata?: ModelMetadata;
+    retire_at?: string; image: boolean; text: boolean; aspect_ratios: string[];
+    chat_price?: ChatCatalogPrice;
     video?: VideoCapability[]; audio?: AudioCapability[]; mesh_formats?: string[];
     capabilities?: OperationCapability[]; image_edit_aspect_ratios?: string[];
     operation_profiles?: Partial<Record<OperationCapability["kind"], OperationProfile[]>>;
   }[];
+};
+
+export type ChatCatalogPrice = {
+  offer_id: string;
+  provider: Provider;
+  service_tier: ServiceTier;
+  usd_nanos_per_1000_input_tokens: number;
+  usd_nanos_per_1000_output_tokens: number;
+  rate_evidence?: { source_url: string; observed_at: string; valid_until: string };
+  data_handling?: Offer["data_handling"];
 };
 
 export type OperationProfile = {
@@ -160,12 +211,12 @@ export type VideoCapability = {
 
 export type AudioCapability = { durations_seconds: number[]; format: string };
 
-type ModelCandidate = Pick<Candidate, "data_handling" | "reason" | "estimated_usd_nanos" | "catalog_rate_status" | "applied_aspect_ratio" | "live" | "self_hosted" | "output_size" | "preference_rank" | "available_after" | "performance" | "capability" | "applied_output"> & {
+type ModelCandidate = Pick<Candidate, "data_handling" | "chat_limits" | "reason" | "estimated_usd_nanos" | "catalog_rate_status" | "applied_aspect_ratio" | "live" | "self_hosted" | "output_size" | "preference_rank" | "coding_priority" | "coding_benchmark" | "available_after" | "model_retire_at" | "performance" | "capability" | "applied_output"> & {
   selected: boolean;
   rate_valid_until?: string;
 };
 
-export type ModelQuote = Pick<Quote, "id" | "expires_at" | "input" | "currency" | "routing" | "performance_window" | "model_rating" | "funding"> & {
+export type ModelQuote = Pick<Quote, "id" | "expires_at" | "input" | "resolved_model" | "currency" | "routing" | "performance_window" | "model_rating" | "funding"> & {
   catalog_revision: string;
   max_total_usd_nanos: number | null;
   prompt_mode: PromptMode | "fixture" | null;
@@ -187,6 +238,8 @@ export type TraceCorrelation = {
 
 export type Trace = {
   id: string;
+  responses_background?: boolean;
+  image_previews?: boolean;
   content_removed_at?: string;
   webhook_subscription_id: string | null;
   client_ref: string | null;
@@ -207,6 +260,8 @@ export type Trace = {
   funding?: RequestFunding;
   routing: PolicyResolution | null;
   chat_options: { temperature?: number; top_p?: number };
+  context_compression?: { messages_dropped: number; original_input_token_bound: number; sent_input_token_bound: number };
+  tool_result_clipping?: { max_bytes_per_result: number; truncated_results: number; original_bytes: number; sent_bytes: number };
   requested_output?: OutputOptions;
   applied_output?: OutputOptions;
   mock_reported_usd_nanos: number | null;
@@ -216,10 +271,26 @@ export type Trace = {
     | { kind: "mesh"; format: string } | null;
   supplier_settlement: { revision: number; amount_usd_nanos: string; recorded_at: string } | null;
   upstream: {
+    adapter?: string;
     finish_reason: string | null;
+    response_healing?: "unchanged" | "repaired" | "skipped" | "unrepairable";
     result_expires_at: string | null;
     input_tokens: number | null;
     output_tokens: number | null;
+    image_usage?: {
+      input_tokens: number;
+      output_tokens: number;
+      total_tokens: number;
+      input_tokens_details?: { image_tokens?: number; text_tokens?: number };
+    };
+    reasoning_tokens?: number;
+    cached_input_tokens?: number;
+    cache_write_input_tokens?: number;
+    prompt_cache_cost?: {
+      read_savings_usd_nanos?: string;
+      write_premium_usd_nanos?: string;
+      net_savings_usd_nanos?: string;
+    };
     reported_usd_nanos: string | null;
     provider_charge?: ProviderCharge & { observed_at: string };
     queue_state: string | null;
@@ -254,14 +325,25 @@ type ProviderImage = {
   width: number;
   height: number;
   content_type: string;
+  animation?: Animation;
   artifact?: { slot: number; byte_length: number; sha256: string };
 };
+export type ChatSourceCitation = { url: string; title: string; start_index: number; end_index: number };
+export type ProviderTranscript = {
+  type: "transcription";
+  text: string;
+  language?: string;
+  duration?: number;
+  segments?: { start: number; end: number; text: string }[];
+  words?: { start: number; end: number; word: string }[];
+};
 export type ProviderResult = {
-  result: { text: string; finish_reason: string | null } | { images: ProviderImage[] }
-    | { video: ProviderVideo } | { audio: ProviderAudio } | { mesh: ProviderMesh };
+  result: { text: string; finish_reason: string | null; citations?: ChatSourceCitation[]; logprobs?: unknown } | { images: ProviderImage[] }
+    | { video: ProviderVideo } | { audio: ProviderAudio } | { mesh: ProviderMesh }
+    | { inference: ProviderTranscript | { type: "embeddings" | "rerank" } };
   expires_at: string;
 };
-export type ProviderVideo = ProviderImage & { duration_ms: number; artifact: NonNullable<ProviderImage["artifact"]> };
+export type ProviderVideo = ProviderImage & { duration_ms: number; provider_reported_seed?: number; artifact: NonNullable<ProviderImage["artifact"]> };
 export type ProviderAudio = { url: string; content_type: string; duration_ms: number; sample_rate_hz: number; channels: number; artifact: ProviderVideo["artifact"] };
 export type ProviderMesh = { url: string; content_type: string; mesh_count: number; primitive_count: number; artifact: ProviderVideo["artifact"] };
 
@@ -308,6 +390,7 @@ export type ProviderAttempt = {
   adapter?: string;
   state: ProviderAttemptState;
   step_id: string;
+  catalog_model?: string;
   requested_model?: string;
   reported_model?: string;
   correlation_id?: string;
@@ -344,6 +427,7 @@ export type TraceSnapshot = {
     steps: EvidenceStep[];
     coverage: string[];
     summary?: TraceSummary;
+    routing_decision?: { duration_us: number; source: "gateway_admission_monotonic" };
     routing?: Pick<ProviderPath, "admitted_offer_id" | "downstream"> & {
       attempts: Omit<ProviderAttempt, "adapter" | "correlation_id" | "compute_attempts">[];
     };
@@ -392,6 +476,7 @@ export type UsageFilters = {
   from: string;
   to: string;
   group_by: UsageGroupBy;
+  secondary_group_by?: UsageGroupBy;
   client_ref: string;
   app_ref: string;
   api_key_ref: string;
@@ -419,6 +504,8 @@ export type UsageMetrics = {
   supplier_settled_requests?: number;
   provider_input_tokens: number | null;
   provider_output_tokens: number | null;
+  provider_reasoning_tokens?: number;
+  prompt_cache?: { requests: number; cached_input_tokens: number | null; cache_write_input_tokens: number | null };
   avg_success_latency_ms: number | null;
 };
 
@@ -429,6 +516,7 @@ export type UsageReport = {
   source: "mock_provider" | "provider" | "mixed";
   currency: "USD";
   group_by: UsageGroupBy;
+  secondary_group_by?: UsageGroupBy;
   client_ref: string | null;
   app_ref?: string;
   api_key_ref?: string;
@@ -436,12 +524,23 @@ export type UsageReport = {
   provider: Provider | null;
   model: string | null;
   totals: UsageMetrics;
-  groups: (UsageMetrics & { key: string | null; key_label?: string })[];
+  groups: (UsageMetrics & {
+    key: string | null;
+    key_label?: string;
+    secondary_key?: string | null;
+    secondary_key_label?: string;
+  })[];
   next_after: string | null;
 };
 
 export function scopedModelCatalog(scope: ProjectScope, signal: AbortSignal) {
   return request<ModelCatalog>(`/v1/catalog/models/scoped?${new URLSearchParams(scope)}`, { cache: "no-store", signal });
+}
+
+export function requestHistoryParams(scope: ProjectScope, filters: HistoryFilters) {
+  const params = new URLSearchParams(scope);
+  for (const [name, value] of Object.entries(filters)) if (value) params.set(name, value);
+  return params;
 }
 
 export const comparisonApi = {
@@ -564,8 +663,7 @@ export const comparisonApi = {
     "/v1/requests/" + encodeURIComponent(id) + "/location", { signal },
   ),
   history: (scope: ProjectScope, filters: HistoryFilters, after: string | null, signal: AbortSignal) => {
-    const params = new URLSearchParams(scope);
-    for (const [name, value] of Object.entries(filters)) if (value) params.set(name, value);
+    const params = requestHistoryParams(scope, filters);
     if (after) params.set("after", after);
     return request<TracePage>(`/v1/model-requests?${params}`, { signal, cache: "no-store" });
   },
@@ -575,6 +673,15 @@ export const comparisonApi = {
     if (after) params.set("after", after);
     if (limit !== undefined) params.set("limit", String(limit));
     return request<UsageReport>(`/v1/usage?${params}`, { signal, cache: "no-store" });
+  },
+  usageCsv: async (scope: ProjectScope, filters: UsageFilters, signal: AbortSignal) => {
+    const params = new URLSearchParams(scope);
+    for (const [name, value] of Object.entries(filters)) if (value) params.set(name, value);
+    const response = await gatewayResponse(`/v1/usage.csv?${params}`, { signal, cache: "no-store" });
+    if (response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "text/csv") {
+      throw new ApiError(response.status, "invalid_usage_csv", "The gateway did not return a Usage CSV file.");
+    }
+    return response.blob();
   },
 };
 
@@ -589,8 +696,11 @@ export function formatProviderCharge({ quantity, unit }: ProviderCharge) {
 export function formatNanoUsd(value: string | null, dividedBy = 1) {
   if (value === null) return "—";
   const divisor = BigInt(dividedBy);
-  const nanos = (BigInt(value) + divisor / 2n) / divisor;
+  const amount = BigInt(value);
+  const magnitude = amount < 0n ? -amount : amount;
+  const nanos = (magnitude + divisor / 2n) / divisor;
   const whole = (nanos / 1_000_000_000n).toLocaleString("en-US");
   const fraction = (nanos % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/, "").padEnd(3, "0");
-  return `$${whole}.${fraction}`;
+  const sign = amount < 0n && nanos > 0n ? "-" : "";
+  return `${sign}$${whole}.${fraction}`;
 }

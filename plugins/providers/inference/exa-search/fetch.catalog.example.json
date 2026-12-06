@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "exa-reviewed-fetch",
+      "model": "reviewed-web-fetch",
+      "provider": "exa",
+      "adapter": "connector_queue",
+      "local_binding": "exa-fetch",
+      "upstream_model": "exa-contents",
+      "pricing": {
+        "kind": "inference",
+        "operation": "web_fetch",
+        "unit": "fetch_requests",
+        "usd_nanos_per_unit": 10000000,
+        "max_units": 1
+      },
+      "capabilities": [
+        { "kind": "web_fetch", "output": { "formats": ["json"] } }
+      ]
+    }
+  ]
+}

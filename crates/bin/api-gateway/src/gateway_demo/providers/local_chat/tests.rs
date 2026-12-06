@@ -118,14 +118,21 @@ impl Drop for Fixture {
 
 async fn call(client: &ChatClient, request_id: &str) -> SubmitOutcome {
     let input = ChatInput {
+        prompt_cache_key: None,
         messages: vec![serde_json::from_value(json!({"role": "user", "content": "test"})).unwrap()],
         max_tokens: 32,
+        reasoning_effort: None,
+        reasoning_budget: None,
         options: ChatOptions {
             temperature: Some(0.5),
             top_p: Some(0.9),
+            ..Default::default()
         },
         parameters: Default::default(),
         stream: false,
+        response_healing: false,
+        decision: None,
+        extraction: None,
     };
     client
         .submit_for_run(ChatCall {

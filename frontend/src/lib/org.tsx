@@ -171,6 +171,9 @@ function OrganizationScope({ children, userId, explicitScope = false, accountInQ
         params.set("account_id", accountId);
         params.delete("project_id");
         params.delete("request_id");
+        params.delete("decision_request");
+        params.delete("retrieval_request");
+        params.delete("extraction_request");
         params.delete("webhook_subscription_id");
         navigate({ search: params.toString() });
         return;

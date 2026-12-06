@@ -1,8 +1,10 @@
 import type { ProjectScope } from "@/lib/gateway";
+import type { ChatPresetConfig } from "@/surfaces/projects/chatPresets";
 import type { PromptMode, Quote } from "./api";
 
 export type ModelSubmission = Readonly<{ key: string; path: string; body: string; headers?: Record<string, string> }>;
 export type ImageEditSource = Readonly<{ sha256: string; base64: string }>;
+export type ChatProbabilityOptions = Readonly<{ logprobs: true; top_logprobs?: number }>;
 export type ModelSubmissionOptions = {
   clientRef: string;
   appRef: string;
@@ -10,6 +12,9 @@ export type ModelSubmissionOptions = {
   promptMode?: PromptMode;
   prompt: string;
   imageSource?: ImageEditSource;
+  chatPreset?: ChatPresetConfig;
+  chatOptions?: { temperature?: number; top_p?: number };
+  chatProbabilities?: ChatProbabilityOptions;
 };
 
 export function modelSubmissionStorageKey(actor: string, scope: ProjectScope) {
@@ -36,7 +41,7 @@ export function quoteExpired(expiresAt?: string, now = Date.now()) {
 export function prepareModelSubmission(
   scope: ProjectScope, quote: Pick<Quote, "id" | "input" | "funding">, options: ModelSubmissionOptions,
 ): ModelSubmission {
-  const { clientRef, appRef, subscription, promptMode, prompt, imageSource } = options;
+  const { clientRef, appRef, subscription, promptMode, prompt, imageSource, chatPreset, chatOptions, chatProbabilities } = options;
   if (quote.funding) {
     const { provider, binding, mode } = quote.funding;
     return {
@@ -69,7 +74,12 @@ export function prepareModelSubmission(
     body: JSON.stringify({
       ...scope, input: quote.input, quote_id: quote.id, client_ref: clientRef || null, app_ref: appRef || undefined,
       delivery: subscription ? { webhook_subscription_id: subscription } : undefined,
-      messages: promptMode === "chat" ? [{ role: "user", content: prompt }] : undefined,
+      messages: promptMode === "chat" ? [
+        ...(chatPreset?.system_message ? [{ role: "system", content: chatPreset.system_message }] : []),
+        { role: "user", content: prompt },
+      ] : undefined,
+      chat_options: promptMode === "chat" ? (chatPreset ? { temperature: chatPreset.temperature, top_p: chatPreset.top_p } : chatOptions) : undefined,
+      chat_parameters: promptMode === "chat" ? chatProbabilities : undefined,
       image_prompt: promptMode === "image" ? prompt : undefined,
       video_prompt: promptMode === "video" ? prompt : undefined,
       audio_prompt: promptMode === "audio" ? prompt : undefined,

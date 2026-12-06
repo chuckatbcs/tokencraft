@@ -339,6 +339,10 @@ mod tests {
             )]),
         };
         let quote = QuoteInput {
+            service_tier: Default::default(),
+            reasoning_effort: None,
+            reasoning_max_tokens: None,
+            coding_benchmark: None,
             data_requirements: None,
             operation: None,
             min_quality: None,

@@ -15,6 +15,9 @@ pub struct ClaimedQueuePoll {
     pub duration_seconds: Option<i16>,
     pub image_width: Option<i32>,
     pub image_height: Option<i32>,
+    pub image_background: Option<String>,
+    pub image_format: Option<String>,
+    pub image_animation: Option<serde_json::Value>,
     pub workload: Option<serde_json::Value>,
     pub applied_aspect_ratio: Option<String>,
     pub lease: DateTime<Utc>,
@@ -113,6 +116,9 @@ pub async fn claim_queue_poll(
                      (r.quote #>> '{input,workload,duration_seconds}')::smallint AS duration_seconds,
                      (r.quote #>> '{candidates,0,output_size,width}')::integer AS image_width,
                      (r.quote #>> '{candidates,0,output_size,height}')::integer AS image_height,
+                     r.quote #>> '{candidates,0,applied_output,background}' AS "image_background?",
+                     r.quote #>> '{candidates,0,applied_output,format}' AS "image_format?",
+                     r.quote #> '{candidates,0,applied_output,animation}' AS "image_animation?",
                      p.lease_until AS "lease!",
                      r.quote #> '{input,workload}' AS "workload?",
                      r.quote #>> '{candidates,0,applied_aspect_ratio}' AS "applied_aspect_ratio?",
@@ -151,13 +157,16 @@ pub async fn acknowledge_queue(
 ) -> sqlx::Result<()> {
     sqlx::query!(
         "WITH locked AS (
-             SELECT id FROM gateway_requests WHERE id = $1 AND adapter = $4
+             SELECT id, quote #>> '{input,workload,operation}' = 'chat_batch' AS provider_batch
+             FROM gateway_requests WHERE id = $1 AND adapter = $4
                AND num_nonnulls(succeeded_at, failed_at, uncertain_at, canceled_at) = 0
              FOR UPDATE
          ), acknowledged AS (
              UPDATE gateway_provider_runs p SET upstream_handle = $3, accepted_at = clock_timestamp(),
                  request_payload = NULL, lease_until = NULL,
-                 poll_after = clock_timestamp(), poll_deadline = clock_timestamp() + interval '15 minutes',
+                 poll_after = clock_timestamp(),
+                 poll_deadline = clock_timestamp() + CASE WHEN locked.provider_batch
+                    THEN interval '25 hours' ELSE interval '15 minutes' END,
                  poll_retry_after = NULL,
                  queue_state = 'in_queue'
              FROM locked WHERE p.request_id = locked.id AND p.lease_until = $2
@@ -251,7 +260,8 @@ pub async fn defer_queue_poll(
     // Keep the full supplier delay so a later operator recheck can honor it.
     sqlx::query!(
         "WITH locked AS (
-             SELECT id, uncertain_at FROM gateway_requests WHERE id = $1 AND adapter = $4
+             SELECT id, uncertain_at, quote #>> '{input,workload,operation}' = 'chat_batch' AS provider_batch
+             FROM gateway_requests WHERE id = $1 AND adapter = $4
                AND num_nonnulls(succeeded_at, failed_at, canceled_at) = 0
              FOR UPDATE
          )
@@ -260,6 +270,7 @@ pub async fn defer_queue_poll(
                  CASE WHEN p.result_observed_at IS NOT NULL THEN
                      clock_timestamp() + make_interval(secs =>
                          least(30, 2 << p.publication_retry_step) * (0.9 + 0.1 * random()))
+                      WHEN locked.provider_batch THEN clock_timestamp() + interval '30 seconds'
                       WHEN $3::text IS NULL THEN clock_timestamp() + interval '2 seconds'
                       ELSE clock_timestamp() + interval '1 second' END,
                  statement_timestamp() + $5::integer * interval '1 millisecond'

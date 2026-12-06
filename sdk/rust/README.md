@@ -49,9 +49,26 @@ Set `QuoteOptions::data_requirements` to limit provider processing regions or up
 
 Use `get(id)` and `events(id)` to inspect the request, `result(id)` for a stored chat result, and `list` and `usage` for client filters and cursor pagination. The usage report preserves aggregated nano-USD amounts as decimal strings.
 
+Use `generation_metadata(id, client_ref)` for a compact, scoped view of the route decision, timing, tokens, and cost evidence. Set `session_id` on a concrete model or `auto`, `auto-code`, or `zero-rated` to prefer a recent successful route. `GenerationSessionAffinity::AppliedModel` identifies reuse of the previous concrete model through a different offer. Set `provider.sort` to `latency`, `throughput`, or `balanced` to request performance-based selection.
+
+Set `provider.performance_targets` to prefer a measured first-output p90 cap or throughput p10 floor. For buffered JSON object or schema output, send `response_healing: true` in the compatible chat request and read `result.receipt.response_healing` for its disposition.
+
+Set `service_tier` in a compatible chat request and read `result.completion.service_tier` for the selected tier. For native quotes, call `client.quote_with_service_tier(&input, ServiceTier::Flex, QuoteOptions::default()).await?` and submit the returned quote as usual. [Service tiers](../../docs/api-schema.md#select-a-service-tier)
+
 For a quote that selects an image offer, set `SubmitOptions::image_prompt` and call `image_result(id)` after success. When an image includes `artifact`, pass the saved reference to `download_artifact` with `ArtifactLocation::Warm` to verify the downloaded bytes. The trace's `upstream.accepted_at` and `upstream.queue_state` show acknowledgment and queue progress. [Example connector walkthrough](../../docs/setup.md)
 
 The audio, video, and mesh verification examples require `TOKENCRAFT_MODEL` to name a compatible model in the deployment’s catalog. Set `TOKENCRAFT_API_KEY` to a scoped project key and `TOKENCRAFT_BASE_URL` to your gateway when it differs from `http://localhost:4000`.
+
+### Verify the current API key
+
+```rust
+let key = client.current_key().await?;
+println!("{} {:?}", key.label, key.scopes);
+```
+
+The gateway returns monthly usage for the exact credential when that key can read usage. A configured `budget` includes its cap, period, and next UTC reset. With `usage:read`, reserved and remaining amounts are exact decimal nano-USD strings.
+
+For a configured OIDC binding, create `TokenCraftClient::new(base_url, None)?` and call `exchange_workload_identity(binding, subject_token).await?`. Pass the returned `access_token` to the inference client as its API key. Renew it using a fresh assertion from the identity provider before `expires_at`. [Workload identity](../../docs/api-contracts.md#exchange-an-oidc-workload-assertion)
 
 ### Filter and page through Usage
 
@@ -81,6 +98,12 @@ if let Some(cursor) = first.next_after.as_deref() {
 
 Reuse the same filters and pass the cursor unchanged. Each page's totals cover
 the entire filtered window. [Usage API](../../docs/api-schema.md#page-a-usage-report)
+
+Use `client.usage_grouped(filters, UsageGrouping::Provider)` to add a second,
+distinct dimension. The report identifies `secondary_group_by` and each row
+contains its `secondary_key`, with `None` for an unattributed group.
+For the complete filtered CSV, omit `after` and `limit` and call
+`client.usage_csv(filters, Some(UsageGrouping::Provider)).await?`.
 
 Usage reads make one attempt by default. Set `with_usage_max_attempts(3)?` on the client to
 retry HTTP 429 or 503 responses with a valid `Retry-After` header. Each retry
@@ -113,6 +136,30 @@ if let Some(row) = page.requests.first() {
 
 A historical request can have a stable key reference with no recorded
 credential ID. [Key attribution](../../docs/api-schema.md#report-by-api-key-and-client)
+
+### Find models and inspect project offers
+
+Use `models_filtered` to match model aliases, modalities, an operation, required features, or a provider. Selected inputs and features must belong to the same offer capability. Any of the selected outputs can match. `models_public_filtered` uses public discovery even when the client has a key.
+
+```rust
+use tokencraft_sdk::{ModelFilters, ModelInputModality, ModelOutputModality, OperationKind};
+
+let catalog = client.models_filtered(&ModelFilters {
+    input_modalities: &[ModelInputModality::Text],
+    output_modalities: &[ModelOutputModality::Image],
+    operation: Some(OperationKind::TextToImage),
+    ..Default::default()
+}).await?;
+if let Some(model) = catalog.models.first() {
+    let offers = client.model_offers(&model.id).await?;
+}
+```
+
+`model_offers` requires a key with `requests:submit` and returns configured prices, capabilities, and any recorded rate validity. Use a scoped quote to check availability and estimate the cost of a particular workload.
+
+Pass `ModelDataFilters { region: Some("eu-west-1"), zdr: Some(true), ..Default::default() }` to `compatible_models_with_data_filters` or `models_scoped_with_data_filters` along with the other discovery options. Call `models_public_with_data_filters` for public discovery. Use `Some(false)` to require a declared positive retention bound. [Catalog data filters](../../docs/api-schema.md#discover-offers-by-declared-data-handling)
+
+To filter by model author or family, pass `ModelMetadataFilters { model_authors: &["studio-labs"], arch: Some("studio-text") }` to `compatible_models_with_model_metadata`, `models_scoped_with_model_metadata`, or `models_public_with_model_metadata`. Keep the offer data filters alongside the reviewed metadata filter. [Model metadata filters](../../docs/api-schema.md#discover-models-by-author-and-family)
 
 ### Chain generation with existing assets
 
@@ -168,6 +215,8 @@ Use `InferenceOutput::Structured` to read the transcript, embedding vectors,
 or reranking scores. A submission uses one attempt by default. Reuse the
 same key and operation to recover an interrupted admission.
 
+Call `analytics_metadata` to discover supported report settings and `query_analytics` with an `AnalyticsReportSpec` to run a saved or custom Usage query. The project key needs `usage:read`. [Analytics API walkthrough](../../docs/api-schema.md#save-and-query-usage-reports)
+
 ## Reopen a request from a second process
 
 Set `TOKENCRAFT_API_KEY` to a project key with `requests:submit` and `requests:read`. Set `TOKENCRAFT_BASE_URL` to your local fixture gateway if it differs from `http://localhost:4000`.
@@ -206,6 +255,25 @@ Supply `WorkflowInput::WorkflowOutput { run_id, output }` for a media input to r
 
 Save the invocation inputs and job key to replay admission after an interruption. Once you have the run ID, use `get` or `wait` to reopen it. Pass `reuse_run_id` for a new invocation that can reuse eligible steps from a prior run. A polling timeout stops the local wait. Call `cancel` with a key that has `runs:cancel` to stop further admission. The download method builds a scoped gateway route from the run ID and output name and verifies the SHA-256 returned with the bytes. [Workflow permissions and lifecycle](../../docs/workflows.md#build-and-invoke)
 
+`wait` also returns on `WorkflowRunStatus::AwaitingReview`. Inspect `reviews` for the pending step and deadline. A project administrator records the decision in Workflows → Runs. Call `wait` again after they decide. [Workflow review](../../docs/workflows.md#pause-for-human-review)
+
+## Verify budget alerts
+
+```rust
+use tokencraft_sdk::{verify_budget_webhook, WebhookOptions};
+
+let alert = verify_budget_webhook(&headers, &raw_body, &[&signing_secret], WebhookOptions::default())?;
+println!("{} {}% {}", alert.id, alert.data.threshold_percent, alert.data.reserved_usd_nanos);
+```
+
+Pass the exact received bytes and use the signed delivery ID to tolerate retries. [Budget webhook setup](../../docs/api-contracts.md#manage-project-webhooks)
+
+## Verify synthetic delivery tests
+
+Call `verify_webhook_test(&headers, &raw_body, &[&signing_secret], WebhookOptions::default())` for a `webhook.test` event on an event, budget, or catalog receiver. Use `verify_otlp_test` with the same arguments on an OTLP destination to verify the signed synthetic span. Acknowledge validated tests without applying business actions. Both verifiers expose the signed delivery `id` for deduplication. [Send a test](../../docs/api-contracts.md#verify-a-delivery-destination)
+
+Use `verify_catalog_webhook` with the same arguments for `catalog.release`. The verified payload provides the project, publication channel and sequence, new model IDs, and current alias targets. Track the event ID for deduplication and the release sequence for ordering. [Catalog release subscriptions](../../docs/api-schema.md#send-catalog-release-webhooks)
+
 ## Verify a terminal webhook
 
 Give `verify_webhook` the actual HTTP header map and original body bytes. The verifier accepts the current key or overlapping keys during rotation. It verifies the HMAC, replay window, and event envelope. Deduplicate the verified event ID in durable storage before applying downstream side effects.
@@ -225,6 +293,12 @@ For [workflow terminal events](../../docs/workflows.md#receive-terminal-events),
 
 ## Inspect a request
 
+Use `request_histogram(AttributedRequestFilters)` to count matching requests by UTC day and current status under the key's project and client scope. Omit the list cursor and supply both dates to choose a window. Call `catalog_releases(before, limit)` for public model additions, retirements, and alias promotions, using `next_before` to read earlier releases. The optional `rss_path` identifies the public subscription feed. Call `project_provider_directory()` with an inference key to inspect the region and retention declarations for offers visible in that key's scope.
+
+Call `model_retirements()` for scheduled cutoffs and visible replacement recommendations. A client created without a key reads the public schedule. [Model retirement schedules](../../docs/api-schema.md#read-model-retirement-schedules)
+
+Use `model_retirement_impact(model, ModelRetirementImpactRange::Week, client_ref)` with a project key for recent exact-model activity. This read requires catalog visibility and request-read access.
+
 After submission, retain the request ID. Use a key with `requests:read`.
 
 ```rust
@@ -234,6 +308,88 @@ let otlp_json = serde_json::to_string(&client.trace_otlp(request_id).await?)?;
 ```
 
 The catalog's custom provider IDs are available through `Provider::as_str()`. Use `Provider::Custom` when passing a custom provider to a quote. See the [diagnostics endpoints](../../docs/request-diagnostics.md).
+
+For a registered inference app, build the browser consent URL with `inference_app_authorization_url(InferenceAppAuthorization)`. Use an S256 challenge and an unpredictable state. Confirm the state and issuer from the form callback before passing the code and original verifier to `exchange_inference_app_code(InferenceAppExchange)`.
+
+## Read a project chat preset
+
+Read presets with an unbound project key that has `requests:read`. Use a pinned alias for compatible chat calls that send an `Idempotency-Key`.
+
+```rust,ignore
+let preset = client.chat_preset(project_id, "review-bot", Some(2)).await?;
+let model = preset.pinned_alias()?;
+```
+
+Use `chat_presets` to list available presets and `chat_preset_versions` to inspect their revisions.
+
+## Send compatible buffered chat and inspect its receipt
+
+```rust
+use serde_json::json;
+use tokencraft_sdk::CompatibleChatOptions;
+
+let result = client.chat_completion(&json!({
+    "model": "my-chat-model",
+    "messages": [{ "role": "user", "content": "Summarize the release in one line." }]
+}), CompatibleChatOptions { cache_response: true, ..Default::default() }).await?;
+println!("{} {} {:?}", result.completion.model, result.receipt.request_id, result.receipt.cache_status);
+```
+
+The SDK accepts the compatible JSON request and reports the actual model, native request ID, and cache outcome. Provide a stable `idempotency_key` for explicit replay. Exact response caching is available on eligible buffered text requests without an explicit key or trace context.
+
+Call `response_cache_activity(ResponseCacheActivityOptions::default())` to read recorded exact-response hits and coalesced replies attributed to the calling credential. `coverage` and `totals` are absent for a date range outside measurement. [Exact response caching](../../docs/api-schema.md#reuse-an-exact-chat-response)
+
+Set `"context_compression": true` for one model to let TokenCraft drop complete older text turns when a declared offer context window blocks admission. Read the count from `result.receipt.context_messages_dropped`. [Context compression](../../docs/api-schema.md#fit-a-conversation-within-an-offers-context-window)
+
+Pass `ZERO_RATED_CHAT_MODEL` as `model` to select among operator-reviewed offers with zero catalog token rates. Read the scoped receipt for the concrete model and any supplier-reported charges. [Zero-rated chat](../../docs/api-schema.md#route-chat-with-zero-catalog-rates)
+
+## Queue a batch of chat requests
+
+```rust
+use serde_json::json;
+use tokencraft_sdk::{ChatBatchInput, ChatBatchOptions};
+
+let rows = [ChatBatchInput {
+    custom_id: "review-42".into(),
+    body: json!({"model":"my-chat-model", "messages":[{"role":"user", "content":"Summarize this release."}]}),
+}];
+let batch = client.create_chat_batch(&rows, "reviews-20261206", ChatBatchOptions::default()).await?;
+let status = client.chat_batch(&batch.summary.id, None).await?;
+println!("{:?}", status.summary.progress);
+```
+
+Recover interrupted admission with the original rows and key. Read a successful row through `client.result()` with its native request ID. When using a client reference, pass it to subsequent reads and cancellations.
+
+## Embed and rerank text
+
+```rust
+use tokencraft_sdk::{CompatibleInferenceOptions, EmbeddingInput, EmbeddingRequest, RerankDocument, RerankInput};
+
+let documents = ["Upload a file.", "Rotate a project API key."];
+let vectors = client.embeddings(&EmbeddingRequest {
+    model: "catalog-embeddings".into(),
+    input: EmbeddingInput::Texts(documents.iter().map(|text| (*text).into()).collect()),
+    dimensions: None, encoding_format: None, provider: None,
+}, CompatibleInferenceOptions { idempotency_key: Some("docs-embeddings-v1"), ..Default::default() }).await?;
+let ranked = client.rerank(&RerankInput {
+    model: "catalog-reranker".into(), query: "How do I replace a key?".into(),
+    documents: documents.iter().map(|text| RerankDocument::Text((*text).into())).collect(),
+    top_n: Some(1), provider: None,
+}, CompatibleInferenceOptions { idempotency_key: Some("docs-rerank-v1"), ..Default::default() }).await?;
+println!("{} {:?}", vectors.receipt.request_id, ranked.ranking.results);
+```
+
+Use configured catalog model IDs and a key that can submit and read requests. On `inference_pending`, recover the original request by polling its native receipt or replaying the same intent and idempotency key. [Embedding and reranking contract](../../docs/api-schema.md#embed-text)
+
+## Generate and edit images
+
+Use `image_models` and `image_endpoints` to find the project's image models, supported settings, and configured rates. Call `preview_image` with an `ImageGenerationInput` for a signed quote, then pass its ID and an idempotency key to `submit_image`. Read the receipt with `image` and use `download_artifact` with the output’s artifact reference to verify its bytes. See the [Image API walkthrough](../../docs/api-schema.md#generate-and-edit-images).
+
+Use `video_models` and `video_endpoints` to discover project-scoped video settings. Call `preview_video` with a `VideoGenerationInput` for a signed estimate or queue the request directly with `submit_video_generation` and an idempotency key. Use `list_videos` for scoped history, poll a receipt with `video`, and use `download_video` to verify the resulting MP4 bytes. See the [Video API walkthrough](../../docs/api-schema.md#generate-and-download-video).
+
+Pass a Responses JSON object and `BackgroundResponseOptions::new(idempotency_key)` to `submit_background_response`. Poll with `background_response` for typed status and retained output, or call `cancel_background_response` before paid submission. See the [Responses API walkthrough](../../docs/api-schema.md#run-responses-in-the-background).
+
+Attach `metadata` to a compatible Chat or Responses JSON object. Use `request_metadata` with the native receipt ID and any explicit client selector to read its retained labels. [Request metadata and expiry](../../docs/api-schema.md#attach-private-request-labels)
 
 ## Read retained history
 

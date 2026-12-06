@@ -11,8 +11,9 @@ pub async fn lock_gateway_key(
   key: &ApiKeyId,
 ) -> sqlx::Result<bool> {
   let expires_at = sqlx::query_scalar!(
-    r#"SELECT k.expires_at FROM api_keys k
+    r#"SELECT k.expires_at FROM api_keys k JOIN accounts a ON a.id = k.account_id
        WHERE k.id = $1 AND k.account_id = $2 AND k.revoked_at IS NULL
+         AND public.gateway_key_lifetime_permits(a.gateway_key_lifetime_days, k.created_at, k.expires_at)
          AND EXISTS (SELECT 1 FROM gateway_projects p WHERE p.account_id = k.account_id
                      AND p.id = $3 AND p.is_default)
        FOR SHARE OF k"#,

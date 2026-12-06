@@ -38,7 +38,8 @@ INFERENCE = "plugins/providers/inference"
 PLUGIN_COMMON = ("LICENSE", "README.md", "bindings.example.json", "catalog.example.json",
                  "index.mjs", "package.json", "service-auth.mjs", "service-auth.test.mjs")
 PLUGIN_FILES = {
-    "fal": ("chat.mjs", "chat.test.mjs", "fal-webhooks.mjs", "models.mjs", "provider.mjs", "provider.test.mjs", "queue.mjs",
+    "fal": ("chat.mjs", "chat.test.mjs", "fal-webhooks.mjs", "models.mjs", "provider.mjs", "provider.test.mjs", "queue.mjs", "recraft-vector.catalog.example.json",
+            "wan-seed.bindings.example.json", "wan-seed.catalog.example.json",
             "tenant-keys.mjs", "tenant-keys.test.mjs"),
     "kinovi": ("provider.mjs", "provider.test.mjs", "queue.mjs", "tenant-keys.mjs", "tenant-keys.test.mjs"),
     "openrouter": ("proxy.mjs", "proxy.test.mjs"),
@@ -79,6 +80,22 @@ SUPPORT_FILES = (
     "deploy/haproxy/organization-router.cfg",
     "deploy/autoscaling/collect.py", "deploy/autoscaling/controller.py", "deploy/autoscaling/signals.sql",
     "plugins/providers/README.md", f"{INFERENCE}/README.md", f"{INFERENCE}/artifact-links.mjs", f"{INFERENCE}/queue-state.mjs",
+    *(f"{INFERENCE}/exa-search/{name}" for name in (
+        "LICENSE", "README.md", "bindings.example.json", "catalog.example.json",
+        "fetch.bindings.example.json", "fetch.catalog.example.json",
+        "index.mjs", "package.json", "provider.mjs", "provider.test.mjs",
+    )),
+    *(f"{INFERENCE}/openai-batch/{name}" for name in (
+        "LICENSE", "README.md", "bindings.example.json", "catalog.example.json",
+        "index.mjs", "package.json", "provider.mjs", "provider.test.mjs",
+    )),
+    *(f"{INFERENCE}/openai-images/{name}" for name in (
+        "LICENSE", "README.md", "bindings.example.json", "catalog.example.json",
+        "compressed.bindings.example.json", "compressed.catalog.example.json",
+        "edit.bindings.example.json", "edit.catalog.example.json",
+        "gif.bindings.example.json", "gif.catalog.example.json",
+        "index.mjs", "package.json", "provider.mjs", "provider.test.mjs",
+    )),
     "plugins/providers/compute/README.md",
     "plugins/providers/payment/README.md",
     "plugins/providers/compute/examples/two-target-chat/catalog.json",

@@ -1,7 +1,7 @@
 import type { OperationCapability, OperationKind, OutputOptions } from "@/lib/operation";
 import type { ModelCatalog } from "@/surfaces/comparison/api";
 
-export const outputFields = ["format", "quality", "dimensions", "style"] as const;
+export const outputFields = ["format", "quality", "dimensions", "style", "background"] as const;
 export type OutputField = typeof outputFields[number];
 type OutputValues = Record<OutputField, string>;
 type Profile = Record<OutputField, readonly string[]>;
@@ -14,6 +14,7 @@ export function outputValues(options?: OutputOptions): OutputValues {
     quality: options?.quality ?? "",
     dimensions: options?.dimensions ? `${options.dimensions.width}x${options.dimensions.height}` : "",
     style: options?.style ?? "",
+    background: options?.background ?? "",
   };
 }
 
@@ -38,6 +39,7 @@ export function outputProfile({ output }: OperationCapability): Profile | undefi
     quality: output.qualities ?? [],
     dimensions: (output.dimensions ?? []).map(({ width, height }) => `${width}x${height}`),
     style: output.styles ?? [],
+    background: output.backgrounds ?? [],
   };
   if (Object.values(profile).some((choices) => choices.length > 0)) return profile;
 }
@@ -50,28 +52,30 @@ export function outputFieldChoices(profiles: readonly Profile[], selected: Outpu
 
 export function readOutputOptions(data: FormData, kind: OperationKind): OutputOptions | undefined {
   const field = (name: OutputField) => String(data.get(outputFieldName(kind, name)) ?? "");
-  return outputOptions({ format: field("format"), quality: field("quality"), dimensions: field("dimensions"), style: field("style") });
+  return outputOptions({ format: field("format"), quality: field("quality"), dimensions: field("dimensions"),
+    style: field("style"), background: field("background") });
 }
 
-export function outputOptions({ format, quality, dimensions, style }: OutputValues): OutputOptions | undefined {
-  if (format || quality || dimensions || style) {
+export function outputOptions({ format, quality, dimensions, style, background }: OutputValues): OutputOptions | undefined {
+  if (format || quality || dimensions || style || background) {
     const [width, height] = dimensions.split("x").map(Number);
     return {
       ...(format && { format: format as OutputOptions["format"] }),
       ...(quality && { quality: quality as OutputOptions["quality"] }),
       ...(dimensions && { dimensions: { width, height } }),
       ...(style && { style }),
+      ...((background === "transparent" || background === "opaque") && { background }),
     };
   }
 }
 
 export const outputFieldLabels: Record<OutputField, string> = {
-  format: "Format", quality: "Quality", dimensions: "Dimensions (px)", style: "Style identifier",
+  format: "Format", quality: "Quality", dimensions: "Dimensions (px)", style: "Style identifier", background: "Background",
 };
 
 export function outputOptionLabel(field: OutputField, value: string) {
   if (field === "format") return value.toUpperCase();
   if (field === "dimensions") return value.replace("x", " × ");
-  if (field === "quality") return value.charAt(0).toUpperCase() + value.slice(1);
+  if (field === "quality" || field === "background") return value.charAt(0).toUpperCase() + value.slice(1);
   return value;
 }

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "openai_gpt_image_gif_example",
+      "model": "openai-image-animation",
+      "provider": "openai",
+      "adapter": "connector_queue",
+      "local_binding": "openai-images-animation",
+      "upstream_model": "gpt-image-2.6-sunburst",
+      "pricing": { "kind": "image", "usd_nanos_per_image": 500000000, "aspect_ratios": ["1:1"] },
+      "capabilities": [
+        {
+          "kind": "text_to_image",
+          "output": {
+            "formats": ["gif"],
+            "dimensions": [{ "width": 1024, "height": 1024 }],
+            "qualities": ["low", "standard", "high"],
+            "animation": { "max_frame_count": 9, "max_frame_duration_ms": 1000 }
+          },
+          "max_output_count": 1
+        }
+      ]
+    }
+  ]
+}

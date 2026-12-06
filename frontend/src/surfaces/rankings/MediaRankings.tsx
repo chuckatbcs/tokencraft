@@ -58,7 +58,7 @@ export default function MediaRankings() {
         <div>
           <h1 className="font-display text-4xl font-extrabold tracking-tight">{m.label} rankings</h1>
           <p className="mt-2 text-muted">
-            {compact(m.monthlyVolume)} {m.unit} this month across {leaderboard(key).length} ranked models.
+            Example data · {compact(m.monthlyVolume)} {m.unit} this month across {leaderboard(key).length} ranked models.
           </p>
         </div>
         <PeriodSwitch period={period} onChange={setPeriod} />

@@ -13,7 +13,7 @@ function label(status: string) {
 
 export function RunTimeline({ scope, run, graph }: { scope: ProjectScope; run: Run; graph: Graph }) {
   const steps = run.execution?.nodes.map((node) => ({
-    id: node.id, title: node.title, status: node.status, request: node.request,
+    id: node.id, title: node.title, kind: node.kind, status: node.status, request: node.request,
     requestStatus: node.request_status, provider: node.provider, conditionResult: node.condition_result,
   })) ?? [
     ...(run.skipped_steps ?? []).map((id) => ({
@@ -51,7 +51,9 @@ export function RunTimeline({ scope, run, graph }: { scope: ProjectScope; run: R
         </small>}
       </div>
       <span>{"conditionResult" in step && typeof step.conditionResult === "boolean"
-        ? (step.conditionResult ? "True branch" : "False branch") : label(step.status)}</span>
+        ? ("kind" in step && step.kind === "approval"
+          ? (step.conditionResult ? "Approved" : "Declined")
+          : (step.conditionResult ? "True branch" : "False branch")) : label(step.status)}</span>
     </li>)}</ol>}
   </>;
 }

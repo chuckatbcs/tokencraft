@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::catalog::Pricing;
+use super::catalog::{Pricing, valid_identifier};
 use crate::error::{ApiError, ApiResult};
 
 pub(super) const MAX_IMAGE_COUNT: u8 = 8;
@@ -22,6 +22,9 @@ pub(crate) enum OperationKind {
     Transcription,
     Embeddings,
     Rerank,
+    WebSearch,
+    WebFetch,
+    ChatBatch,
 }
 
 impl OperationKind {
@@ -90,6 +93,21 @@ pub(crate) enum Feature {
     TextOutput,
     ImageOutput,
     AudioOutput,
+    /// The reviewed chat binding accepts an upstream prompt_cache_key.
+    PromptCacheKey,
+    FrequencyPenalty,
+    PresencePenalty,
+    Seed,
+    Logprobs,
+    TopLogprobs,
+    /// A reviewed transcription binding returns real segment time ranges.
+    TranscriptionSegmentTimestamps,
+    /// A reviewed transcription binding returns real word time ranges.
+    TranscriptionWordTimestamps,
+    /// The queue binding exposes verified-progress PNG frames while creating a text-to-image result.
+    ImagePreviews,
+    /// A reviewed reranker accepts scoped PNG or JPEG documents.
+    RerankImages,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
@@ -97,13 +115,25 @@ pub(crate) enum Feature {
 pub(crate) enum OutputFormat {
     Json,
     Png,
+    Svg,
     Jpeg,
     Webp,
+    Gif,
     Mp4,
     Webm,
     Wav,
     Mp3,
     Glb,
+}
+
+impl OutputFormat {
+    pub(super) fn compressed(self) -> bool {
+        matches!(self, Self::Jpeg | Self::Webp)
+    }
+
+    fn supports_background(self, background: ImageBackground) -> bool {
+        matches!(self, Self::Png | Self::Webp) || (self == Self::Jpeg && background == ImageBackground::Opaque)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
@@ -115,10 +145,55 @@ pub(crate) enum OutputQuality {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ImageBackground {
+    Transparent,
+    Opaque,
+}
+
+impl ImageBackground {
+    pub(super) fn recorded(value: &str) -> Option<Self> {
+        match value {
+            "transparent" => Some(Self::Transparent),
+            "opaque" => Some(Self::Opaque),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Dimensions {
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Animation {
+    #[schema(minimum = 2, maximum = 16)]
+    pub frame_count: u8,
+    #[schema(minimum = 20, maximum = 2000, multiple_of = 10)]
+    pub frame_duration_ms: u16,
+}
+
+impl Animation {
+    pub(super) fn within(self, size: Dimensions) -> bool {
+        (2..=16).contains(&self.frame_count) && (20..=2000).contains(&self.frame_duration_ms)
+            && self.frame_duration_ms % 10 == 0
+            && (16..=2048).contains(&size.width) && (16..=2048).contains(&size.height)
+            && size.width % 16 == 0 && size.height % 16 == 0
+            && size.width * size.height * u32::from(self.frame_count) <= 16 * 1024 * 1024
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AnimationLimits {
+    #[schema(minimum = 2, maximum = 16)]
+    pub max_frame_count: u8,
+    #[schema(minimum = 20, maximum = 2000, multiple_of = 10)]
+    pub max_frame_duration_ms: u16,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
@@ -132,17 +207,34 @@ pub(crate) struct OutputOptions {
     pub dimensions: Option<Dimensions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<ImageBackground>,
+    /// Supplier compression from 0 through 100 for explicit JPEG or WebP output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(maximum = 100)]
+    pub output_compression: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animation: Option<Animation>,
+    /// Explicit random seed for a reviewed text-to-video offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
 }
 
 impl OutputOptions {
     pub(crate) fn is_empty(&self) -> bool {
         self.format.is_none() && self.quality.is_none() && self.dimensions.is_none() && self.style.is_none()
+            && self.background.is_none() && self.output_compression.is_none() && self.animation.is_none()
+            && self.seed.is_none()
     }
 
     pub(super) fn inherit(&mut self, defaults: &Self) {
         self.format = self.format.or(defaults.format);
         self.quality = self.quality.or(defaults.quality);
         self.dimensions = self.dimensions.or(defaults.dimensions);
+        self.background = self.background.or(defaults.background);
+        if self.format == defaults.format {
+            self.output_compression = self.output_compression.or(defaults.output_compression);
+        }
         if self.style.is_none() {
             self.style.clone_from(&defaults.style);
         }
@@ -153,6 +245,43 @@ impl OutputOptions {
             || self.style.as_deref().is_some_and(|style| !valid_style(style))
         {
             return Err(ApiError::BadRequest("invalid output dimensions or style".into()));
+        }
+        if self.background.is_some_and(|background|
+            self.format.is_some_and(|format| !format.supports_background(background)))
+        {
+            return Err(ApiError::BadRequest("the requested format cannot deliver this background".into()));
+        }
+        if self.output_compression.is_some_and(|compression| compression > 100
+            || !self.format.is_some_and(OutputFormat::compressed))
+        {
+            return Err(ApiError::BadRequest("output_compression requires explicit JPEG or WebP output and a value from 0 to 100".into()));
+        }
+        if self.format == Some(OutputFormat::Gif) || self.animation.is_some() {
+            if self.format != Some(OutputFormat::Gif) || self.style.is_some()
+                || !self.animation.zip(self.dimensions).is_some_and(|(animation, size)| animation.within(size))
+            {
+                return Err(ApiError::BadRequest("GIF requires explicit dimensions, 2–16 frames, and a delay of 20–2000 ms in 10 ms steps within the animation pixel limit".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_for(&self, kind: OperationKind) -> ApiResult<()> {
+        self.validate()?;
+        if self.background.is_some() && !matches!(kind, OperationKind::TextToImage | OperationKind::ImageEdit) {
+            return Err(ApiError::BadRequest("output.background requires an image operation".into()));
+        }
+        if self.format == Some(OutputFormat::Svg) && kind != OperationKind::TextToImage {
+            return Err(ApiError::BadRequest("SVG output requires text-to-image".into()));
+        }
+        if self.format.is_some_and(OutputFormat::compressed) && kind != OperationKind::TextToImage {
+            return Err(ApiError::BadRequest("JPEG and WebP output require text-to-image".into()));
+        }
+        if self.format == Some(OutputFormat::Gif) && kind != OperationKind::TextToImage {
+            return Err(ApiError::BadRequest("GIF output requires text-to-image".into()));
+        }
+        if self.seed.is_some() && kind != OperationKind::TextToVideo {
+            return Err(ApiError::BadRequest("output.seed requires a reviewed text-to-video offer".into()));
         }
         Ok(())
     }
@@ -180,14 +309,37 @@ pub(crate) struct OutputConstraint {
     pub dimensions: Vec<Dimensions>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub styles: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(max_items = 2)]
+    pub backgrounds: Vec<ImageBackground>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(max_items = 2)]
+    pub compression_formats: Vec<OutputFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animation: Option<AnimationLimits>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub seed: bool,
 }
 
 impl OutputConstraint {
-    fn supports(&self, output: &OutputOptions) -> bool {
+    pub(super) fn supports(&self, output: &OutputOptions) -> bool {
         output.format.is_none_or(|format| self.formats.contains(&format))
             && output.quality.is_none_or(|quality| self.qualities.contains(&quality))
             && output.dimensions.is_none_or(|dimensions| self.dimensions.contains(&dimensions))
             && output.style.as_ref().is_none_or(|style| self.styles.contains(style))
+            && output.output_compression.is_none_or(|compression| compression <= 100
+                && output.format.is_some_and(|format| self.compression_formats.contains(&format)))
+            && output.animation.is_none_or(|animation| self.animation.is_some_and(|limits| {
+                output.dimensions.is_some_and(|size| animation.within(size))
+                    && animation.frame_count <= limits.max_frame_count
+                    && animation.frame_duration_ms <= limits.max_frame_duration_ms
+            }))
+            && (output.seed.is_none() || self.seed)
+            && output.background.is_none_or(|background| {
+                let format = output.format.unwrap_or(OutputFormat::Png);
+                self.formats.contains(&format) && format.supports_background(background)
+                    && self.backgrounds.contains(&background)
+            })
     }
 }
 
@@ -205,6 +357,14 @@ pub(crate) struct OperationCapability {
     pub max_output_count: Option<u8>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub features: BTreeSet<Feature>,
+    /// Reviewed voice IDs. When declared, speech accepts only these exact values.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(min_items = 1, max_items = 32)]
+    pub speech_voices: Option<Vec<String>>,
+    /// Operator-documented transcription language hints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(min_items = 1, max_items = 32)]
+    pub transcription_language_hints: Option<Vec<String>>,
 }
 
 impl OperationCapability {
@@ -223,6 +383,8 @@ impl OperationCapability {
             inputs: BTreeMap::new(),
             output: OutputConstraint { formats: vec![format], ..Default::default() },
             max_output_count: None,
+            speech_voices: None,
+            transcription_language_hints: None,
             features: if matches!(pricing, Pricing::Text { .. }) {
                 BTreeSet::from([Feature::TextOutput])
             } else {
@@ -252,6 +414,21 @@ impl OperationCapability {
         // Only the image and video dispatch payloads carry these controls.
         let supports_output_controls = matches!(pricing, Pricing::Image { .. } | Pricing::Video { .. });
         self.kind.accepts_pricing(pricing)
+            && (!self.features.contains(&Feature::RerankImages) || (self.kind == OperationKind::Rerank
+                && self.inputs.len() == 1 && self.inputs.get(&InputKind::ReferenceImage)
+                    .is_some_and(super::rerank::documents::supported_limits)
+                && output.formats.contains(&OutputFormat::Json)))
+            && (!self.features.contains(&Feature::ImagePreviews)
+                || (self.kind == OperationKind::TextToImage && self.inputs.is_empty()
+                    && output.formats.contains(&OutputFormat::Png)))
+            && self.speech_voices.as_ref().is_none_or(|voices| {
+                self.kind == OperationKind::SpeechSynthesis && output.formats.contains(&OutputFormat::Wav)
+                    && valid_audio_labels(voices, 64)
+            })
+            && self.transcription_language_hints.as_ref().is_none_or(|languages| {
+                self.kind == OperationKind::Transcription && output.formats.contains(&OutputFormat::Json)
+                    && self.inputs.contains_key(&InputKind::ReferenceAudio) && valid_audio_labels(languages, 24)
+            })
             && self.max_output_count.is_none_or(|count| {
                 matches!(pricing, Pricing::Image { .. }) && (1..=MAX_IMAGE_COUNT).contains(&count)
             })
@@ -269,16 +446,35 @@ impl OperationCapability {
             })
             && (supports_output_controls
                 || (output.qualities.is_empty() && output.dimensions.is_empty() && output.styles.is_empty()))
-            && output.formats.iter().all(|format| Self::legacy(pricing).output.formats.contains(format))
+            && output.formats.iter().all(|format| Self::legacy(pricing).output.formats.contains(format)
+                || ((matches!(format, OutputFormat::Svg | OutputFormat::Gif) || format.compressed())
+                    && self.kind == OperationKind::TextToImage))
+            && (output.formats.contains(&OutputFormat::Gif) == output.animation.is_some())
+            && (!output.seed || self.kind == OperationKind::TextToVideo)
+            && output.animation.is_none_or(|limits| !output.dimensions.is_empty()
+                && output.dimensions.iter().all(|&size| Animation {
+                    frame_count: limits.max_frame_count, frame_duration_ms: limits.max_frame_duration_ms,
+                }.within(size)))
             && output.dimensions.iter().copied().all(|size| valid_dimensions(size) &&
                 (!matches!(pricing, Pricing::Image { .. }) || (size.width <= 2048 && size.height <= 2048)))
             && output.styles.iter().all(|style| valid_style(style))
+            && (output.backgrounds.is_empty() || (
+                matches!(pricing, Pricing::Image { .. })
+                    && output.backgrounds.len() <= 2
+                    && output.backgrounds.iter().enumerate().all(|(i, background)| !output.backgrounds[..i].contains(background)
+                        && output.formats.iter().any(|format| format.supports_background(*background)))
+            ))
+            && output.compression_formats.iter().enumerate().all(|(i, format)| {
+                self.kind == OperationKind::TextToImage && format.compressed() && output.formats.contains(format)
+                    && !output.compression_formats[..i].contains(format)
+            })
     }
 
     pub(super) fn supports(&self, request: &OperationInput, output: &OutputOptions) -> bool {
         self.kind == request.kind
             && request.features.is_subset(&self.features)
             && self.output.supports(output)
+            && request.speech_voice.as_deref().is_none_or(|voice| self.allows_speech_voice(voice))
             && request.verified_inputs.iter().all(|input| {
                 self.inputs.get(&input.kind).is_some_and(|limits| {
                     input.byte_length <= limits.max_bytes
@@ -291,6 +487,10 @@ impl OperationCapability {
                 let count = request.verified_inputs.iter().filter(|input| input.kind == *kind).count();
                 (usize::from(limits.min_count)..=usize::from(limits.max_count)).contains(&count)
             })
+    }
+
+    pub(super) fn allows_speech_voice(&self, voice: &str) -> bool {
+        self.speech_voices.as_ref().is_none_or(|voices| voices.iter().any(|allowed| allowed == voice))
     }
 
     pub(super) fn supports_legacy_edit(&self, output: &OutputOptions) -> bool {
@@ -316,7 +516,17 @@ pub(crate) struct AssetReference {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AssetSource {
     Upload { id: String },
+    /// Read text from a private PDF upload with the gateway's local extractor.
+    PdfText { id: String },
+    /// Read text from a scanned private PDF upload with local optical character recognition.
+    PdfOcr { id: String },
     Artifact { request_id: String, slot: i16 },
+}
+
+impl AssetSource {
+    pub(super) fn is_local_pdf(&self) -> bool {
+        matches!(self, Self::PdfText { .. } | Self::PdfOcr { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -339,6 +549,9 @@ pub(crate) struct OperationInput {
     pub output: OutputOptions,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub features: BTreeSet<Feature>,
+    /// Quote the exact voice that will be sent to a speech synthesis connector.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speech_voice: Option<String>,
     #[serde(skip)]
     #[schema(ignore)]
     pub verified_inputs: Vec<InputMetadata>,
@@ -351,17 +564,41 @@ impl OperationInput {
             assets: Vec::new(),
             output: OutputOptions::default(),
             features: BTreeSet::new(),
+            speech_voice: None,
             verified_inputs: Vec::new(),
         }
     }
 
     pub(super) fn validate(&self) -> ApiResult<()> {
-        self.output.validate()?;
+        self.output.validate_for(self.kind)?;
+        if self.speech_voice.as_ref().is_some_and(|voice| self.kind != OperationKind::SpeechSynthesis || !valid_identifier(voice)) {
+            return Err(ApiError::BadRequest("speech_voice requires speech synthesis and a valid voice ID".into()));
+        }
         if self.assets.len() > 16 {
             return Err(ApiError::BadRequest("supply at most 16 operation assets".into()));
         }
+        let rerank_images = self.features.contains(&Feature::RerankImages);
+        if (rerank_images && (self.kind != OperationKind::Rerank || self.assets.is_empty()))
+            || (self.kind == OperationKind::Rerank && self.assets.iter().any(|asset| {
+                !rerank_images || asset.kind != InputKind::ReferenceImage || !matches!(asset.source, AssetSource::Upload { .. })
+            }))
+        {
+            return Err(ApiError::BadRequest("rerank image documents require rerank_images and scoped reference image uploads".into()));
+        }
+        let mut local_pdfs = self.assets.iter().filter(|asset| asset.source.is_local_pdf());
+        if let Some(asset) = local_pdfs.next() {
+            if self.kind != OperationKind::Chat || asset.kind != InputKind::Document || local_pdfs.next().is_some() {
+                return Err(ApiError::BadRequest("attach at most one local PDF text or OCR source in the document role for chat".into()));
+            }
+        }
         Ok(())
     }
+}
+
+fn valid_audio_labels(values: &[String], max_bytes: usize) -> bool {
+    (1..=32).contains(&values.len()) && values.iter().enumerate().all(|(index, value)| {
+        value.len() <= max_bytes && valid_identifier(value) && !values[..index].contains(value)
+    })
 }
 
 fn valid_dimensions(dimensions: Dimensions) -> bool {

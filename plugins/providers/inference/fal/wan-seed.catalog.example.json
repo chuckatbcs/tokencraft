@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "fal_wan_26_seeded_720p_example",
+      "model": "wan-2.6-video",
+      "provider": "fal",
+      "adapter": "connector_queue",
+      "local_binding": "fal-wan-video-seed",
+      "upstream_model": "wan/v2.6/text-to-video",
+      "pricing": {
+        "kind": "video", "usd_nanos_per_second": 100000000, "durations_seconds": [5],
+        "aspect_ratios": ["16:9"], "resolution": "720p"
+      },
+      "capabilities": [{
+        "kind": "text_to_video",
+        "output": { "formats": ["mp4"], "dimensions": [{ "width": 1280, "height": 720 }], "seed": true }
+      }]
+    }
+  ]
+}

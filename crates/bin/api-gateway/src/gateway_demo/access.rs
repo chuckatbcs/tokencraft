@@ -23,7 +23,7 @@ use crate::{
     auth::service::sha256_hex,
     authz::lock_account_role,
     error::{ApiError, ApiResult},
-    middleware::{api_caller::{presented_key, PresentedKey}, AuthContext, Caller},
+    middleware::{api_caller::{presented_key, PresentedKey}, key_network, AuthContext, Caller},
     state::AppState,
 };
 
@@ -71,10 +71,11 @@ impl GatewayCaller {
         if let Some(PresentedKey::Project(token)) = key {
             let hash = sha256_hex(token);
             return credential_read(&state.pool, CredentialRead::ProjectKey, async |connection| {
-                gateway_projects::find_credential(connection, &hash)
+                let credential = gateway_projects::find_credential(&mut *connection, &hash)
                     .await?
-                    .map(Self::Project)
-                    .ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))
+                    .ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))?;
+                key_network::require(connection, &credential.account_id).await?;
+                Ok(Self::Project(credential))
             }).await;
         }
         Ok(Self::Account(Caller::from_key(key, headers, state).await?))
@@ -112,6 +113,19 @@ pub struct Access {
 }
 
 impl Access {
+    pub(super) fn is_session(&self) -> bool {
+        matches!(self.authority, Authority::Session { .. })
+    }
+
+    pub(super) fn budget_credential(&self) -> Option<gateway_projects::credential_budget::Credential<'_>> {
+        use gateway_projects::credential_budget::Credential;
+        match &self.authority {
+            Authority::ProjectKey { key, .. } => Some(Credential::Project(&self.project, key)),
+            Authority::AccountKey(key) => Some(Credential::Account(key)),
+            _ => None,
+        }
+    }
+
     pub(super) fn workflow(scope: RequestScope<'_>, actor_id: String) -> Self {
         Self {
             account: scope.account.clone(),
@@ -199,7 +213,7 @@ impl ReadRecheck<'_> {
         let denied = || ApiError::Forbidden(format!("requires {}", permission.as_str()));
         let client_ref = match presented_key(&self.headers)? {
             Some(PresentedKey::Project(token)) => {
-                let key = gateway_projects::find_credential(connection, &sha256_hex(token))
+                let key = gateway_projects::find_credential(&mut *connection, &sha256_hex(token))
                     .await?
                     .ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))?;
                 if &key.account_id != scope.account || &key.project_id != scope.project {
@@ -208,6 +222,7 @@ impl ReadRecheck<'_> {
                 if !key.scopes.iter().any(|value| value == permission.as_str()) {
                     return Err(denied());
                 }
+                key_network::require(connection, &key.account_id).await?;
                 key.client_ref
             }
             Some(PresentedKey::Account(_)) => return Err(denied()),
@@ -363,6 +378,7 @@ async fn default_project(pool: &db::PgPool, key: &ApiKey) -> ApiResult<Option<Pr
         if !api_keys::lock_gateway_key(tx, scope, &key.id).await? {
             return Err(invalid());
         }
+        key_network::require(&mut **tx, account).await?;
         write.commit().await?;
         Ok(Some(entry))
     }.await.map_err(|error| kind.backpressure(error))

@@ -15,6 +15,7 @@ pub struct StreamPage {
     pub status: RequestStatus,
     pub created_at: DateTime<Utc>,
     pub content_removed_at: Option<DateTime<Utc>>,
+    pub model: String,
     pub chunks: Vec<Delta>,
 }
 
@@ -27,8 +28,14 @@ pub struct CompletedChat {
     pub created_at: DateTime<Utc>,
     pub succeeded_at: DateTime<Utc>,
     pub payload: Vec<u8>,
+    pub model: String,
+    pub service_tier: Option<String>,
     pub input_tokens: Option<i32>,
     pub output_tokens: Option<i32>,
+    pub reasoning_tokens: Option<i32>,
+    pub cached_input_tokens: Option<i32>,
+    pub cache_write_input_tokens: Option<i32>,
+    pub response_healing: Option<String>,
 }
 
 pub enum ContentAvailability {
@@ -75,6 +82,7 @@ struct StreamRow {
     status: RequestStatus,
     created_at: DateTime<Utc>,
     content_removed_at: Option<DateTime<Utc>>,
+    model: String,
     ordinal: Option<i16>,
     payload: Option<Vec<u8>>,
 }
@@ -150,7 +158,7 @@ pub async fn read<'e, E: PgExecutor<'e>>(
 ) -> sqlx::Result<Option<StreamPage>> {
     let rows = select_progress!(
         StreamRow, scope, request,
-        r#", r.created_at, d.ordinal AS "ordinal?", d.payload AS "payload?""#,
+        r#", r.created_at, r.model, d.ordinal AS "ordinal?", d.payload AS "payload?""#,
         r#"LEFT JOIN gateway_provider_runs p ON p.request_id = r.id
          LEFT JOIN LATERAL (
            SELECT ordinal, payload FROM gateway_chat_deltas
@@ -172,6 +180,7 @@ pub async fn read<'e, E: PgExecutor<'e>>(
         status: first.status,
         created_at: first.created_at,
         content_removed_at: first.content_removed_at,
+        model: first.model.clone(),
         chunks: rows.into_iter().filter_map(|row| {
             row.ordinal.zip(row.payload).map(|(ordinal, payload)| Delta { ordinal, payload })
         }).collect(),
@@ -188,7 +197,8 @@ pub async fn completed<'e, E: PgExecutor<'e>>(
         ($counts:literal, $join:literal) => {
             sqlx::query_as!(
                 CompletedChat,
-                r#"SELECT r.created_at, r.succeeded_at AS "succeeded_at!", p.response_payload AS "payload!",
+                r#"SELECT r.created_at, r.model, r.succeeded_at AS "succeeded_at!", p.response_payload AS "payload!", p.response_healing,
+                   r.quote #>> '{input,service_tier}' AS service_tier,
                   "# + $counts + r#"
            FROM gateway_requests r JOIN gateway_provider_runs p ON p.request_id = r.id
            "# + $join + r#"
@@ -204,9 +214,12 @@ pub async fn completed<'e, E: PgExecutor<'e>>(
 
     if include_usage {
         select_completion!(
-            r#"usage.input_tokens AS "input_tokens?", usage.output_tokens AS "output_tokens?""#,
+            r#"usage.input_tokens AS "input_tokens?", usage.output_tokens AS "output_tokens?",
+               usage.reasoning_tokens AS "reasoning_tokens?",
+               usage.cached_input_tokens AS "cached_input_tokens?", usage.cache_write_input_tokens AS "cache_write_input_tokens?""#,
             "LEFT JOIN LATERAL (
-             SELECT input_tokens, output_tokens FROM gateway_usage_observations
+             SELECT input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens, reasoning_tokens
+             FROM gateway_usage_observations
              WHERE account_id = r.account_id AND request_id = r.id AND attempt_number = 1
                AND source IN ('openrouter_report', 'openrouter_stream_partial',
                               'local_chat_report', 'local_chat_stream_partial')
@@ -214,8 +227,12 @@ pub async fn completed<'e, E: PgExecutor<'e>>(
            ) usage ON true"
         ).fetch_optional(exec).await
     } else {
-        select_completion!(r#"NULL::integer AS "input_tokens?", NULL::integer AS "output_tokens?""#, "")
-            .fetch_optional(exec).await
+        select_completion!(
+            r#"NULL::integer AS "input_tokens?", NULL::integer AS "output_tokens?",
+               NULL::integer AS "reasoning_tokens?",
+               NULL::integer AS "cached_input_tokens?", NULL::integer AS "cache_write_input_tokens?""#,
+            ""
+        ).fetch_optional(exec).await
     }
 }
 
