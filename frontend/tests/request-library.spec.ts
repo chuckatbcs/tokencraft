@@ -161,14 +161,26 @@ test("billing viewers cannot load Library results through a direct link", async 
 
 test("Library verifies scoped image previews and downloads", async ({ page }) => {
   await mockProject(page, "admin");
-  const image = resultRow("req_image", "Image model", future);
+  const image = {
+    ...resultRow("req_image", "Image model", future),
+    applied_output: { format: "png", dimensions: { width: 1024, height: 768 } },
+    upstream: { result_expires_at: future, input_tokens: 128, output_tokens: 0, reported_usd_nanos: "25000000" },
+    app_ref: "image-studio",
+  };
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ1sAAAAASUVORK5CYII=", "base64");
   const sha256 = createHash("sha256").update(png).digest("hex");
   await page.route("**/v1/model-requests?*", route => route.fulfill({ json: { requests: [image], next_after: null } }));
-  await page.route("**/v1/model-requests/req_image/result?*", route => route.fulfill({ json: {
-    expires_at: future, result: { images: [{ width: 1, height: 1, content_type: "image/png",
-      artifact: { slot: 0, byte_length: png.length, sha256 } }] },
-  } }));
+  let resultReads = 0;
+  await page.route("**/v1/model-requests/req_image/result?*", route => {
+    resultReads += 1;
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("account_id")).toBe(account);
+    expect(params.get("project_id")).toBe(project);
+    return route.fulfill({ json: {
+      expires_at: future, result: { images: [{ width: 1, height: 1, content_type: "image/png",
+        artifact: { slot: 0, byte_length: png.length, sha256 } }] },
+    } });
+  });
   await page.route("**/v1/model-requests/req_image/artifacts/0?*", route => {
     const params = new URL(route.request().url()).searchParams;
     expect(params.get("account_id")).toBe(account);
@@ -178,6 +190,34 @@ test("Library verifies scoped image previews and downloads", async ({ page }) =>
 
   await page.goto(library);
   await expect(page.getByRole("navigation", { name: "Requests navigation" }).getByRole("link", { name: "Exports" })).toBeVisible();
+  const grid = page.getByRole("button", { name: "Grid", exact: true });
+  const list = page.getByRole("button", { name: "List", exact: true });
+  const results = page.getByRole("list", { name: "Generated results" });
+  const thumbnail = results.getByRole("img", { name: "Output preview for Image model" });
+  await expect(grid).toHaveAttribute("aria-pressed", "true");
+  await expect(results).toHaveCSS("display", "grid");
+  await expect(thumbnail).toHaveJSProperty("naturalWidth", 1);
+  await expect(results.getByText("PNG · 1024 × 768 px")).toBeVisible();
+  await expect(results.getByText("128 in · 0 out")).toBeVisible();
+  await expect(results.getByText("Provider reported", { exact: true })).toBeVisible();
+  await expect(results.getByText("$0.025")).toBeVisible();
+  await expect(results.getByText("image-studio", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Provider result" })).toHaveCount(0);
+
+  await list.click();
+  await expect(list).toHaveAttribute("aria-pressed", "true");
+  await expect(results).toHaveCSS("display", "block");
+  await expect(thumbnail).toBeVisible();
+  expect(resultReads).toBe(1);
+  await expect(page).toHaveURL(`${library}&layout=list`);
+  await page.reload();
+  await expect(list).toHaveAttribute("aria-pressed", "true");
+  await expect(thumbnail).toHaveJSProperty("naturalWidth", 1);
+  await page.setViewportSize({ width: 320, height: 800 });
+  expect(await results.evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(320);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await grid.click();
+  await expect(results).toHaveCSS("display", "grid");
   await page.getByRole("button", { name: /Image model/ }).click();
   const preview = page.getByRole("img", { name: "Generated image 1" });
   await expect(preview).toBeVisible();
@@ -185,6 +225,36 @@ test("Library verifies scoped image previews and downloads", async ({ page }) =>
   const downloading = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download image 1" }).click();
   expect((await downloading).suggestedFilename()).toBe("tokencraft-image.png");
+});
+
+test("Library drops its thumbnail at the result deadline and skips removed output", async ({ page }) => {
+  await page.clock.install({ time: new Date("2025-01-02T12:00:00Z") });
+  await mockProject(page, "admin");
+  const image = resultRow("req_image", "Image model", future);
+  const gone = { ...image, id: "req_gone", model: "Removed result", content_removed_at: created };
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ1sAAAAASUVORK5CYII=", "base64");
+  const sha256 = createHash("sha256").update(png).digest("hex");
+  await page.route("**/v1/model-requests?*", route => route.fulfill({ json: { requests: [image, gone], next_after: null } }));
+  const reads: string[] = [];
+  await page.route("**/v1/model-requests/*/result?*", route => {
+    reads.push(new URL(route.request().url()).pathname);
+    return route.fulfill({ json: {
+      expires_at: "2025-01-02T12:01:00Z", result: { images: [{ width: 1, height: 1, content_type: "image/png",
+        artifact: { slot: 0, byte_length: png.length, sha256 } }] },
+    } });
+  });
+  await page.route("**/v1/model-requests/req_image/artifacts/0?*", route => route.fulfill({
+    contentType: "image/png", body: png, headers: { "X-TokenCraft-Content-Sha256": sha256 },
+  }));
+
+  await page.goto(library);
+  const thumbnail = page.getByRole("img", { name: "Output preview for Image model" });
+  await expect(thumbnail).toHaveJSProperty("naturalWidth", 1);
+  await expect(page.getByRole("button", { name: /Removed result/ })).toContainText("Output unavailable");
+  await page.clock.fastForward(61_000);
+  await expect(thumbnail).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Image model/ })).toBeVisible();
+  expect(reads).toEqual(["/v1/model-requests/req_image/result"]);
 });
 
 test("Library can retry a list error and show an empty project", async ({ page }) => {
