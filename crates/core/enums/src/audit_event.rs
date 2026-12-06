@@ -122,7 +122,7 @@ mod tests {
       assert_eq!(v.as_str().parse::<AuditEvent>().unwrap(), *v);
       assert_eq!(serde_json::to_string(v).unwrap(), format!("\"{}\"", v.as_str()));
     }
-    assert_eq!(AuditEvent::ALL.len(), 43);
+    assert_eq!(AuditEvent::ALL.len(), 47);
   }
 
   #[test]
