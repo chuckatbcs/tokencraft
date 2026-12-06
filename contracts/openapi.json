@@ -3299,7 +3299,7 @@
             }
           },
           "400": {
-            "description": "Invalid return path"
+            "description": "Invalid return path or incompatible sign-in options"
           },
           "401": {
             "description": "Connecting a sign-in method requires a regular TokenCraft session"
@@ -7967,6 +7967,26 @@
             "api_key": []
           }
         ]
+      }
+    },
+    "/v1/features": {
+      "get": {
+        "tags": [
+          "native"
+        ],
+        "operationId": "getGatewayFeatures",
+        "responses": {
+          "200": {
+            "description": "Availability of optional gateway features.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Features"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/files": {
@@ -22292,17 +22312,43 @@
           }
         }
       },
+      "ArtcraftIntent": {
+        "type": "string",
+        "enum": [
+          "sign-in",
+          "register"
+        ]
+      },
       "ArtcraftStart": {
         "type": "object",
         "properties": {
+          "intent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ArtcraftIntent",
+                "description": "The entry point to open at the shared ArtCraft ID provider. Defaults to sign-in."
+              }
+            ]
+          },
           "link": {
             "type": "boolean"
+          },
+          "reauthenticate": {
+            "type": "boolean",
+            "description": "Require fresh authentication for sign-in."
           },
           "return_to": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "verify_email": {
+            "type": "boolean",
+            "description": "Verify the current account's email through its connected ArtCraft ID."
           }
         },
         "additionalProperties": false
@@ -30404,6 +30450,21 @@
           "image_previews",
           "rerank_images"
         ]
+      },
+      "Features": {
+        "type": "object",
+        "required": [
+          "byok",
+          "workflows"
+        ],
+        "properties": {
+          "byok": {
+            "type": "boolean"
+          },
+          "workflows": {
+            "type": "boolean"
+          }
+        }
       },
       "Funding": {
         "oneOf": [

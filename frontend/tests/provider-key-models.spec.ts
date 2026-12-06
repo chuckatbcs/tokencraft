@@ -12,6 +12,7 @@ test("provider key versions preserve, restrict, or explicitly clear scoped model
   const writes: Record<string, unknown>[] = [];
   await page.route("**/v1/**", (route) => route.fulfill({ status: 404, json: { error: { code: "not_found" } } }));
   await page.route("**/v1/api_status", (route) => route.fulfill({ json: { ok: true } }));
+  await page.route("**/v1/features", (route) => route.fulfill({ json: { byok: true, workflows: true } }));
   await page.route("**/v1/commerce", (route) => route.fulfill({ json: { managed_credits: false, checkout: false } }));
   await page.route("**/v1/auth/me", (route) => route.fulfill({ json: {
     user: { id: "fixture-operator", email: "provider@example.test", display_name: "Operator", email_verified: true },
