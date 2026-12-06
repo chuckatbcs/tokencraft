@@ -40,6 +40,17 @@ text_enum! {
     GatewayDispatchControlChanged => "gateway_dispatch_control_changed",
     GatewayProviderRecheckScheduled => "gateway_provider_recheck_scheduled",
     GatewayClientBudgetChanged => "gateway_client_budget_changed",
+    GatewayPrincipalBudgetChanged => "gateway_principal_budget_changed",
+    GatewayInferenceAppRegistered => "gateway_inference_app_registered",
+    GatewayInferenceAppRevoked => "gateway_inference_app_revoked",
+    GatewayInferenceAppAllowed => "gateway_inference_app_allowed",
+    GatewayInferenceAppDeclined => "gateway_inference_app_declined",
+    GatewayCredentialBudgetChanged => "gateway_credential_budget_changed",
+    GatewayKeyLifetimeChanged => "gateway_key_lifetime_changed",
+    GatewayKeyNetworksChanged => "gateway_key_networks_changed",
+    GatewayChatPresetChanged => "gateway_chat_preset_changed",
+    GatewayChatPresetRestored => "gateway_chat_preset_restored",
+    GatewayEvaluationSuiteSaved => "gateway_evaluation_suite_saved",
   }
 }
 
@@ -85,7 +96,18 @@ impl AuditEvent {
       | Self::GatewayRequestContentRemoved
       | Self::GatewayDispatchControlChanged
       | Self::GatewayProviderRecheckScheduled
-      | Self::GatewayClientBudgetChanged => false,
+      | Self::GatewayClientBudgetChanged
+      | Self::GatewayPrincipalBudgetChanged
+      | Self::GatewayInferenceAppRegistered
+      | Self::GatewayInferenceAppRevoked
+      | Self::GatewayInferenceAppAllowed
+      | Self::GatewayInferenceAppDeclined
+      | Self::GatewayCredentialBudgetChanged
+      | Self::GatewayKeyLifetimeChanged
+      | Self::GatewayKeyNetworksChanged
+      | Self::GatewayChatPresetChanged
+      | Self::GatewayChatPresetRestored
+      | Self::GatewayEvaluationSuiteSaved => false,
     }
   }
 }
@@ -100,7 +122,7 @@ mod tests {
       assert_eq!(v.as_str().parse::<AuditEvent>().unwrap(), *v);
       assert_eq!(serde_json::to_string(v).unwrap(), format!("\"{}\"", v.as_str()));
     }
-    assert_eq!(AuditEvent::ALL.len(), 36);
+    assert_eq!(AuditEvent::ALL.len(), 43);
   }
 
   #[test]

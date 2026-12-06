@@ -130,7 +130,8 @@ export function StepCard({ step, primitive, wire, selected, spatial }: {
   return <>
     <Header icon={<span className={`wf-node-icon wf-node-${step.kind}`}><Icon size={16} /></span>}
       title={step.title} subtitle={step.kind === "tool" ? step.model
-        : step.kind === "condition" ? "Decision" : step.kind === "select" ? "Branch result" : modelName(step.model)} selected={selected} onClick={() => wire.inspect(step.id)}
+        : step.kind === "condition" ? "Decision" : step.kind === "select" ? "Branch result"
+        : step.kind === "date_time" ? "Run admission time" : step.kind === "approval" ? "Wait for project review" : modelName(step.model)} selected={selected} onClick={() => wire.inspect(step.id)}
       move={spatial ? (event) => {
         const bounds = event.currentTarget.getBoundingClientRect();
         event.dataTransfer.setData(MOVE_TRANSFER, JSON.stringify({

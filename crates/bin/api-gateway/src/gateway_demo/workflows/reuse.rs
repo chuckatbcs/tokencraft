@@ -5,7 +5,7 @@ use ids::WorkflowRunId;
 use serde::{Deserialize, Serialize};
 
 use super::super::artifacts::{self, ScopedDownload};
-use super::graph::{InputValues, Output, Plan};
+use super::graph::{InputValues, Kind, Output, Plan};
 use super::runner::{self, Runtime, State};
 use super::{tool_execution, Security};
 use crate::error::{ApiError, ApiResult};
@@ -29,14 +29,17 @@ pub(super) fn fingerprints(security: &Security, inputs: &InputValues) -> ApiResu
 }
 
 pub(super) fn prepare(source: WorkflowRunId, previous: State, next: &State, plan: &Plan<'_>) -> ApiResult<Reuse> {
+    if plan.nodes.iter().any(|node| node.kind == Kind::Approval) {
+        return Err(ApiError::Conflict("workflows with human review require a fresh run".into()));
+    }
     let old = previous.input_fingerprints.as_ref().ok_or_else(unavailable)?;
     let new = next.input_fingerprints.as_ref().ok_or_else(runner::unavailable)?;
     let mut outputs = previous.outputs;
     let mut pending = BTreeMap::new();
     // The plan is in dependency order. A changed input invalidates all downstream outputs.
     for node in &plan.nodes {
-        // Re-evaluate decisions and aliases in order. Reuse remains available for independent work.
-        if node.kind.is_logic() {
+        // Re-evaluate flow control, time, and retained decisions or sources.
+        if node.kind.is_logic() || node.kind == Kind::DateTime || node.kind.retained_typed_output() {
             continue;
         }
         let unchanged = node.request_inputs().into_iter().all(|field| {
@@ -74,7 +77,9 @@ pub(super) async fn materialize(
             Ok(None)
         }
         Output::Text { .. } | Output::Fixture { .. } => Ok(None),
-        Output::Boolean { .. } => Err(runner::unavailable()),
+        Output::Boolean { .. } | Output::Integer { .. } | Output::WebSearch { .. }
+            | Output::WebFetch { .. } | Output::Decision { .. } | Output::Rerank { .. } =>
+            Err(runner::unavailable()),
     }
 }
 
@@ -167,5 +172,26 @@ mod tests {
 
         let changed_brief = state(json!({"brief":"different","narration":"b","start":"c","delay":"d"}));
         assert!(matches!(prepare(WorkflowRunId::generate(), prior(), &changed_brief, &plan), Err(ApiError::Conflict(_))));
+    }
+
+    #[test]
+    fn a_new_run_recomputes_the_clock_and_dependent_steps() {
+        let mut graph = finishing_graph();
+        graph.nodes.push(serde_json::from_value(json!({
+            "id":"clock", "title":"Clock", "kind":"date_time", "model":"", "max_usd_nanos":0, "settings":{},
+        })).unwrap());
+        graph.nodes.push(serde_json::from_value(json!({
+            "id":"caption", "title":"Caption", "kind":"text", "model":"fixture", "max_usd_nanos":100,
+            "settings":{"prompt":{"source":"template", "text":"As of {{step.clock}}"},
+                        "max_output_tokens":{"source":"fixed","value":10}},
+        })).unwrap());
+        graph.outputs.insert("caption".into(), "caption".into());
+        graph.max_usd_nanos = 100;
+        let inputs = json!({"video":"a","narration":"b","start":"c","delay":"d"});
+        let mut prior = state(inputs.clone());
+        prior.outputs.insert("clock".into(), Output::Text { text: "previous time".into() });
+        prior.outputs.insert("caption".into(), Output::Text { text: "previous caption".into() });
+        let run = prepare(WorkflowRunId::generate(), prior, &state(inputs), &graph.compile().unwrap()).unwrap();
+        assert_eq!(run.pending.keys().map(String::as_str).collect::<Vec<_>>(), ["audio", "trim"]);
     }
 }

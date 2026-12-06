@@ -135,7 +135,7 @@ pub(super) fn document(graph: &Graph, endpoint: &str, version: i32) -> Value {
         "x-workflow-output-types":output_types,
     });
     let artifact_names: Vec<_> = output_types.iter()
-        .filter(|(_, kind)| !matches!(**kind, ValueType::Text | ValueType::Boolean))
+        .filter(|(_, kind)| !matches!(**kind, ValueType::Text | ValueType::Boolean | ValueType::Integer))
         .map(|(name, _)| name)
         .collect();
     if !artifact_names.is_empty() {
@@ -162,6 +162,20 @@ pub(super) fn document(graph: &Graph, endpoint: &str, version: i32) -> Value {
             "responses":{"201":json_response("Scoped upload ID and expiration", "WorkflowUpload"),"503":busy,"default":gateway_error}
         }});
         contract["x-workflow-upload-inputs"] = json!(upload_inputs);
+    }
+    for (name, step) in &graph.outputs {
+        let wire_type = match graph.retained_output_kind(step) {
+            Some(super::graph::Kind::WebSearch) => "web_search",
+            Some(super::graph::Kind::WebFetch) => "web_fetch",
+            Some(super::graph::Kind::Rerank) => "rerank",
+            Some(super::graph::Kind::Decision) => match graph.output_kind(step) {
+                Some(ValueType::Text) => "decision_choice",
+                Some(ValueType::Integer) => "decision_score",
+                _ => "decision",
+            },
+            _ => continue,
+        };
+        contract["x-workflow-output-types"][name] = json!(wire_type);
     }
     contract
 }
@@ -208,10 +222,16 @@ fn schemas() -> Value {
                 "id":{"type":"string"},"workflow_version":{"type":["integer","null"]},"draft_revision":{"type":"integer"},
                 "created_at":{"type":"string","format":"date-time"},"error":{"type":["string","null"]},
                 "client_ref":{"type":"string","description":"The supplied customer reference, when present."},
-                "status":{"enum":["queued","running","reconciling","succeeded","failed","canceled","expired"]},
+                "status":{"enum":["queued","running","reconciling","awaiting_review","succeeded","failed","canceled","expired"]},
                 "steps":{"type":"array","items":{"type":"object","required":["node","request","status"],
                     "properties":{"node":{"type":"string"},"request":{"type":"string"},"status":{"type":"string"}}}},
                 "skipped_steps":{"type":"array","items":{"type":"string"},"description":"Steps bypassed by a workflow condition."},
+                "reviews":{"type":"array","maxItems":20,"description":"Human review history. A project administrator decides reviews in the browser.",
+                    "items":{"type":"object","required":["node_id","requested_at","deadline"],"properties":{
+                        "node_id":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,47}$"},
+                        "requested_at":{"type":"string","format":"date-time"},"deadline":{"type":"string","format":"date-time"},
+                        "approved":{"type":"boolean"},"decided_at":{"type":"string","format":"date-time"}
+                    }}},
                 "tools":{"type":"object","additionalProperties":{"type":"object","required":["request_id","status","admitted_at","finished_at"],
                     "properties":{"request_id":{"type":"string"},"status":{"type":"string"},
                         "admitted_at":{"type":"string","format":"date-time"},"finished_at":{"type":["string","null"],"format":"date-time"}}}},
@@ -223,10 +243,76 @@ fn schemas() -> Value {
         },
         "WorkflowOutput":{"oneOf":[
             {"type":"object","required":["type","value"],"properties":{"type":{"const":"boolean"},"value":{"type":"boolean"}}},
+            {"type":"object","required":["type","value"],"properties":{"type":{"const":"integer"},"value":{"type":"integer"}}},
             {"type":"object","required":["type","text"],"properties":{"type":{"const":"text"},"text":{"type":"string"}}},
+            {"$ref":"#/components/schemas/WorkflowSearchOutput"},
+            {"$ref":"#/components/schemas/WorkflowFetchOutput"},
+            {"$ref":"#/components/schemas/WorkflowRerankOutput"},
+            {"$ref":"#/components/schemas/WorkflowDecisionOutput"},
+            {"$ref":"#/components/schemas/WorkflowDecisionChoiceOutput"},
+            {"$ref":"#/components/schemas/WorkflowDecisionScoreOutput"},
             {"type":"object","required":["type","kind","download_url"],"properties":{"type":{"const":"media"},"kind":{"type":"string"},"download_url":{"type":"string"}}},
             {"type":"object","required":["type","kind"],"properties":{"type":{"const":"fixture"},"kind":{"type":"string"}}}
         ]},
+        "WorkflowSearchOutput":{
+            "type":"object","required":["type","request_id","text","results","expires_at"],
+            "description":"Available while the native search result is retained. Text is a bounded, untrusted source projection.",
+            "properties":{
+                "type":{"const":"web_search"}, "request_id":{"type":"string","pattern":"^req_[0-9a-hjkmnp-tv-z]{26}$"},
+                "text":{"type":"string","maxLength":3800},"expires_at":{"type":"string","format":"date-time"},
+                "results":{"type":"array","maxItems":10,"items":{"type":"object","required":["url","highlights"],"properties":{
+                    "url":{"type":"string","format":"uri","pattern":"^https://","maxLength":2048},"title":{"type":"string","maxLength":256},
+                    "highlights":{"type":"array","maxItems":3,"items":{"type":"string","maxLength":512}}
+                }}}
+            }
+        },
+        "WorkflowFetchOutput":{
+            "type":"object","required":["type","request_id","text","page","expires_at"],
+            "description":"Available while the native fetch result is retained. A null page denotes a cache miss. Text is a bounded, untrusted source projection.",
+            "properties":{
+                "type":{"const":"web_fetch"}, "request_id":{"type":"string","pattern":"^req_[0-9a-hjkmnp-tv-z]{26}$"},
+                "text":{"type":"string","maxLength":3800},"expires_at":{"type":"string","format":"date-time"},
+                "page":{"oneOf":[{"type":"null"},{"type":"object","required":["url","text","truncated","source"],"properties":{
+                    "url":{"type":"string","format":"uri","pattern":"^https://","maxLength":2048},"title":{"type":"string","maxLength":256},
+                    "text":{"type":"string","maxLength":12288},"truncated":{"type":"boolean"},"source":{"const":"cached"}
+                }}]}
+            }
+        },
+        "WorkflowDecisionOutput":{
+            "type":"object","required":["type","request_id","value","expires_at"],
+            "description":"A validated Boolean decision. Available while the native decision result is retained.",
+            "properties":{
+                "type":{"const":"decision"}, "request_id":{"type":"string","pattern":"^req_[0-9a-hjkmnp-tv-z]{26}$"},
+                "value":{"type":"boolean"},"expires_at":{"type":"string","format":"date-time"}
+            }
+        },
+        "WorkflowRerankOutput":{
+            "type":"object","required":["type","request_id","ranking","expires_at"],
+            "description":"Original zero-based candidate indices and provider ranking scores. Available while the native ranking is retained.",
+            "properties":{
+                "type":{"const":"rerank"}, "request_id":{"type":"string","pattern":"^req_[0-9a-hjkmnp-tv-z]{26}$"},
+                "ranking":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["index","score"],"properties":{
+                    "index":{"type":"integer","minimum":0,"maximum":7},"score":{"type":"number"}
+                }}},
+                "expires_at":{"type":"string","format":"date-time"}
+            }
+        },
+        "WorkflowDecisionChoiceOutput":{
+            "type":"object","required":["type","request_id","value","expires_at"],
+            "description":"A validated choice from the fixed answer options. Available while the native decision result is retained.",
+            "properties":{
+                "type":{"const":"decision_choice"}, "request_id":{"type":"string","pattern":"^req_[0-9a-hjkmnp-tv-z]{26}$"},
+                "value":{"type":"string"},"expires_at":{"type":"string","format":"date-time"}
+            }
+        },
+        "WorkflowDecisionScoreOutput":{
+            "type":"object","required":["type","request_id","value","expires_at"],
+            "description":"A validated integer from the fixed score range. Available while the native decision result is retained.",
+            "properties":{
+                "type":{"const":"decision_score"}, "request_id":{"type":"string","pattern":"^req_[0-9a-hjkmnp-tv-z]{26}$"},
+                "value":{"type":"integer","minimum":-10000,"maximum":10000},"expires_at":{"type":"string","format":"date-time"}
+            }
+        },
         "GatewayError":{"type":"object","required":["error"],"properties":{"error":{
             "type":"object","required":["code","message"],"properties":{"code":{"type":"string"},"message":{"type":"string"}}
         }}}

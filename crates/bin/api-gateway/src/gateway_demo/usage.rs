@@ -1,10 +1,11 @@
 use axum::{
     extract::{Query, State},
-    http::HeaderMap,
+    http::{header, HeaderMap, HeaderValue},
     Extension, Json,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Days, NaiveDate, Utc};
-use db_queries::gateway_requests::{report_usage, UsageFilter, UsageRow};
+use db_queries::gateway_requests::{report_usage, UsageClassification, UsageFilter, UsageRow};
 use ids::GatewayProjectId;
 use serde::{Deserialize, Serialize};
 
@@ -15,12 +16,17 @@ use super::requests::validate_app_ref;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
+mod csv;
+pub(super) mod response_cache;
+
 const DEFAULT_PAGE_SIZE: u16 = 50;
 const MAX_REPORT_DAYS: u16 = 92;
+const MAX_EXPORT_GROUPS: u16 = 2_000;
 // A one-group page can end at the null group, before any named key.
 const UNATTRIBUTED_CURSOR: &str = "!";
+const PAIRED_CURSOR_PREFIX: &str = "g2~";
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum GroupBy {
     #[default]
@@ -45,36 +51,38 @@ impl GroupBy {
     }
 }
 
-#[derive(Deserialize, utoipa::IntoParams)]
+#[derive(Default, Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct UsageQuery {
-    account_id: Option<String>,
-    project_id: Option<String>,
+    pub(super) account_id: Option<String>,
+    pub(super) project_id: Option<String>,
     /// Inclusive UTC date. Defaults to seven days before to.
-    from: Option<NaiveDate>,
+    pub(super) from: Option<NaiveDate>,
     /// Exclusive UTC date. Defaults to tomorrow in UTC.
-    to: Option<NaiveDate>,
-    client_ref: Option<String>,
+    pub(super) to: Option<NaiveDate>,
+    pub(super) client_ref: Option<String>,
     /// Exact application reference.
-    app_ref: Option<String>,
+    pub(super) app_ref: Option<String>,
     /// Stable project service principal or account API key.
-    api_key_ref: Option<String>,
+    pub(super) api_key_ref: Option<String>,
     /// Exact credential that originally admitted the request.
-    credential_id: Option<String>,
-    provider: Option<Provider>,
-    model: Option<String>,
+    pub(super) credential_id: Option<String>,
+    pub(super) provider: Option<Provider>,
+    pub(super) model: Option<String>,
     #[serde(default)]
     /// Group results by provider, model, client, app, API key, or UTC day. Defaults to provider.
-    group_by: GroupBy,
+    pub(super) group_by: GroupBy,
+    /// Optional distinct dimension to group within each primary group.
+    pub(super) secondary_group_by: Option<GroupBy>,
     /// Use the previous page’s next_after value with the same filters.
-    after: Option<String>,
+    pub(super) after: Option<String>,
     /// Maximum groups in a page. Defaults to 50 and allows up to 92.
     #[param(minimum = 1, maximum = 92, default = 50)]
-    limit: Option<u16>,
+    pub(super) limit: Option<u16>,
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 pub(super) struct ReportWindow {
     pub(super) from: NaiveDate,
     pub(super) to: NaiveDate,
@@ -97,7 +105,7 @@ impl ReportWindow {
     }
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 pub struct UsageMetrics {
     requests: i64,
     succeeded: i64,
@@ -118,15 +126,45 @@ pub struct UsageMetrics {
     supplier_settled_requests: i64,
     provider_input_tokens: Option<i64>,
     provider_output_tokens: Option<i64>,
+    /// Provider-reported reasoning tokens included in provider_output_tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_reasoning_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache: Option<PromptCacheUsage>,
     avg_success_latency_ms: Option<i64>,
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
+struct PromptCacheUsage {
+    /// Number of requests with at least one explicit provider prompt-cache token count.
+    requests: i64,
+    #[schema(required = true)]
+    cached_input_tokens: Option<i64>,
+    #[schema(required = true)]
+    cache_write_input_tokens: Option<i64>,
+}
+
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 struct UsageChargeTotal {
     provider: String,
     unit: String,
     quantity: String,
     observations: i64,
+}
+
+impl UsageMetrics {
+    pub(super) fn empty() -> Self {
+        Self {
+            requests: 0, succeeded: 0, canceled: 0, failed: 0, awaiting_reconciliation: 0,
+            in_progress: 0, provider_requests: 0, completed_outputs: 0,
+            estimated_usd_nanos: "0".into(), in_progress_estimated_usd_nanos: "0".into(),
+            mock_reported_usd_nanos: "0".into(), provider_reported_usd_nanos: None,
+            provider_reports_missing_cost: 0, provider_charges: Vec::new(),
+            supplier_settled_usd_nanos: None, supplier_settled_requests: 0,
+            provider_input_tokens: None, provider_output_tokens: None, provider_reasoning_tokens: None,
+            prompt_cache: None, avg_success_latency_ms: None,
+        }
+    }
 }
 
 impl From<UsageRow> for UsageMetrics {
@@ -152,6 +190,12 @@ impl From<UsageRow> for UsageMetrics {
             supplier_settled_requests: row.supplier_settled_requests,
             provider_input_tokens: row.provider_input_tokens,
             provider_output_tokens: row.provider_output_tokens,
+            provider_reasoning_tokens: row.provider_reasoning_tokens,
+            prompt_cache: (row.prompt_cache_requests > 0).then_some(PromptCacheUsage {
+                requests: row.prompt_cache_requests,
+                cached_input_tokens: row.cached_input_tokens,
+                cache_write_input_tokens: row.cache_write_input_tokens,
+            }),
             avg_success_latency_ms: row.avg_success_latency_ms,
         }
     }
@@ -162,6 +206,11 @@ struct UsageGroup {
     key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_label: Option<String>,
+    /// Present on paired reports, with null for an unattributed secondary group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secondary_key: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secondary_key_label: Option<String>,
     #[serde(flatten)]
     metrics: UsageMetrics,
 }
@@ -175,6 +224,8 @@ pub struct UsageReport {
     source: &'static str,
     currency: &'static str,
     group_by: GroupBy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secondary_group_by: Option<GroupBy>,
     client_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     app_ref: Option<String>,
@@ -218,19 +269,64 @@ pub async fn report(
     State(state): State<AppState>,
     Extension(capacity): Extension<ReadCapacity>,
     caller: GatewayCaller,
-    Query(mut query): Query<UsageQuery>,
+    Query(query): Query<UsageQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<UsageReport>> {
+    authorized_report(&state, &capacity, caller, query, headers, ReportSize::Page).await.map(Json)
+}
+
+#[utoipa::path(
+    get, path = "/v1/usage.csv", operation_id = "exportGatewayUsageCsv", tag = "native",
+    summary = "Download a scoped Usage report as CSV",
+    description = "A project key requires usage:read. Exports the total and every group from one observation of the filtered window, up to 2,000 groups. Omit after and limit. Blank amounts indicate unavailable evidence.",
+    security(("project_api_key" = []), ("session_cookie" = []), ("api_key" = [])),
+    params(UsageQuery),
+    responses(
+        (status = 200, description = "Full Usage CSV with exact decimal amounts.", body = String, content_type = "text/csv"),
+        (status = 400, description = "Invalid filters, pagination parameters, or export exceeds the supported size.", body = crate::error::GatewayError),
+        (status = 503, description = "Report capacity is busy or the query exceeded its deadline.", body = crate::error::GatewayError,
+         headers(("Retry-After" = u8, description = "Seconds to wait when the replica's report slots are busy."))),
+        (status = "default", response = super::RequestErrorResponse),
+    ),
+)]
+pub(super) async fn report_csv(
+    State(state): State<AppState>,
+    Extension(capacity): Extension<ReadCapacity>,
+    caller: GatewayCaller,
+    Query(query): Query<UsageQuery>,
+    headers: HeaderMap,
+) -> ApiResult<([(header::HeaderName, HeaderValue); 2], String)> {
+    let report = authorized_report(&state, &capacity, caller, query, headers, ReportSize::Export).await?;
+    let filename = format!("attachment; filename=\"tokencraft-usage-{}.csv\"", report.window.from);
+    let filename = HeaderValue::from_str(&filename)
+        .map_err(|_| ApiError::Internal("could not name the usage export".into()))?;
+    Ok(([
+        (header::CONTENT_DISPOSITION, filename),
+        (header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8")),
+    ], csv::encode(&report)?))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportSize { Page, Export }
+
+async fn authorized_report(
+    state: &AppState,
+    capacity: &ReadCapacity,
+    caller: GatewayCaller,
+    mut query: UsageQuery,
+    headers: HeaderMap,
+    size: ReportSize,
+) -> ApiResult<UsageReport> {
     let requested = ScopeQuery {
         account_id: query.account_id.take(),
         project_id: query.project_id.take(),
     };
-    let access = access::resolve(&state, caller, requested, Permission::ReadUsage).await?;
-    let report = report_for(&state.pool, &capacity, &access, query).await?;
-    let current = access::ReadRecheck { state: &state, headers }
+    let access = access::resolve(state, caller, requested, Permission::ReadUsage).await?;
+    let report = aggregate(&state.pool, capacity, &access, query, size, None).await?;
+    let current = access::ReadRecheck { state, headers }
         .authorize(access.scope(), Permission::ReadUsage)
         .await?;
-    report.confirm_scope(&current).map(Json)
+    report.confirm_scope(&current)
 }
 
 pub(super) async fn report_for(
@@ -238,6 +334,18 @@ pub(super) async fn report_for(
     capacity: &ReadCapacity,
     access: &Access,
     query: UsageQuery,
+    classification: Option<UsageClassification<'_>>,
+) -> ApiResult<UsageReport> {
+    aggregate(pool, capacity, access, query, ReportSize::Page, classification).await
+}
+
+async fn aggregate(
+    pool: &db::PgPool,
+    capacity: &ReadCapacity,
+    access: &Access,
+    query: UsageQuery,
+    size: ReportSize,
+    classification: Option<UsageClassification<'_>>,
 ) -> ApiResult<UsageReport> {
     if query.account_id.is_some() || query.project_id.is_some() {
         return Err(ApiError::BadRequest("usage scope comes from authorization".into()));
@@ -250,18 +358,24 @@ pub(super) async fn report_for(
     if model.is_some_and(|model| !valid_identifier(model)) {
         return Err(ApiError::BadRequest("invalid model filter".into()));
     }
-    let after = query.after.as_deref();
-    let after_unattributed = after == Some(UNATTRIBUTED_CURSOR);
-    if !after_unattributed && after.is_some_and(|after| !valid_identifier(after)) {
-        return Err(ApiError::BadRequest("invalid group cursor".into()));
+    if query.secondary_group_by == Some(query.group_by) {
+        return Err(ApiError::BadRequest("choose two different usage groups".into()));
     }
+    let after = query.after.as_deref().map(|cursor| parse_cursor(cursor, query.group_by, query.secondary_group_by)).transpose()?;
 
     let window = ReportWindow::resolve(query.from, query.to)?;
-    let page_size = query.limit.unwrap_or(DEFAULT_PAGE_SIZE);
-    if !(1..=MAX_REPORT_DAYS).contains(&page_size) {
-        return Err(ApiError::BadRequest("limit must be 1 to 92".into()));
-    }
-    let as_of = Utc::now();
+    let page_size = if size == ReportSize::Export {
+        if query.after.is_some() || query.limit.is_some() {
+            return Err(ApiError::BadRequest("omit after and limit when exporting usage".into()));
+        }
+        MAX_EXPORT_GROUPS
+    } else {
+        let page_size = query.limit.unwrap_or(DEFAULT_PAGE_SIZE);
+        if !(1..=MAX_REPORT_DAYS).contains(&page_size) {
+            return Err(ApiError::BadRequest("limit must be 1 to 92".into()));
+        }
+        page_size
+    };
     let filter = UsageFilter {
         from: window.from.and_time(chrono::NaiveTime::MIN).and_utc(),
         to: window.to.and_time(chrono::NaiveTime::MIN).and_utc(),
@@ -272,8 +386,9 @@ pub(super) async fn report_for(
         api_key_ref: query.api_key_ref.as_deref(),
         credential_id: query.credential_id.as_deref(),
         group_by: query.group_by.as_str(),
-        after,
-        after_unattributed,
+        secondary_group_by: query.secondary_group_by.map(GroupBy::as_str),
+        after: after.as_ref().map(|(primary, secondary)| (primary.as_deref(), secondary.as_deref())),
+        classification,
     };
     let mut rows = capacity
         .usage(pool, async |connection| {
@@ -291,13 +406,16 @@ pub(super) async fn report_for(
         .map(|mut row| UsageGroup {
             key: row.group_key.take(),
             key_label: row.key_label.take(),
+            secondary_key: query.secondary_group_by.map(|_| row.secondary_group_key.take()),
+            secondary_key_label: row.secondary_key_label.take(),
             metrics: row.into(),
         })
         .collect();
     let next_after = if rows.next().is_some() {
-        groups.last().map(|group| {
-            group.key.clone().unwrap_or_else(|| UNATTRIBUTED_CURSOR.to_owned())
-        })
+        if size == ReportSize::Export {
+            return Err(ApiError::BadRequest(format!("narrow the filters to export at most {MAX_EXPORT_GROUPS} usage groups")));
+        }
+        groups.last().map(|group| encode_cursor(group, query.group_by, query.secondary_group_by)).transpose()?
     } else {
         None
     };
@@ -311,10 +429,11 @@ pub(super) async fn report_for(
     Ok(UsageReport {
         project_id: scope.project.clone(),
         window,
-        as_of,
+        as_of: totals.observed_at,
         source,
         currency: "USD",
         group_by: query.group_by,
+        secondary_group_by: query.secondary_group_by,
         client_ref: scope.client_ref.map(str::to_owned),
         app_ref: query.app_ref,
         api_key_ref: query.api_key_ref,
@@ -325,4 +444,34 @@ pub(super) async fn report_for(
         groups,
         next_after,
     })
+}
+
+fn parse_cursor(cursor: &str, group_by: GroupBy, secondary: Option<GroupBy>) -> ApiResult<(Option<String>, Option<String>)> {
+    let invalid = || ApiError::BadRequest("invalid group cursor".into());
+    let Some(secondary) = secondary else {
+        return match cursor {
+            UNATTRIBUTED_CURSOR => Ok((None, None)),
+            key if valid_identifier(key) => Ok((Some(key.to_owned()), None)),
+            _ => Err(invalid()),
+        };
+    };
+    let encoded = cursor.strip_prefix(PAIRED_CURSOR_PREFIX).filter(|value| value.len() <= 384).ok_or_else(invalid)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+    let (saved_first, saved_second, first, second): (GroupBy, GroupBy, Option<String>, Option<String>) =
+        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if saved_first != group_by || saved_second != secondary
+        || first.iter().chain(&second).any(|key| !valid_identifier(key))
+    {
+        return Err(invalid());
+    }
+    Ok((first, second))
+}
+
+fn encode_cursor(group: &UsageGroup, group_by: GroupBy, secondary: Option<GroupBy>) -> ApiResult<String> {
+    let Some(secondary) = secondary else {
+        return Ok(group.key.clone().unwrap_or_else(|| UNATTRIBUTED_CURSOR.to_owned()));
+    };
+    let bytes = serde_json::to_vec(&(group_by, secondary, &group.key, group.secondary_key.as_ref().and_then(Option::as_ref)))
+        .map_err(|_| ApiError::Internal("could not encode the usage group cursor".into()))?;
+    Ok(format!("{PAIRED_CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
 }

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "exa-reviewed-search",
+      "model": "reviewed-web-search",
+      "provider": "exa",
+      "adapter": "connector_queue",
+      "local_binding": "exa-search",
+      "upstream_model": "exa-lite",
+      "pricing": {
+        "kind": "inference",
+        "operation": "web_search",
+        "unit": "search_requests",
+        "usd_nanos_per_unit": 10000000,
+        "max_units": 1
+      },
+      "capabilities": [
+        { "kind": "web_search", "output": { "formats": ["json"] } }
+      ]
+    }
+  ]
+}

@@ -1,10 +1,16 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { KeyRound, Plus } from "lucide-react";
-import { Badge, Button, Checkbox, Input } from "@/components/ui";
+import { Link, useSearchParams } from "react-router-dom";
+import { Badge, Button, Checkbox, Input, Select } from "@/components/ui";
 import { isDefiniteClientRejection } from "@/lib/api";
 import type { ProjectScope } from "@/lib/gateway";
+import { maxMonthlyBudget, parseDollarCap } from "@/lib/routing-policy";
+import { BudgetAlertHistory } from "@/surfaces/dashboard/usage/BudgetAlertHistory";
 import { keyScopes, projectsApi, type Credentials, type IssuedKey, type KeyScope } from "./api";
 import { OneTimeSecret } from "./OneTimeSecret";
+import { MonthlyBudgetEditor, budgetPeriods, type BudgetPeriod } from "./MonthlyBudgetEditor";
+import { ProjectDisclosure } from "./ProjectDisclosure";
+import { PrincipalGuardrailEditor } from "./PrincipalGuardrailEditor";
 
 const lifetime = 90;
 const keyRequestTimeoutMs = 15_000;
@@ -13,6 +19,8 @@ const scopeOptions = Object.keys(keyScopes) as KeyScope[];
 const requestScopes: KeyScope[] = ["requests:submit", "requests:read"];
 
 export function ProjectCredentials({ scope, isDefault }: { scope: ProjectScope; isDefault: boolean }) {
+  const [params, setParams] = useSearchParams();
+  const credentialId = params.get("credential_id");
   const editorId = useId();
   const [creating, setCreating] = useState(false);
   const [data, setData] = useState<Credentials>();
@@ -88,9 +96,11 @@ export function ProjectCredentials({ scope, isDefault }: { scope: ProjectScope; 
     const history = keyHistory.get(key.principal_id);
     if (history) history.push(key);
     else keyHistory.set(key.principal_id, [key]);
-    if (!key.revoked_at && Date.parse(key.expires_at) > now) liveKeys.add(key.principal_id);
+    if (!key.revoked_at && !key.lifetime_policy_blocked && Date.parse(key.expires_at) > now) liveKeys.add(key.principal_id);
   }
   const setupDefault = data && !attached && isDefault && !data.principals.some((principal) => !principal.revoked_at);
+  const exact = credentialId ? data?.keys.find(key => key.id === credentialId) : undefined;
+  const shownPrincipals = data?.principals.filter(principal => !credentialId || principal.id === exact?.principal_id);
   const defaultKey = () => change((signal) => projectsApi.createPrincipal(scope, {
     name: "Default",
     scopes: requestScopes,
@@ -102,7 +112,16 @@ export function ProjectCredentials({ scope, isDefault }: { scope: ProjectScope; 
 
   return (
     <div className="min-w-0 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface2/45 p-3.5 sm:p-4">
+      {credentialId && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-sm">
+        <p className="font-medium">Exact project token</p>
+        <Button type="button" variant="ghost" size="sm" onClick={() => setParams(current => {
+          const next = new URLSearchParams(current);
+          next.delete("credential_id");
+          return next;
+        })}>Show all project keys</Button>
+      </div>}
+      {credentialId && <BudgetAlertHistory scope={scope} revision={String(revision)} credentialId={credentialId} />}
+      {!credentialId && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface2/45 p-3.5 sm:p-4">
         <div className="flex min-w-0 items-start gap-3">
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-border bg-surface text-brand">
             <KeyRound className="h-4 w-4" aria-hidden />
@@ -122,9 +141,9 @@ export function ProjectCredentials({ scope, isDefault }: { scope: ProjectScope; 
             {creating ? "Close form" : setupDefault ? "Create custom key" : "Create key"}
           </Button>
         </div>
-      </div>
+      </div>}
       <div id={editorId} hidden={!creating}>
-        {creating && <CreateKey disabled={disabled} onCreate={async (input) => {
+        {creating && !credentialId && <CreateKey disabled={disabled} onCreate={async (input) => {
           if (await change((signal) => projectsApi.createPrincipal(scope, input, signal),
             input.attach ? `${input.name} is attached to this project.` : `${input.name} was created.`, input.name)) {
             setCreating(false);
@@ -140,11 +159,12 @@ export function ProjectCredentials({ scope, isDefault }: { scope: ProjectScope; 
         setError("");
         refresh();
       }}>Refresh keys</button>}
-      {data && data.principals.length > 0 && (
+      {data && credentialId && !shownPrincipals?.length && <p role="status" className="text-sm text-muted">This token is unavailable in the current project.</p>}
+      {shownPrincipals && shownPrincipals.length > 0 && (
         <ul className="divide-y divide-border rounded-xl border border-border">
-          {data.principals.map((principal) => {
+          {shownPrincipals.map((principal) => {
             const selected = attached?.id === principal.id;
-            const tokens = keyHistory.get(principal.id) ?? [];
+            const tokens = (keyHistory.get(principal.id) ?? []).filter(key => !credentialId || key.id === credentialId);
             return (
               <li key={principal.id} className="space-y-3 p-3.5 sm:p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -157,36 +177,68 @@ export function ProjectCredentials({ scope, isDefault }: { scope: ProjectScope; 
                     {principal.client_ref && <p className="mt-1 wrap-break-word text-xs text-muted">Client {principal.client_ref}</p>}
                     {!selected && <p className="mt-1 wrap-break-word text-xs text-muted">{principal.scopes.map((permission) => keyScopes[permission]).join(" · ")}</p>}
                   </div>
-                  {!principal.revoked_at && <div className="flex flex-wrap gap-1.5">
+                  {!credentialId && !principal.revoked_at && <div className="flex flex-wrap gap-1.5">
                     {!selected && liveKeys.has(principal.id) && <Button type="button" variant="outline" size="sm" disabled={disabled}
                       onClick={() => void change((signal) => projectsApi.attachKey(scope, principal.id, signal), `${principal.name} is attached to this project.`)}>
                       Attach key
                     </Button>}
                     <Button type="button" variant="ghost" size="sm" disabled={disabled}
                       onClick={() => void change((signal) => projectsApi.rotateKey(scope, principal.id, lifetime, signal), "New token issued.", principal.name)}>
-                      Rotate
+                      Issue another token
                     </Button>
                   </div>}
                 </div>
-                <details className="rounded-lg bg-surface2/45 p-2.5 text-xs text-muted">
+                {!credentialId && !principal.revoked_at && <ProjectDisclosure title="Spending limit" description="Cap estimated spend across all tokens for this principal" defer>
+                  <MonthlyBudgetEditor target="key" disabled={disabled}
+                    path={`/v1/projects/${encodeURIComponent(scope.project_id)}/service-principals/${encodeURIComponent(principal.id)}/budget?${new URLSearchParams({ account_id: scope.account_id })}`} />
+                </ProjectDisclosure>}
+                {!credentialId && !principal.revoked_at && <ProjectDisclosure title="Routing guardrail" description="Constrain models, providers, and data handling" defer>
+                  <PrincipalGuardrailEditor disabled={disabled}
+                    path={`/v1/projects/${encodeURIComponent(scope.project_id)}/service-principals/${encodeURIComponent(principal.id)}/guardrail?${new URLSearchParams({ account_id: scope.account_id })}`} />
+                </ProjectDisclosure>}
+                <details key={credentialId ?? "all"} open={credentialId ? true : undefined} className="rounded-lg bg-surface2/45 p-2.5 text-xs text-muted">
                   <summary className="cursor-pointer font-medium">Token history and revocation</summary>
+                  {principal.scopes.includes("usage:read") && liveKeys.has(principal.id) && <p className="mt-2">
+                    <Link to="/docs/api/get/v1/key" className="font-medium text-brand hover:underline">Credential usage API</Link>
+                  </p>}
                   <ul className="mt-2 divide-y divide-border">
                     {tokens.map((key) => {
-                      const active = !principal.revoked_at && !key.revoked_at && Date.parse(key.expires_at) > now;
+                      const current = !principal.revoked_at && !key.revoked_at;
+                      const active = current && Date.parse(key.expires_at) > now;
+                      const budgetPath = `/v1/projects/${encodeURIComponent(scope.project_id)}/keys/${encodeURIComponent(key.id)}/budget?${new URLSearchParams({ account_id: scope.account_id })}`;
                       return (
-                        <li key={key.id} className="flex flex-wrap items-center justify-between gap-2 py-1.5">
-                          <span>{key.revoked_at ? "Revoked" : active ? "Expires" : "Expired"} {date.format(new Date(key.revoked_at ?? key.expires_at))}</span>
-                          {active && <Button type="button" variant="ghost" size="sm" disabled={disabled}
-                            onClick={() => {
-                              if (window.confirm(`Revoke this token for ${principal.name}?`)) {
-                                void change((signal) => projectsApi.revokeKey(scope, key.id, signal), "Token revoked.");
-                              }
-                            }}>Revoke token</Button>}
+                        <li key={key.id} className="space-y-2 py-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="wrap-anywhere">
+                              <code className="font-medium text-fg">{key.key_prefix}…</code>{" · "}
+                              {key.workload_binding && <span className="font-medium text-fg">Workload {key.workload_binding} · </span>}
+                              {key.revoked_at ? "Revoked" : active ? "Expires" : "Expired"} {date.format(new Date(key.revoked_at ?? key.expires_at))}
+                              {active && key.lifetime_policy_blocked && <span className="block text-xs text-muted">Blocked by lifetime policy</span>}
+                            </span>
+                            <div className="flex flex-wrap gap-1">
+                              {current && !key.workload_binding && <Button type="button" variant="ghost" size="sm" disabled={disabled}
+                                onClick={() => void change((signal) => projectsApi.rotateKey(scope, principal.id, lifetime, signal, key.id),
+                                  "Replacement token issued.", principal.name)}>Rotate token</Button>}
+                              {active && <Button type="button" variant="ghost" size="sm" disabled={disabled}
+                                onClick={() => {
+                                  if (window.confirm(`Revoke this token for ${principal.name}?`)) {
+                                    void change((signal) => projectsApi.revokeKey(scope, key.id, signal), "Token revoked.");
+                                  }
+                                }}>Revoke token</Button>}
+                            </div>
+                          </div>
+                          {active && (credentialId ? <div className="space-y-2 rounded-lg border border-border p-3">
+                            <p className="font-medium text-fg">Exact token spending limit</p>
+                            <MonthlyBudgetEditor target="credential" disabled={disabled} path={budgetPath} />
+                          </div> : <ProjectDisclosure title="Token spending limit" description="Cap this token’s estimated spend" defer>
+                            <MonthlyBudgetEditor target="credential" disabled={disabled}
+                              path={budgetPath} />
+                          </ProjectDisclosure>)}
                         </li>
                       );
                     })}
                   </ul>
-                  {!principal.revoked_at && <Button type="button" variant="ghost" size="sm" disabled={disabled}
+                  {!credentialId && !principal.revoked_at && <Button type="button" variant="ghost" size="sm" disabled={disabled}
                     onClick={() => {
                       if (window.confirm(`Revoke every token for ${principal.name}?`)) {
                         void change((signal) => projectsApi.revokePrincipal(scope, principal.id, signal), `${principal.name} was revoked.`);
@@ -210,11 +262,16 @@ function CreateKey({ disabled, onCreate }: { disabled: boolean; onCreate: (input
   const [expires, setExpires] = useState(String(lifetime));
   const [scopes, setScopes] = useState<KeyScope[]>(requestScopes);
   const [attach, setAttach] = useState(true);
+  const [budget, setBudget] = useState("");
+  const [period, setPeriod] = useState<BudgetPeriod>("monthly");
+  const limit = parseDollarCap(budget, maxMonthlyBudget);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!name.trim() || !scopes.length || disabled) return;
-    await onCreate({ name: name.trim(), scopes, client_ref: client.trim() || null, expires_in_days: Number(expires), attach });
+    if (!name.trim() || !scopes.length || disabled || limit === undefined) return;
+    await onCreate({ name: name.trim(), scopes, client_ref: client.trim() || null, expires_in_days: Number(expires), attach,
+      ...(limit !== null && { budget: { limit_usd_nanos: limit, period } }),
+    });
   }
 
   return (
@@ -234,6 +291,22 @@ function CreateKey({ disabled, onCreate }: { disabled: boolean; onCreate: (input
             <Input type="number" min={1} max={365} required value={expires} onChange={(event) => setExpires(event.target.value)} />
           </label>
         </div>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <label className="block min-w-0 space-y-1 text-sm font-medium">
+            Token budget (USD)
+            <Input value={budget} onChange={(event) => setBudget(event.target.value)} inputMode="decimal"
+              aria-invalid={limit === undefined} maxLength={17} placeholder="Unlimited" />
+          </label>
+          <label className="block min-w-0 space-y-1 text-sm font-medium">
+            Reset schedule
+            <Select value={period} onValueChange={(value) => setPeriod(value as BudgetPeriod)} disabled={disabled || limit === null}>
+              {Object.entries(budgetPeriods).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </Select>
+          </label>
+        </div>
+        {limit === undefined && <p role="alert" className="text-xs text-rose-600 dark:text-rose-300">
+          Enter a budget from $0 to $1,000,000 with up to nine decimal places.
+        </p>}
         <fieldset>
           <legend className="mb-2 text-sm font-medium">Permissions</legend>
           <div className="grid gap-2 sm:grid-cols-2">
@@ -253,7 +326,7 @@ function CreateKey({ disabled, onCreate }: { disabled: boolean; onCreate: (input
           <Checkbox checked={attach} onCheckedChange={setAttach} />
           Attach as project key
         </label>
-        <Button type="submit" disabled={!name.trim() || !scopes.length}>Issue key</Button>
+        <Button type="submit" disabled={!name.trim() || !scopes.length || limit === undefined}>Issue key</Button>
       </fieldset>
     </form>
   );

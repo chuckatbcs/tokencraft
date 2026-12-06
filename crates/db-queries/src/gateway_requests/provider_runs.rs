@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use ids::GatewayRequestId;
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 
-use super::{artifacts, connector_completions, RequestScope};
+use super::{artifacts, chat_session_routes, connector_completions, RequestScope};
 
 pub struct NewProviderRun<'a> {
     pub request: &'a GatewayRequestId,
@@ -10,6 +10,8 @@ pub struct NewProviderRun<'a> {
     pub upstream_model: &'a str,
     pub payload: &'a [u8],
     pub approved_fallback_targets: Option<&'a serde_json::Value>,
+    pub chat_session_digest: Option<&'a str>,
+    pub tool_quality_cohort: Option<&'a str>,
 }
 
 pub async fn create_provider_run<'e, E: PgExecutor<'e>>(
@@ -18,9 +20,10 @@ pub async fn create_provider_run<'e, E: PgExecutor<'e>>(
 ) -> sqlx::Result<()> {
     sqlx::query!(
         "INSERT INTO gateway_provider_runs (request_id, binding_digest, upstream_model, request_payload,
-                                            approved_fallback_targets)
-         VALUES ($1, $2, $3, $4, $5)",
+                                            approved_fallback_targets, chat_session_digest, tool_quality_cohort)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
         run.request.as_str(), run.binding_digest, run.upstream_model, run.payload, run.approved_fallback_targets,
+        run.chat_session_digest, run.tool_quality_cohort,
     )
     .execute(exec)
     .await?;
@@ -33,6 +36,8 @@ pub enum RunOutcome<'a> {
         outputs: i16,
         artifacts: &'a [artifacts::NewArtifact],
     },
+    /// Annotations have their own source-bound retention and no chat payload.
+    Classified { labels: &'a serde_json::Value },
     /// An accepted provider returned a terminal response that violated the request.
     InvalidCompletion(&'a str),
     Rejected(&'a str),
@@ -47,8 +52,15 @@ pub struct UpstreamObservation<'a> {
     pub finish_reason: Option<&'a str>,
     pub input_tokens: Option<i32>,
     pub output_tokens: Option<i32>,
+    pub input_image_tokens: Option<i32>,
+    pub input_text_tokens: Option<i32>,
+    pub reasoning_tokens: Option<i32>,
+    pub cached_input_tokens: Option<i32>,
+    pub cache_write_input_tokens: Option<i32>,
+    pub response_healing: Option<&'a str>,
     pub reported_usd_nanos: Option<i64>,
     pub partial_usage: bool,
+    pub tool_quality_outcome: Option<&'a str>,
 }
 
 pub async fn finish_provider_run(
@@ -82,12 +94,14 @@ pub(super) async fn finish_provider_run_in(
     let report_failed_completion = matches!(outcome, RunOutcome::InvalidCompletion(_))
         && (observation.input_tokens.is_some() || observation.output_tokens.is_some()
             || observation.reported_usd_nanos.is_some());
+    let labels = match &outcome { RunOutcome::Classified { labels } => Some(*labels), _ => None };
     let (state, failure_code, output, outputs, media) = match outcome {
         RunOutcome::Completed {
             payload,
             outputs,
             artifacts,
         } => ("succeeded", None, Some(payload), outputs, artifacts),
+        RunOutcome::Classified { .. } => ("succeeded", None, None, 1, &[][..]),
         RunOutcome::Rejected(code) | RunOutcome::InvalidCompletion(code) => ("failed", Some(code), None, 0, &[][..]),
         RunOutcome::Uncertain(code) => ("uncertain", Some(code), None, 0, &[][..]),
     };
@@ -106,7 +120,7 @@ pub(super) async fn finish_provider_run_in(
            AND (p.poll_deadline IS NULL OR p.poll_deadline > clock_timestamp())
            AND num_nonnulls(r.succeeded_at, r.failed_at, r.canceled_at) = 0
            AND (r.uncertain_at IS NULL OR (p.recheck_requested_at IS NOT NULL AND p.poll_deadline IS NOT NULL))
-         RETURNING r.account_id, r.adapter",
+         RETURNING r.account_id, r.adapter, p.chat_session_digest",
         request,
         state,
         lease,
@@ -114,14 +128,19 @@ pub(super) async fn finish_provider_run_in(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(row) = updated {
+        if output.is_some() && row.chat_session_digest.is_some() {
+            chat_session_routes::remember(conn, request).await?;
+        }
         let expiry = sqlx::query_scalar!(
             "UPDATE gateway_provider_runs SET request_payload = NULL, lease_until = NULL, error_code = $2,
+               chat_session_digest = NULL,
                response_payload = $3, result_expires_at = CASE
                  WHEN $3::bytea IS NOT NULL THEN coalesce(
                    (SELECT archive_at FROM gateway_content_history WHERE request_id = $1),
                    clock_timestamp() + CASE WHEN $9 THEN interval '24 hours' ELSE interval '1 hour' END) END,
                upstream_handle = coalesce($4::text, upstream_handle), reported_model = $5,
-               reported_provider = $6, finish_reason = $7, poll_after = NULL, poll_deadline = NULL,
+               reported_provider = $6, finish_reason = $7, response_healing = $10, poll_after = NULL, poll_deadline = NULL,
+               tool_quality_outcome = CASE WHEN tool_quality_cohort IS NOT NULL THEN coalesce(tool_quality_outcome, $11::text) END,
                poll_retry_after = NULL,
                queue_state = CASE WHEN accepted_at IS NOT NULL AND $8::text IN ('succeeded', 'failed')
                    THEN 'completed' ELSE queue_state END
@@ -129,14 +148,17 @@ pub(super) async fn finish_provider_run_in(
                (SELECT expires_at FROM gateway_content_history WHERE request_id = $1),
                result_expires_at) AS artifact_expiry",
             request, failure_code, output, observation.handle, observation.model, observation.provider, observation.finish_reason,
-            state, !media.is_empty(),
+            state, !media.is_empty(), observation.response_healing, observation.tool_quality_outcome,
         )
         .fetch_one(&mut *conn)
         .await?;
         if let Some(expires_at) = expiry {
             artifacts::insert(conn, request, expires_at, media).await?;
         }
-        if output.is_some() || observation.partial_usage || report_failed_completion {
+        if let Some(labels) = labels {
+            super::classifications::save_labels(conn, request, labels).await?;
+        }
+        if output.is_some() || labels.is_some() || observation.partial_usage || report_failed_completion {
             let source = match (row.adapter.as_str(), observation.partial_usage) {
                 ("openai_compatible_chat", true) => "local_chat_stream_partial",
                 ("openai_compatible_chat", false) => "local_chat_report",
@@ -148,11 +170,15 @@ pub(super) async fn finish_provider_run_in(
             };
             sqlx::query!(
                 "INSERT INTO gateway_usage_observations
-                   (account_id, request_id, attempt_number, source, amount_usd_nanos, output_count, reported_at, input_tokens, output_tokens)
-                 VALUES ($1, $2, 1, $3, $4, $5, clock_timestamp(), $6, $7)",
+                   (account_id, request_id, attempt_number, source, amount_usd_nanos, output_count, reported_at,
+                    input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens, reasoning_tokens,
+                    input_image_tokens, input_text_tokens)
+                 VALUES ($1, $2, 1, $3, $4, $5, clock_timestamp(), $6, $7, $8, $9, $10, $11, $12)",
                 row.account_id, request,
                 source,
                 observation.reported_usd_nanos, outputs, observation.input_tokens, observation.output_tokens,
+                observation.cached_input_tokens, observation.cache_write_input_tokens, observation.reasoning_tokens,
+                observation.input_image_tokens, observation.input_text_tokens,
             )
             .execute(conn)
             .await?;

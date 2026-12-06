@@ -15,6 +15,8 @@ use super::DemoConfig;
 mod activity;
 mod budget;
 mod contract;
+mod date_time;
+mod decision;
 mod endpoints;
 mod execution;
 mod graph;
@@ -25,6 +27,8 @@ mod management;
 mod parameters;
 mod planner;
 mod reuse;
+pub(super) mod review;
+mod rerank;
 pub(super) mod rollout;
 mod runner;
 mod tool_plugins;
@@ -32,6 +36,9 @@ mod tool_execution;
 pub(super) use tool_execution::matches_type as asset_matches_type;
 mod uploads;
 mod worker;
+mod web_fetch;
+mod web_retrieval;
+mod web_search;
 
 const MAX_ACTIVE_RUNS_PER_WORKFLOW: i64 = 10;
 const MAX_ACTIVE_RUNS_PER_APP: i64 = 2;
@@ -151,6 +158,10 @@ pub(super) fn router(security: Arc<Security>) -> Router<AppState> {
         .route(
             "/v1/projects/:project/workflows/:workflow/runs",
             get(endpoints::list_runs),
+        )
+        .route(
+            "/v1/projects/:project/workflows/:workflow/runs/:run/reviews/:node",
+            post(review::decide).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/v1/projects/:project/workflows/:workflow/apps",

@@ -10,15 +10,19 @@ pub(super) async fn verify_reservation(
     application: Option<&str>,
 ) -> ApiResult<()> {
     let limits = client_budgets::admission_limits(conn, scope, application).await?;
-    if !monthly_budget::within_limits(
+    let result = monthly_budget::within_limits(
         conn,
         scope,
-        policies.organization.policy.monthly_estimated_budget_usd_nanos,
-        policies.project.policy.monthly_estimated_budget_usd_nanos,
+        policies.organization.policy.scope_budgets(),
+        policies.project.policy.scope_budgets(),
         &limits.clients,
         None,
-    ).await? {
-        return Err(ApiError::BudgetExceeded);
+        None,
+    ).await?;
+    match result {
+        monthly_budget::BudgetCheck::WithinLimit => Ok(()),
+        monthly_budget::BudgetCheck::ClientExceeded => Err(ApiError::ClientBudgetExceeded),
+        monthly_budget::BudgetCheck::ScopeExceeded => Err(ApiError::ScopeBudgetExceeded),
+        monthly_budget::BudgetCheck::MonthlyExceeded | monthly_budget::BudgetCheck::PrincipalExceeded => Err(ApiError::BudgetExceeded),
     }
-    Ok(())
 }

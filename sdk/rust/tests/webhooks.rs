@@ -3,8 +3,8 @@ use hmac::{Hmac, Mac};
 use reqwest::header::HeaderMap;
 use sha2::Sha256;
 use tokencraft_sdk::{
-    verify_webhook, verify_workflow_webhook, VerificationError, WebhookKind, WebhookOptions,
-    WorkflowWebhookKind, WorkflowWebhookStatus,
+    verify_budget_webhook, verify_catalog_webhook, verify_otlp_test, verify_webhook, verify_webhook_test, verify_workflow_webhook,
+    BudgetWebhookScope, VerificationError, WebhookKind, WebhookOptions, WorkflowWebhookKind, WorkflowWebhookStatus,
 };
 
 const ID: &str = "whd_01m881w0c8np13xfvetqsbk8m0";
@@ -16,6 +16,126 @@ fn sign(key: &[u8; 32], body: &[u8]) -> String {
     mac.update(format!("{ID}.{NOW}.").as_bytes());
     mac.update(body);
     format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()))
+}
+
+#[test]
+fn verifies_catalog_release_without_accepting_previous_model_metadata() {
+    let key = [37; 32];
+    let secret = format!("whsec_{}", STANDARD.encode(key));
+    let options = WebhookOptions { now_seconds: Some(NOW), ..Default::default() };
+    let mut headers = HeaderMap::new();
+    headers.insert("webhook-id", ID.parse().unwrap());
+    headers.insert("webhook-timestamp", NOW.to_string().parse().unwrap());
+    let mut release = serde_json::json!({
+        "id": ID, "schema_version": 1, "type": "catalog.release", "occurred_at": "2026-11-24T12:00:00Z", "sequence": 43,
+        "data": {"project_id": REQUEST.replace("req_", "proj_"), "channel": "reviewed", "added_models": ["new-model"],
+                 "alias_promotions": [{"alias": "stable", "model": "new-model"}], "omitted_entries": 0},
+    });
+    let raw = serde_json::to_vec(&release).unwrap();
+    headers.insert("webhook-signature", sign(&key, &raw).parse().unwrap());
+    let event = verify_catalog_webhook(&headers, &raw, &[&secret], options).unwrap();
+    assert_eq!(event.sequence, 43);
+    assert_eq!(event.data.alias_promotions[0].model, "new-model");
+    release["data"]["alias_promotions"][0]["previous_model"] = "old-model".into();
+    let changed = serde_json::to_vec(&release).unwrap();
+    assert_eq!(verify_catalog_webhook(&headers, &changed, &[&secret], options).unwrap_err(), VerificationError::Signature);
+    headers.insert("webhook-signature", sign(&key, &changed).parse().unwrap());
+    assert_eq!(verify_catalog_webhook(&headers, &changed, &[&secret], options).unwrap_err(), VerificationError::Payload);
+}
+
+#[test]
+fn verifies_synthetic_webhook_and_otlp_tests_without_accepting_them_as_terminal_events() {
+    let key = [37; 32];
+    let secret = format!("whsec_{}", STANDARD.encode(key));
+    let options = WebhookOptions { now_seconds: Some(NOW), ..Default::default() };
+    let signed_headers = |body: &[u8]| {
+        let mut headers = HeaderMap::new();
+        headers.insert("webhook-id", ID.parse().unwrap());
+        headers.insert("webhook-timestamp", NOW.to_string().parse().unwrap());
+        headers.insert("webhook-signature", sign(&key, body).parse().unwrap());
+        headers
+    };
+    let mut webhook = serde_json::json!({
+        "id": ID, "schema_version": 1, "type": "webhook.test", "occurred_at": "2026-11-24T12:00:00Z",
+        "sequence": 1, "data": {"synthetic": true},
+    });
+    let body = serde_json::to_vec(&webhook).unwrap();
+    let headers = signed_headers(&body);
+    assert_eq!(verify_webhook_test(&headers, &body, &[&secret], options).unwrap().id, ID);
+    assert_eq!(verify_webhook(&headers, &body, &[&secret], options).unwrap_err(), VerificationError::Payload);
+    webhook["data"]["request_id"] = REQUEST.into();
+    let invalid_body = serde_json::to_vec(&webhook).unwrap();
+    assert_eq!(verify_webhook_test(&signed_headers(&invalid_body), &invalid_body, &[&secret], options).unwrap_err(), VerificationError::Payload);
+
+    let trace_id = "1".repeat(32);
+    let span_id = "2".repeat(16);
+    let mut otlp = serde_json::json!({"resourceSpans": [{
+        "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "tokencraft"}}]},
+        "scopeSpans": [{"scope": {"name": "tokencraft.webhook.verification"}, "spans": [{
+            "name": "tokencraft.webhook.test", "kind": 1, "traceId": trace_id, "spanId": span_id,
+            "startTimeUnixNano": "1795565000000000000", "endTimeUnixNano": "1795565000000000000",
+            "attributes": [{"key": "tokencraft.synthetic", "value": {"boolValue": true}}],
+        }]}],
+    }]});
+    let body = serde_json::to_vec(&otlp).unwrap();
+    let headers = signed_headers(&body);
+    let test = verify_otlp_test(&headers, &body, &[&secret], options).unwrap();
+    assert_eq!((test.id.as_str(), test.trace_id, test.span_id), (ID, trace_id, span_id));
+    assert_eq!(test.time_unix_nano, "1795565000000000000");
+    otlp["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"][0]["value"]["boolValue"] = false.into();
+    let changed = serde_json::to_vec(&otlp).unwrap();
+    assert_eq!(verify_otlp_test(&headers, &changed, &[&secret], options).unwrap_err(), VerificationError::Signature);
+    assert_eq!(verify_otlp_test(&signed_headers(&changed), &changed, &[&secret], options).unwrap_err(), VerificationError::Payload);
+}
+
+#[test]
+fn verifies_budget_webhook_threshold_evidence() {
+    let mut event = serde_json::json!({
+        "id": ID, "schema_version": 1, "type": "budget.threshold_reached",
+        "occurred_at": "2026-11-24T12:00:00Z", "sequence": 1,
+        "data": {"budget_alert_id": "88fcac40-8cbd-45c4-b976-ce768d090c3a", "project_id": REQUEST.replace("req_", "proj_"),
+                 "scope": "client", "subject_ref": "customer-42", "period": "monthly", "resets_at": "2026-12-01T00:00:00Z",
+                 "threshold_percent": 80, "reserved_usd_nanos": "8000000000", "limit_usd_nanos": "10000000000"},
+    });
+    let key = [37; 32];
+    let secret = format!("whsec_{}", STANDARD.encode(key));
+    let options = WebhookOptions { now_seconds: Some(NOW), ..Default::default() };
+    let mut headers = HeaderMap::new();
+    headers.insert("webhook-id", ID.parse().unwrap());
+    headers.insert("webhook-timestamp", NOW.to_string().parse().unwrap());
+    let raw = serde_json::to_vec(&event).unwrap();
+    headers.insert("webhook-signature", sign(&key, &raw).parse().unwrap());
+    let alert = verify_budget_webhook(&headers, &raw, &[&secret], options).unwrap();
+    assert_eq!(alert.data.scope, BudgetWebhookScope::Client);
+    assert_eq!(alert.data.reserved_usd_nanos, "8000000000");
+    assert_eq!(verify_webhook(&headers, &raw, &[&secret], options).unwrap_err(), VerificationError::Payload);
+
+    let mut verify_window = |scope, subject, period, reset: Option<&str>| {
+        let mut window = event.clone();
+        window["data"]["scope"] = scope;
+        window["data"]["subject_ref"] = subject;
+        window["data"]["period"] = period;
+        window["data"]["resets_at"] = reset.into();
+        let raw = serde_json::to_vec(&window).unwrap();
+        headers.insert("webhook-signature", sign(&key, &raw).parse().unwrap());
+        verify_budget_webhook(&headers, &raw, &[&secret], options)
+    };
+    for (period, reset) in [
+        ("daily", Some("2026-11-25T00:00:00Z")),
+        ("weekly", Some("2026-11-30T00:00:00Z")),
+        ("lifetime", None),
+    ] {
+        assert!(verify_window("client".into(), "customer-42".into(), period.into(), reset).is_ok());
+        assert!(verify_window("project".into(), serde_json::Value::Null, period.into(), reset).is_ok());
+        let invalid_reset = reset.is_none().then_some("2026-12-01T00:00:00Z");
+        assert_eq!(verify_window("project".into(), serde_json::Value::Null, period.into(), invalid_reset).unwrap_err(),
+                   VerificationError::Payload);
+    }
+
+    event["data"]["reserved_usd_nanos"] = "7999999999".into();
+    let raw = serde_json::to_vec(&event).unwrap();
+    headers.insert("webhook-signature", sign(&key, &raw).parse().unwrap());
+    assert_eq!(verify_budget_webhook(&headers, &raw, &[&secret], options).unwrap_err(), VerificationError::Payload);
 }
 
 #[test]

@@ -122,7 +122,7 @@ The dashboard compares consecutive samples from the same process to show respons
 
 ## Read the operational views
 
-Use **Compute** to scan live health, open incidents, and recent performance. Filter targets by name or health, or select a target to open its probe history. Use the range buttons and hover over the chart or focus it and use the arrow keys to inspect a sample. The **Scope** filter controls database-backed views while fleet probes remain cell-wide. **Auto-refresh** can be paused during triage. The console remembers its light or dark theme locally.
+Use **Compute** to scan live health, open incidents, and recent performance. Filter targets by name or health, or select a target to open its probe history. Use the range buttons and hover over the chart or focus it and use the arrow keys to inspect a sample. The **Scope** filter controls database-backed views while fleet probes remain cell-wide. **Auto-refresh** can be paused during triage. On smaller screens, use **Operations navigation** to switch views. The console starts in dark mode and remembers the theme you choose.
 
 Point the libpq service at the cell's primary database to observe the [cell admission pause](../../docs/deployment.md#pause-new-admissions-in-a-cell). The collector reports the admission state as unknown on a PostgreSQL standby, where replay can lag behind the primary. While paused, **Cell drain** shows unresolved requests, active workflows, and pending webhooks across the whole cell, including providers and projects outside the filters. Each count stops at 5,001. The admission badge becomes unknown when the sample expires, including while auto-refresh is off. Continue to use the cutover runbook to coordinate writers and verify the recovery point.
 

@@ -12,6 +12,12 @@ pub(crate) struct GatewayError {
   error: GatewayErrorDetail,
 }
 
+impl GatewayError {
+  pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    Self { error: GatewayErrorDetail { code, message: message.into() } }
+  }
+}
+
 #[derive(Serialize, ToSchema)]
 struct GatewayErrorDetail {
   code: &'static str,
@@ -19,6 +25,10 @@ struct GatewayErrorDetail {
 }
 
 pub(crate) const MONTHLY_BUDGET_MESSAGE: &str = "request would exceed the monthly estimated budget";
+pub(crate) const SCOPE_BUDGET_MESSAGE: &str = "request would exceed an organization or project estimated budget";
+pub(crate) const CLIENT_BUDGET_MESSAGE: &str = "request would exceed the client's estimated budget";
+pub(crate) const CREDENTIAL_BUDGET_MESSAGE: &str = "request would exceed this API key's estimated budget";
+pub(crate) const PRINCIPAL_BUDGET_MESSAGE: &str = "request would exceed the service principal's estimated budget";
 pub(crate) const PROVIDER_CREDENTIAL_MESSAGE: &str = "save an active provider key for this project or organization";
 pub(crate) const ACTIVE_REQUEST_LIMIT_MESSAGE: &str = "active request limit reached. Retry after outstanding work completes";
 pub(crate) const SUBMISSION_RATE_MESSAGE: &str = "organization submission rate limit reached";
@@ -30,10 +40,26 @@ pub(crate) const EXPORT_CAPACITY_MESSAGE: &str = "event exports are busy; retry 
 pub(crate) const ARTIFACT_DOWNLOAD_CAPACITY_MESSAGE: &str = "artifact downloads are busy; retry shortly";
 pub(crate) const PASSWORD_CAPACITY_MESSAGE: &str = "password processing is busy; retry shortly";
 pub(crate) const IMAGE_CAPACITY_MESSAGE: &str = "image processing is busy; retry this upload";
+pub(crate) const OUTBOUND_CHAT_TEXT_BLOCKED: &str = "outbound_chat_text_blocked";
+
+#[derive(Clone, Copy, Debug)]
+pub enum PdfTextError {
+  Disabled,
+  Unavailable,
+  Busy,
+  Invalid,
+  Empty,
+  OcrEmpty,
+  Limit,
+}
 
 #[derive(Debug)]
 pub enum ApiError {
   BadRequest(String),
+  ChatRouteUnavailable(AdmissionRejection, String),
+  ContextLengthExceeded,
+  MaxCompletionTokensExceeded,
+  OutboundChatTextBlocked(String),
   Unauthorized(String),
   Forbidden(String),
   NotFound(String),
@@ -42,6 +68,10 @@ pub enum ApiError {
   ArchiveRetrievalRequired(String),
   QuoteStale,
   BudgetExceeded,
+  ScopeBudgetExceeded,
+  ClientBudgetExceeded,
+  CredentialBudgetExceeded,
+  PrincipalBudgetExceeded,
   ManagedCreditsPaused,
   InsufficientCredits,
   ActiveRequestLimit { retry_after_seconds: Option<u8> },
@@ -58,6 +88,7 @@ pub enum ApiError {
   ModelReviewsBusy,
   ArtifactDownloadCapacity,
   InputAssetCapacity,
+  PdfText(PdfTextError),
   ReceiptRecoveryBusy,
   StatusReadBusy,
   ResultReadBusy,
@@ -73,16 +104,59 @@ pub enum ApiError {
   Internal(String),
 }
 
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ChatAdmissionRejection)]
+pub enum AdmissionRejection {
+  NoEligibleOffer,
+  ProviderPolicy,
+  DataHandling,
+  EstimateCap,
+  OfferRequirements,
+  ProviderCredential,
+  ContextLimit,
+  OutboundContentPolicy,
+  OrganizationOrProjectBudget,
+  ClientBudget,
+  PrincipalBudget,
+  CredentialBudget,
+  ManagedCredits,
+  Capacity,
+}
+
+impl ApiError {
+  pub(crate) fn admission_rejection(&self) -> Option<AdmissionRejection> {
+    Some(match self {
+      Self::ChatRouteUnavailable(reason, _) => *reason,
+      Self::ProviderCredentialUnavailable => AdmissionRejection::ProviderCredential,
+      Self::ContextLengthExceeded | Self::MaxCompletionTokensExceeded => AdmissionRejection::ContextLimit,
+      Self::OutboundChatTextBlocked(_) => AdmissionRejection::OutboundContentPolicy,
+      Self::BudgetExceeded | Self::ScopeBudgetExceeded => AdmissionRejection::OrganizationOrProjectBudget,
+      Self::ClientBudgetExceeded => AdmissionRejection::ClientBudget,
+      Self::PrincipalBudgetExceeded => AdmissionRejection::PrincipalBudget,
+      Self::CredentialBudgetExceeded => AdmissionRejection::CredentialBudget,
+      Self::ManagedCreditsPaused | Self::InsufficientCredits => AdmissionRejection::ManagedCredits,
+      Self::ActiveRequestLimit { .. } | Self::SubmissionRateLimit(_) | Self::AdmissionsPaused => AdmissionRejection::Capacity,
+      _ => return None,
+    })
+  }
+}
+
 impl ApiError {
   pub(crate) fn status(&self) -> StatusCode {
     match self {
-      Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+      Self::BadRequest(_) | Self::ContextLengthExceeded | Self::MaxCompletionTokensExceeded => StatusCode::BAD_REQUEST,
+      Self::ChatRouteUnavailable(AdmissionRejection::ProviderPolicy, _) => StatusCode::FORBIDDEN,
+      Self::ChatRouteUnavailable(_, _) => StatusCode::BAD_REQUEST,
+      Self::PdfText(PdfTextError::Invalid | PdfTextError::Empty | PdfTextError::OcrEmpty | PdfTextError::Limit) => StatusCode::BAD_REQUEST,
+      Self::PdfText(PdfTextError::Disabled | PdfTextError::Unavailable | PdfTextError::Busy) => StatusCode::SERVICE_UNAVAILABLE,
       Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-      Self::Forbidden(_) => StatusCode::FORBIDDEN,
+      Self::Forbidden(_) | Self::OutboundChatTextBlocked(_) => StatusCode::FORBIDDEN,
       Self::NotFound(_) => StatusCode::NOT_FOUND,
       Self::Conflict(_) => StatusCode::CONFLICT,
       Self::ArchiveRetrievalRequired(_) => StatusCode::CONFLICT,
-      Self::QuoteStale | Self::BudgetExceeded => StatusCode::CONFLICT,
+      Self::QuoteStale | Self::BudgetExceeded | Self::ScopeBudgetExceeded | Self::ClientBudgetExceeded | Self::CredentialBudgetExceeded
+        | Self::PrincipalBudgetExceeded => StatusCode::CONFLICT,
       Self::ManagedCreditsPaused => StatusCode::CONFLICT,
       Self::InsufficientCredits => StatusCode::PAYMENT_REQUIRED,
       Self::ActiveRequestLimit { .. } | Self::SubmissionRateLimit(_)
@@ -102,6 +176,11 @@ impl ApiError {
   pub(crate) fn code(&self) -> &'static str {
     match self {
       Self::BadRequest(_) => "bad_request",
+      Self::ChatRouteUnavailable(AdmissionRejection::ProviderPolicy, _) => "forbidden",
+      Self::ChatRouteUnavailable(_, _) => "bad_request",
+      Self::ContextLengthExceeded => "context_length_exceeded",
+      Self::MaxCompletionTokensExceeded => "max_completion_tokens_exceeded",
+      Self::OutboundChatTextBlocked(_) => OUTBOUND_CHAT_TEXT_BLOCKED,
       Self::Unauthorized(_) => "unauthorized",
       Self::Forbidden(_) => "forbidden",
       Self::NotFound(_) => "not_found",
@@ -109,6 +188,10 @@ impl ApiError {
       Self::ArchiveRetrievalRequired(_) => "archive_retrieval_required",
       Self::QuoteStale => "quote_stale",
       Self::BudgetExceeded => "monthly_budget_exceeded",
+      Self::ScopeBudgetExceeded => "scope_budget_exceeded",
+      Self::ClientBudgetExceeded => "client_budget_exceeded",
+      Self::CredentialBudgetExceeded => "credential_budget_exceeded",
+      Self::PrincipalBudgetExceeded => "principal_budget_exceeded",
       Self::ManagedCreditsPaused => "managed_credits_paused",
       Self::InsufficientCredits => "insufficient_managed_credits",
       Self::ActiveRequestLimit { .. } => "active_request_limit",
@@ -125,6 +208,14 @@ impl ApiError {
       Self::ModelReviewsBusy => "model_reviews_busy",
       Self::ArtifactDownloadCapacity => "artifact_download_capacity",
       Self::InputAssetCapacity => "input_asset_capacity",
+      Self::PdfText(problem) => match problem {
+        PdfTextError::Disabled => "pdf_text_disabled",
+        PdfTextError::Unavailable => "pdf_text_unavailable",
+        PdfTextError::Busy => "pdf_text_busy",
+        PdfTextError::Invalid => "pdf_text_invalid",
+        PdfTextError::Empty | PdfTextError::OcrEmpty => "pdf_text_empty",
+        PdfTextError::Limit => "pdf_text_limit",
+      },
       Self::ReceiptRecoveryBusy => "receipt_recovery_busy",
       Self::StatusReadBusy => "status_read_busy",
       Self::ResultReadBusy => "result_read_busy",
@@ -142,8 +233,14 @@ impl ApiError {
 
   pub(crate) fn message(&self) -> &str {
     match self {
+      Self::ContextLengthExceeded => "the combined input and requested completion exceeds the offer context length",
+      Self::MaxCompletionTokensExceeded => "the requested completion exceeds the offer token limit",
       Self::QuoteStale => QUOTE_STALE_MESSAGE,
       Self::BudgetExceeded => MONTHLY_BUDGET_MESSAGE,
+      Self::ScopeBudgetExceeded => SCOPE_BUDGET_MESSAGE,
+      Self::ClientBudgetExceeded => CLIENT_BUDGET_MESSAGE,
+      Self::CredentialBudgetExceeded => CREDENTIAL_BUDGET_MESSAGE,
+      Self::PrincipalBudgetExceeded => PRINCIPAL_BUDGET_MESSAGE,
       Self::ManagedCreditsPaused => "New runs using TokenCraft credits are paused.",
       Self::InsufficientCredits => "There are insufficient available TokenCraft credits for this run.",
       Self::ActiveRequestLimit { .. } => ACTIVE_REQUEST_LIMIT_MESSAGE,
@@ -160,6 +257,15 @@ impl ApiError {
       Self::ModelReviewsBusy => "Community reviews are busy. Try again in 2 seconds.",
       Self::ArtifactDownloadCapacity => ARTIFACT_DOWNLOAD_CAPACITY_MESSAGE,
       Self::InputAssetCapacity => "Input asset reads are busy. Retry with the same idempotency key.",
+      Self::PdfText(problem) => match problem {
+        PdfTextError::Disabled => "Local PDF text extraction is disabled.",
+        PdfTextError::Unavailable => "The local PDF text extractor is unavailable or exceeded its processing deadline.",
+        PdfTextError::Busy => "Local PDF text extraction is busy. Retry with the same idempotency key.",
+        PdfTextError::Invalid => "The upload could not be read as a supported, unencrypted PDF.",
+        PdfTextError::Empty => "The PDF has no extractable text. Supply a PDF with a text layer.",
+        PdfTextError::OcrEmpty => "Local OCR found no readable text. Supply a clearer scan.",
+        PdfTextError::Limit => "The PDF exceeds the local text extraction size or page limit.",
+      },
       Self::ReceiptRecoveryBusy => "Receipt recovery is busy. Retry the lookup with the same idempotency key.",
       Self::StatusReadBusy => "Status reads are busy. Retry the same read in 2 seconds.",
       Self::ResultReadBusy => "Result reads are busy. Retry the same read in 2 seconds.",
@@ -170,6 +276,8 @@ impl ApiError {
       Self::ImageCapacity => IMAGE_CAPACITY_MESSAGE,
       Self::DatabaseBusy => "Database work is busy. Retry after 2 seconds.",
       Self::BadRequest(m)
+      | Self::ChatRouteUnavailable(_, m)
+      | Self::OutboundChatTextBlocked(m)
       | Self::Unauthorized(m)
       | Self::Forbidden(m)
       | Self::NotFound(m)
@@ -191,6 +299,7 @@ impl ApiError {
         HeaderValue::from_str(&seconds.to_string()).ok()
       }
       Self::AdmissionsPaused => Some(HeaderValue::from_static("5")),
+      Self::PdfText(PdfTextError::Busy) => Some(HeaderValue::from_static("2")),
       Self::ExportCapacity | Self::ArtifactDownloadCapacity | Self::InputAssetCapacity | Self::PasswordCapacity
       | Self::ImageCapacity | Self::UsageCapacity | Self::RequestHistoryCapacity
       | Self::RoutingEvidenceBusy | Self::ModelReviewsBusy | Self::ReceiptRecoveryBusy
@@ -213,7 +322,7 @@ impl IntoResponse for ApiError {
       }
       other => other.message().to_string(),
     };
-    let body = Json(GatewayError { error: GatewayErrorDetail { code: self.code(), message: public_message } });
+    let body = Json(GatewayError::new(self.code(), public_message));
     let mut response = (self.status(), body).into_response();
     if let Some(retry_after) = self.retry_after() {
       response.headers_mut().insert(RETRY_AFTER, retry_after);

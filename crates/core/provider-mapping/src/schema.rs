@@ -149,6 +149,42 @@ impl Registry {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::Registry;
+    use serde_json::json;
+
+    #[test]
+    fn web_fetch_contract_accepts_cached_text_and_an_explicit_miss() {
+        let registry = Registry::builtin().unwrap();
+        let url = "https://example.test/overview";
+        assert!(registry.validate_input("web_fetch", &json!({"type":"web_fetch", "url":url})).is_ok());
+        assert!(registry.validate_input("web_fetch", &json!({"type":"web_search", "url":url})).is_err());
+        let result = registry.definition("web_fetch", true).unwrap();
+        assert!(result.validate(&json!({"type":"web_fetch", "page":null}), "$").is_ok());
+        let mut hit = json!({"type":"web_fetch", "page":{
+            "url":url, "text":"Cached page body.", "source":"cached", "truncated":false,
+        }});
+        assert!(result.validate(&hit, "$").is_ok());
+        hit["page"]["source"] = json!("live");
+        assert!(result.validate(&hit, "$").is_err());
+    }
+
+    #[test]
+    fn rerank_connector_contract_keeps_text_and_only_accepts_resolved_images() {
+        let registry = Registry::builtin().unwrap();
+        let mut value = json!({"type":"rerank", "query":"the garden", "documents":[
+            "Text passage", {"image":{"media_type":"image/png","data_base64":"iVBO"},"text":"Caption"},
+        ], "top_n":2});
+        assert!(registry.validate_input("rerank", &value).is_ok());
+        value["documents"][1]["image"] = json!({"type":"upload", "id":"asset_fixture"});
+        assert!(registry.validate_input("rerank", &value).is_err());
+        let result = registry.definition("rerank", true).unwrap();
+        assert!(result.validate(&json!({"type":"rerank","ranking":[{"index":1,"score":-0.12}]}), "$").is_ok());
+        assert!(result.validate(&json!({"type":"rerank","ranking":[{"index":64,"score":0.9}]}), "$").is_err());
+    }
+}
+
 impl Schema {
     fn check(&self) -> Result<()> {
         if let Types::Multiple(kinds) = &self.types {

@@ -10,19 +10,34 @@ pub mod assets;
 mod cancel_mock_attempts;
 mod cancel_request;
 pub mod content_history;
+pub mod metadata;
+pub mod response_context;
 pub mod content_restores;
+pub mod chat_session_routes;
+pub mod request_sessions;
 pub mod chat_streams;
+pub mod inline_routing;
+pub mod classifications;
+pub mod budget_alerts;
 pub mod client_budgets;
+pub mod credential_budget;
 pub mod compute_attempts;
 pub mod connector_completions;
 mod complete_mock_attempts;
 mod dispatch_mock_requests;
 pub mod queued_runs;
+pub mod image_previews;
 pub mod queue_cooldowns;
 mod queue_turns;
 mod provider_submission;
 pub(crate) use queue_turns::lock_submission_lanes;
 pub mod route_performance;
+pub mod effective_cost;
+pub mod router_activity;
+pub mod routing_impact;
+pub mod model_retirement_impact;
+pub mod endpoint_performance;
+pub mod tool_quality;
 mod trace_baseline;
 pub use trace_baseline::trace_baseline;
 mod find_admission;
@@ -45,20 +60,28 @@ pub use dispatch_mock_requests::dispatch_mock_requests;
 pub use find_admission::{find_admission, lock_admission_key, AdmissionKey};
 pub use find_request_location::find_request_location;
 pub use insert_request::{insert_request, NewGatewayRequest, RequestCorrelation};
-pub use list_requests::{get_request, get_request_trace, list_requests, RequestFilter};
+pub use list_requests::{
+    connector_progress, get_request, get_request_trace, list_requests, request_histogram,
+    RequestFilter, RequestHistogramDay,
+};
+pub mod upstream_history;
 pub use provider_claims::{claim_provider_run, ClaimedProviderRun, SubmitBindings};
-pub use provider_submission::{begin_provider_submission, DispatchAuthorization};
+pub use provider_submission::{begin_classifier_submission, begin_provider_submission, begin_response_continuation,
+    begin_rerank_submission, begin_synthesis_submission, DispatchAuthorization};
 pub use provider_runs::*;
 pub use read_snapshot::read_snapshot;
 pub use recheck_provider::{recheck_provider, Recheck};
 pub use remove_content::{expire_results, remove_content, ContentRemoval};
-pub use report_usage::{report_usage, UsageFilter, UsageRow};
+pub use report_usage::{report_credential_usage, report_usage, UsageClassification, UsageFilter, UsageRow};
 pub use rollout_backlog::{binding_dependencies, BindingDependency};
 
 pub struct Admission {
     pub id: GatewayRequestId,
     pub intent_digest: String,
     pub trace_id: Option<String>,
+    pub resolved_model: Option<String>,
+    pub context_compression: Option<serde_json::Value>,
+    pub tool_result_clipping: Option<serde_json::Value>,
 }
 
 pub struct RequestLocation {
@@ -111,8 +134,10 @@ pub struct RequestRow {
     pub api_key_ref: Option<String>,
     pub credential_id: Option<String>,
     pub app_ref: Option<String>,
+    pub model: String,
     pub provider: String,
     pub fallback_estimate: Option<i64>,
+    pub fallback_offer_id: Option<String>,
     pub status: RequestStatus,
     pub cost_state: CostState,
     pub webhook_subscription_id: Option<String>,
@@ -131,11 +156,17 @@ pub struct RequestRow {
     pub reported_model: Option<String>,
     pub reported_provider: Option<String>,
     pub finish_reason: Option<String>,
+    pub response_healing: Option<String>,
     pub error_code: Option<String>,
     pub result_expires_at: Option<DateTime<Utc>>,
     pub content_removed_at: Option<DateTime<Utc>>,
     pub input_tokens: Option<i32>,
     pub output_tokens: Option<i32>,
+    pub input_image_tokens: Option<i32>,
+    pub input_text_tokens: Option<i32>,
+    pub cached_input_tokens: Option<i32>,
+    pub reasoning_tokens: Option<i32>,
+    pub cache_write_input_tokens: Option<i32>,
     pub upstream_usd_nanos: Option<i64>,
     pub charge_unit: Option<String>,
     pub charge_quantity: Option<String>,
@@ -170,6 +201,8 @@ pub struct RequestRow {
 pub struct RequestTraceRow {
     #[sqlx(flatten)]
     pub request: RequestRow,
+    pub routing_decision_us: Option<i64>,
+    pub routing_decision_source: Option<String>,
     pub route_retries: Option<serde_json::Value>,
     pub compute_attempts: Option<serde_json::Value>,
 }

@@ -43,7 +43,15 @@ BEGIN
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'public' AND c.relowner = migration_owner
           AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
-          AND c.relname NOT IN ('_sqlx_migrations', 'gateway_schema_compatibility', 'gateway_admission_control')
+          AND c.relname NOT IN ('_sqlx_migrations', 'gateway_schema_compatibility', 'gateway_admission_control',
+                                'gateway_chat_preset_versions', 'gateway_evaluation_suite_versions', 'gateway_evaluation_batch_bindings',
+                                'gateway_budget_alerts',
+                                'gateway_classifier_versions', 'gateway_classifications',
+                                'gateway_management_keys', 'gateway_management_key_receipts', 'gateway_catalog_watches',
+                                'gateway_catalog_releases', 'gateway_inference_apps', 'gateway_inference_authorizations',
+                                'gateway_request_metadata', 'gateway_response_context', 'gateway_dispatch_offer_holds',
+                                'gateway_provider_dispatch_evidence',
+                                'workflow_run_review_requests', 'workflow_run_review_decisions')
           AND c.relname NOT IN ('gateway_credit_accounts', 'gateway_credit_holds', 'gateway_credit_postings',
                                 'gateway_credit_admission_control')
           AND c.relname NOT LIKE 'gateway_checkout_%'
@@ -58,6 +66,76 @@ BEGIN
                                relation.relname, runtime_name);
         END CASE;
     END LOOP;
+
+    FOREACH metadata_name IN ARRAY ARRAY['gateway_chat_preset_versions', 'gateway_evaluation_suite_versions',
+                                         'gateway_evaluation_batch_bindings', 'gateway_budget_alerts',
+                                         'gateway_classifier_versions', 'gateway_classifications',
+                                         'gateway_management_key_receipts', 'gateway_catalog_releases',
+                                         'gateway_inference_apps', 'gateway_provider_dispatch_evidence',
+                                         'workflow_run_review_requests', 'workflow_run_review_decisions']
+    LOOP
+        metadata := to_regclass(format('public.%I', metadata_name));
+        CONTINUE WHEN metadata IS NULL;
+        IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = metadata AND relowner = migration_owner) THEN
+            RAISE EXCEPTION 'The migration role must own public.%', metadata_name;
+        END IF;
+        EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, %I', metadata_name, runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT ON TABLE public.%I TO %I', metadata_name, runtime_name);
+        IF EXISTS (
+            SELECT 1 FROM pg_roles WHERE pg_has_role(runtime_oid, oid, 'SET')
+              AND (has_table_privilege(oid, metadata, 'UPDATE, DELETE, TRUNCATE, TRIGGER, MAINTAIN')
+                   OR has_any_column_privilege(oid, metadata, 'UPDATE'))
+        ) THEN
+            RAISE EXCEPTION 'Runtime role can mutate append-only rows in public.%', metadata_name;
+        END IF;
+    END LOOP;
+
+    IF to_regclass('public.gateway_inference_authorizations') IS NOT NULL THEN
+        EXECUTE format('REVOKE ALL ON TABLE public.gateway_inference_authorizations FROM PUBLIC, %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON TABLE public.gateway_inference_authorizations TO %I', runtime_name);
+        EXECUTE format('GRANT UPDATE (consumed_at) ON TABLE public.gateway_inference_authorizations TO %I', runtime_name);
+    END IF;
+
+    IF to_regclass('public.gateway_request_metadata') IS NOT NULL THEN
+        EXECUTE format('REVOKE ALL ON TABLE public.gateway_request_metadata FROM PUBLIC, %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON TABLE public.gateway_request_metadata TO %I', runtime_name);
+    END IF;
+
+    IF to_regclass('public.gateway_response_context') IS NOT NULL THEN
+        EXECUTE format('REVOKE ALL ON TABLE public.gateway_response_context FROM PUBLIC, %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON TABLE public.gateway_response_context TO %I', runtime_name);
+    END IF;
+
+    IF to_regclass('public.gateway_dispatch_offer_holds') IS NOT NULL THEN
+        EXECUTE format('REVOKE ALL ON TABLE public.gateway_dispatch_offer_holds FROM PUBLIC, %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON TABLE public.gateway_dispatch_offer_holds TO %I', runtime_name);
+    END IF;
+
+    IF to_regclass('public.gateway_catalog_watches') IS NOT NULL THEN
+        EXECUTE format('REVOKE ALL ON TABLE public.gateway_catalog_watches FROM PUBLIC, %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE (revision, added_models, alias_promotions, read_through, updated_at) ON public.gateway_catalog_watches TO %I', runtime_name);
+    END IF;
+
+    metadata := to_regclass('public.gateway_management_keys');
+    IF metadata IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = metadata AND relowner = migration_owner) THEN
+            RAISE EXCEPTION 'The migration role must own public.gateway_management_keys';
+        END IF;
+        EXECUTE format('REVOKE ALL ON TABLE public.gateway_management_keys FROM PUBLIC, %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE (revoked_at) ON public.gateway_management_keys TO %I', runtime_name);
+        IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = metadata AND attname = 'last_used_at' AND NOT attisdropped) THEN
+            EXECUTE format('GRANT UPDATE (last_used_at) ON public.gateway_management_keys TO %I', runtime_name);
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM pg_roles r WHERE pg_has_role(runtime_oid, r.oid, 'SET')
+              AND (has_table_privilege(r.oid, metadata, 'UPDATE, DELETE, TRUNCATE, TRIGGER, MAINTAIN')
+                   OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = metadata AND a.attnum > 0
+                       AND NOT a.attisdropped AND a.attname NOT IN ('revoked_at', 'last_used_at')
+                       AND has_column_privilege(r.oid, metadata, a.attname, 'UPDATE')))
+        ) THEN
+            RAISE EXCEPTION 'Runtime role can alter management key authority';
+        END IF;
+    END IF;
 
     IF to_regclass('public.gateway_credit_accounts') IS NOT NULL THEN
         EXECUTE format('REVOKE ALL ON FUNCTION public.gateway_credit_grant(text, text, bigint)

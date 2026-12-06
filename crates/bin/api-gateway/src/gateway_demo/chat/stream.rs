@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
-    anthropic, read_completion, request_headers, requests, responses, result_removed,
-    supported_finish_reason, wait_for_change, AcceptedRequest, ChatError, ReadAccess, RequestStatus, Wire,
+    anthropic, read_completion, request_headers, requests, responses, result_removed, routing_metadata,
+    supported_finish_reason, wait_for_change, AcceptedRequest, ChatError, ReadAccess, RequestStatus, Usage, Wire,
     X_SHOULD_RETRY,
 };
 use crate::error::ApiError;
@@ -31,10 +31,12 @@ pub(super) fn response(
     state: AppState,
     runtime: Arc<ProviderRuntime>,
     accepted: AcceptedRequest,
-    model: String,
+    model: Option<String>,
     read: ReadAccess,
     wire: Wire,
     permit: OwnedSemaphorePermit,
+    has_metadata: bool,
+    include_routing: bool,
 ) -> Response {
     let mut response = request_headers(&accepted);
     response.insert(X_SHOULD_RETRY, HeaderValue::from_static("false"));
@@ -46,6 +48,8 @@ pub(super) fn response(
         model,
         read,
         wire,
+        has_metadata,
+        include_routing,
     };
     let (send, receive) = mpsc::channel(8);
     tokio::spawn(reader.run(send, permit));
@@ -60,9 +64,11 @@ struct Reader {
     state: AppState,
     runtime: Arc<ProviderRuntime>,
     accepted: AcceptedRequest,
-    model: String,
+    model: Option<String>,
     read: ReadAccess,
     wire: Wire,
+    has_metadata: bool,
+    include_routing: bool,
 }
 
 impl Reader {
@@ -166,21 +172,25 @@ impl Reader {
                 self.read.confirm_content(&self.state, id).await?;
             }
             let created = page.created_at.timestamp();
+            let model = self.model.as_deref().unwrap_or(&page.model);
+            let has_output = !page.chunks.is_empty() || page.status == RequestStatus::Succeeded;
             let lifecycle = match &self.wire {
                 Wire::Chat { .. } | Wire::Anthropic => None,
                 Wire::Responses(settings) => Some(responses::TextLifecycle {
+                    service_tier: None,
                     request: id.as_str(),
-                    model: &self.model,
+                    model,
                     created,
                     settings,
                 }),
             };
-            if !response_started {
+            if !response_started && (self.model.is_some() || has_output) {
                 let sent = if let Some(lifecycle) = lifecycle.as_ref() {
-                    self.emit_all(delivery, responses_stream.created(lifecycle))
+                    let metadata = self.read.metadata(&self.state, &self.runtime, id, self.has_metadata).await?;
+                    self.emit_all(delivery, responses_stream.created(lifecycle, metadata))
                         .await?
                 } else if matches!(self.wire, Wire::Anthropic) {
-                    self.emit(delivery, anthropic_stream.start(id.as_str(), &self.model))
+                    self.emit(delivery, anthropic_stream.start(id.as_str(), model))
                         .await?
                 } else {
                     true
@@ -192,13 +202,15 @@ impl Reader {
             }
             if matches!(self.wire, Wire::Chat { .. })
                 && !item_started
-                && (!page.chunks.is_empty() || page.status == RequestStatus::Succeeded)
+                && has_output
             {
                 let sent = self
                     .emit_chat(
                         delivery,
+                        model,
                         created,
                         json!([choice(json!({"role":"assistant"}), Value::Null)]),
+                        None,
                         None,
                     )
                     .await?;
@@ -209,7 +221,7 @@ impl Reader {
             }
             let more = page.chunks.len() == chat_streams::PAGE_SIZE;
             for chunk in page.chunks {
-                let delta = self
+                let mut delta = self
                     .runtime
                     .payloads
                     .open(
@@ -234,10 +246,17 @@ impl Reader {
                             .await?
                     }
                     None => {
+                        let logprobs = delta.logprobs.take();
+                        let mut output = choice(json!(delta), Value::Null);
+                        if let Some(logprobs) = logprobs {
+                            output["logprobs"] = json!(logprobs);
+                        }
                         self.emit_chat(
                             delivery,
+                            model,
                             created,
-                            json!([choice(json!(delta), Value::Null)]),
+                            json!([output]),
+                            None,
                             None,
                         )
                         .await?
@@ -263,16 +282,19 @@ impl Reader {
                     self.read.confirm(&self.state).await?;
                     self.read.confirm_content(&self.state, id).await?;
                     let completion = completion?;
-                    let tokens = completion.input_tokens.zip(completion.output_tokens);
+                    let usage = Usage::from_completion(&completion);
                     let result: ChatResult = requests::decode_provider_result(&self.runtime, id, &completion.payload)?;
                     if result.text.len() != sent_bytes {
                         return Err(stream_unavailable());
                     }
+                    let routing = routing_metadata::load(self.include_routing, &self.state, scope, id,
+                        routing_metadata::Stage::Terminal).await;
                     if let Some(lifecycle) = &lifecycle {
                         let reason = supported_finish_reason(result.finish_reason.as_deref())?;
                         let completed_at = completion.succeeded_at.timestamp();
+                        let metadata = self.read.metadata(&self.state, &self.runtime, id, self.has_metadata).await?;
                         let response =
-                            lifecycle.terminal(result, reason, completed_at, tokens);
+                            lifecycle.terminal(result, reason, completed_at, usage, metadata).with_routing(routing);
                         self.emit_all(delivery, responses_stream.finish(lifecycle, response))
                             .await?;
                         return Ok(());
@@ -281,10 +303,10 @@ impl Reader {
                         let reason = supported_finish_reason(result.finish_reason.as_deref())?;
                         let envelope = anthropic::Envelope::terminal(
                             id.as_str(),
-                            &self.model,
+                            model,
                             result,
                             reason,
-                            tokens,
+                            usage.map(Usage::token_pair),
                         )?;
                         self.emit_all(delivery, anthropic_stream.finish(envelope))
                             .await?;
@@ -293,9 +315,11 @@ impl Reader {
                     if !self
                         .emit_chat(
                             delivery,
+                            model,
                             created,
                             json!([choice(json!({}), json!(result.finish_reason))]),
                             None,
+                            routing,
                         )
                         .await?
                     {
@@ -307,11 +331,9 @@ impl Reader {
                             include_usage: true
                         }
                     ) {
-                        if let Some((prompt, completion)) = tokens {
-                            let usage = json!({"prompt_tokens": prompt, "completion_tokens": completion,
-                                "total_tokens": i64::from(prompt) + i64::from(completion)});
+                        if let Some(usage) = usage {
                             if !self
-                                .emit_chat(delivery, created, json!([]), Some(usage))
+                                .emit_chat(delivery, model, created, json!([]), Some(usage), None)
                                 .await?
                             {
                                 return Ok(());
@@ -347,13 +369,15 @@ impl Reader {
     async fn emit_chat(
         &self,
         delivery: &mut Delivery<'_>,
+        model: &str,
         created: i64,
         choices: Value,
-        usage: Option<Value>,
+        usage: Option<Usage>,
+        routing: Option<routing_metadata::InlineRoutingMetadata>,
     ) -> Result<bool, ChatError> {
         let mut payload = json!({
             "id": self.accepted.id, "object": "chat.completion.chunk",
-            "created": created, "model": self.model, "choices": choices
+            "created": created, "model": model, "choices": choices
         });
         if matches!(
             self.wire,
@@ -361,7 +385,10 @@ impl Reader {
                 include_usage: true
             }
         ) {
-            payload["usage"] = usage.unwrap_or(Value::Null);
+            payload["usage"] = json!(usage);
+        }
+        if let Some(routing) = routing {
+            payload["tokencraft_metadata"] = json!(routing);
         }
         self.emit(delivery, Event::default().data(payload.to_string()))
             .await

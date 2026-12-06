@@ -324,11 +324,17 @@ fn build_preview(
     }
 
     // A tenant can download a patch without receiving another tenant's catalog entries.
-    if organization || reviewed.connection_access.values().any(|access| access.account != account) {
+    if organization || reviewed.benchmark_snapshot.is_some() || !reviewed.model_retirements.is_empty()
+        || !reviewed.model_metadata.is_empty()
+        || reviewed.connection_access.values().any(|access| access.account != account)
+    {
         preview.catalog_patch = true;
         preview.catalog.offers.retain(|offer| preview.changed_offer_ids.contains(&offer.id));
+        preview.catalog.model_metadata = Default::default();
         preview.catalog.connection_access.retain(|id, _| preview.catalog.offers.iter().any(|offer| offer.connection_id() == *id));
         preview.catalog.rate_feed_offers = None;
+        preview.catalog.benchmark_snapshot = None;
+        preview.catalog.model_retirements = Default::default();
     }
     Ok(preview)
 }
@@ -426,6 +432,12 @@ fn plan(
     };
     let candidate = Catalog::parse(&serde_json::to_vec(&CatalogFile {
         version: 1, offers, connection_access: base.connection_access.clone(), rate_feed_offers: base.rate_feed_offers.clone(),
+        cell_processing_regions: base.cell_processing_regions.clone(),
+        model_aliases: base.model_aliases.clone(),
+        model_metadata: base.model_metadata.clone(),
+        model_retirements: base.model_retirements.clone(),
+        public_release: base.public_release.clone(),
+        benchmark_snapshot: base.benchmark_snapshot.as_deref().cloned(),
     })?)?;
     Ok(Preview {
         base_revision: base.revision.clone(),
@@ -457,6 +469,12 @@ fn add_models(
         provider: provider.clone(),
         model: model.model,
         adapter,
+        service_tier: Default::default(),
+        reasoning: None,
+        quantization: None,
+        chat_limits: None,
+        zero_rated: false,
+        coding_priority: None,
         mock_latency_ms: None,
         upstream_model: Some(model.upstream_model),
         local_binding: Some(binding.to_owned()),
@@ -464,6 +482,7 @@ fn add_models(
         artcraft_reference: None,
         image_edit: false,
         pricing: model.pricing,
+        prompt_cache_rates: None,
         capabilities: Vec::new(),
     }));
     Ok(changed)

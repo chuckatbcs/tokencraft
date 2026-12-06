@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Plus, Search, Sparkles, Trash2 } from "lucide-react";
 import { MODEL_BY_SLUG } from "@/lib/catalog";
 import { modelName } from "./ComponentLibrary";
@@ -9,7 +9,7 @@ import { outputFieldChoices, outputFieldLabels, outputFields, outputOptionLabel,
 import { bindingModes, defaultBinding, nextId, setBinding, updateStep } from "./editor";
 import { setStepOutput, workflowOutputProfiles } from "./outputChoices";
 import { ToolParameters } from "./ToolParameters";
-import { acceptsKind, canWire, conditionOptions, guardSetting, isFileInput, modelCanWireAssetFields, stepSettings } from "./wiring";
+import { acceptsKind, canWire, conditionOptions, guardSetting, isFileInput, modelCanWireAssetFields, rerankCandidateSlots, stepSettings } from "./wiring";
 import type { Binding, Capabilities, ConditionOperator, Graph, SelectKind, Setting, Step, WorkflowModel } from "./types";
 import { Select, Button } from "@/components/ui";
 
@@ -103,6 +103,7 @@ function BindingEditor(props: {
   const choices = setting.name === "aspect_ratio" ? model?.aspect_ratios
     : setting.name === "resolution" ? model?.resolutions
     : setting.name === "duration_seconds" ? model?.durations : undefined;
+  const signedInteger = step.kind === "condition" || step.kind === "select";
 
   function addInput() {
     if (setting.kind !== "text" && setting.kind !== "integer" && setting.kind !== "boolean" && !isFileInput(setting.kind)) return;
@@ -145,9 +146,11 @@ function BindingEditor(props: {
         {choices.map((choice) => <option value={choice} key={choice}>{choice}</option>)}
       </Select>
       : setting.kind === "integer"
-        ? <input aria-label={`${setting.label} value`} type="number" min={1} max={32000} value={String(binding.value)}
-          onChange={(event) => assigned({ source: "fixed", value: Number(event.target.value) })} />
+        ? <input aria-label={`${setting.label} value`} type="number" min={signedInteger ? -32000 : 1} max={32000} step={1}
+          value={typeof binding.value === "number" && Number.isFinite(binding.value) ? binding.value : ""}
+          onChange={(event) => assigned({ source: "fixed", value: event.target.valueAsNumber })} />
         : <textarea aria-label={`${setting.label} value`} rows={setting.name === "prompt" || setting.name === "system" ? 3 : 1}
+          maxLength={setting.name === "query" ? 800 : undefined}
           value={String(binding.value)} onChange={(event) => assigned({ source: "fixed", value: event.target.value })} />)}
     {binding?.source === "request" && <div className="wf-stack">
       <Select aria-label={`${setting.label} request input`} value={binding.field}
@@ -191,6 +194,160 @@ function StepOutputControls({ step, model, catalog, onUpdate }: {
   </fieldset>;
 }
 
+function ReviewedOffer({ type, offers = [], step, onUpdate }: {
+  type: "search" | "fetch" | "decision" | "rerank"; offers?: string[]; step: Step; onUpdate: (step: Step) => void;
+}) {
+  const pinnedOffer = step.pinned_offer_id ?? "";
+  return <label className="wf-field">Reviewed {type} offer
+    <Select value={pinnedOffer} onValueChange={(value) => onUpdate({ ...step, pinned_offer_id: value || undefined })}>
+      <option value="">Choose an exact offer</option>
+      {pinnedOffer && !offers.includes(pinnedOffer) && <option value={pinnedOffer}>{pinnedOffer} (unavailable)</option>}
+      {offers.map((offer) => <option value={offer} key={offer}>{offer}</option>)}
+    </Select>
+  </label>;
+}
+
+function RerankSettings({ step, model, onUpdate }: { step: Step; model?: WorkflowModel; onUpdate: (step: Step) => void }) {
+  const count = Math.max(1, ...rerankCandidateSlots.map((slot, index) => Object.hasOwn(step.settings, slot) ? index + 1 : 0));
+  const top = step.settings.top_n;
+  const topN = top?.source === "fixed" && typeof top.value === "number" ? top.value : Math.min(count, 3);
+  function resize(size: number) {
+    const settings = { ...step.settings };
+    rerankCandidateSlots.forEach((slot, index) => {
+      if (index < size) settings[slot] ??= { source: "fixed", value: "" };
+      else delete settings[slot];
+    });
+    if (settings.top_n && topN > size) settings.top_n = { source: "fixed", value: size };
+    onUpdate({ ...step, settings });
+  }
+  return <fieldset className="wf-binding">
+    <legend>Ranking settings</legend>
+    <ReviewedOffer type="rerank" offers={model?.rerank_offer_ids} step={step} onUpdate={onUpdate} />
+    <label className="wf-field">Candidate count
+      <Select value={String(count)} onValueChange={(value) => resize(Number(value))}>
+        {rerankCandidateSlots.map((slot, index) => <option key={slot} value={String(index + 1)}>{index + 1}</option>)}
+      </Select>
+    </label>
+    <label className="wf-field">Ranked results
+      <Select value={String(topN)} onValueChange={(value) => onUpdate({ ...step,
+        settings: { ...step.settings, top_n: { source: "fixed", value: Number(value) } },
+      })}>
+        {rerankCandidateSlots.slice(0, count).map((slot, index) => <option key={slot} value={String(index + 1)}>{index + 1}</option>)}
+      </Select>
+    </label>
+    <small>Provide one text binding per candidate. Named outputs show original positions and scores. Connected text steps receive excerpts in ranked order.</small>
+  </fieldset>;
+}
+
+function DecisionSettings({ step, model, onUpdate }: { step: Step; model?: WorkflowModel; onUpdate: (step: Step) => void }) {
+  const binding = step.settings.question;
+  const question = binding?.source === "fixed" && typeof binding.value === "string" ? binding.value : "";
+  const tooLong = new TextEncoder().encode(question).length > 512;
+  const answer = step.decision_answer;
+  const invalidChoice = answer?.type === "choice" && (answer.options.length < 2 || answer.options.length > 16
+    || new Set(answer.options).size !== answer.options.length || answer.options.some((option) => !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(option)));
+  const invalidScore = answer?.type === "score" && (!Number.isInteger(answer.min) || !Number.isInteger(answer.max)
+    || answer.min < -10000 || answer.max > 10000 || answer.min >= answer.max);
+  return <fieldset className="wf-binding">
+    <legend>Decision settings</legend>
+    <ReviewedOffer type="decision" offers={model?.decision_offer_ids} step={step} onUpdate={onUpdate} />
+    <label className="wf-field">Decision question
+      <textarea value={question} maxLength={512} aria-invalid={tooLong}
+        onChange={(event) => onUpdate({ ...step,
+          settings: { ...step.settings, question: { source: "fixed", value: event.target.value } },
+        })} />
+    </label>
+    {tooLong && <p className="wf-error" role="status">Use up to 512 UTF-8 bytes for the question.</p>}
+    <label className="wf-field">Answer format
+      <Select value={answer?.type ?? "boolean"} onValueChange={(type) => onUpdate({ ...step,
+        decision_answer: type === "choice" ? { type, options: ["review", "continue"] }
+          : type === "score" ? { type, min: -2, max: 2 } : undefined,
+      })}>
+        <option value="boolean">Boolean</option><option value="choice">Choice</option><option value="score">Score</option>
+      </Select>
+    </label>
+    {answer?.type === "choice" && <>
+      <label className="wf-field">Choice options
+        <textarea value={answer.options.join("\n")} rows={4} maxLength={16 * 65} aria-invalid={invalidChoice}
+          onChange={(event) => onUpdate({ ...step, decision_answer: { ...answer, options: event.target.value.split("\n") } })} />
+      </label>
+      <small>Enter 2 to 16 distinct labels, one per line. Use letters, digits, underscores, hyphens, periods, or colons.</small>
+      {invalidChoice && <p className="wf-error" role="status">Check the number, length, and uniqueness of the choice labels.</p>}
+    </>}
+    {answer?.type === "score" && <>
+      {(["min", "max"] as const).map((bound) => <label className="wf-field" key={bound}>
+        {bound === "min" ? "Minimum score" : "Maximum score"}
+        <input type="number" min={-10000} max={10000} step={1} aria-invalid={invalidScore}
+          value={Number.isFinite(answer[bound]) ? answer[bound] : ""}
+          onChange={(event) => onUpdate({ ...step, decision_answer: { ...answer, [bound]: event.target.valueAsNumber } })} />
+      </label>)}
+      {invalidScore && <p className="wf-error" role="status">Choose ordered whole-number bounds from −10,000 to 10,000.</p>}
+    </>}
+    <small>{answer?.type === "choice" ? "Connect the chosen label to a text comparison or text input."
+      : answer?.type === "score" ? "Connect the integer score to a numeric Condition, such as a threshold comparison."
+      : "Connect the Boolean answer to a Condition to choose a branch."}</small>
+  </fieldset>;
+}
+
+function WebRetrievalSettings({ step, model, onUpdate }: { step: Step; model?: WorkflowModel; onUpdate: (step: Step) => void }) {
+  const fetch = step.kind === "web_fetch";
+  const limit = step.settings.max_results;
+  const count = limit?.source === "fixed" && typeof limit.value === "number" ? limit.value : 5;
+  const page = step.settings.url;
+  return <fieldset className="wf-binding">
+    <legend>{fetch ? "Fetch routing" : "Search routing"}</legend>
+    <ReviewedOffer type={fetch ? "fetch" : "search"} offers={fetch ? model?.fetch_offer_ids : model?.search_offer_ids}
+      step={step} onUpdate={onUpdate} />
+    {fetch ? <label className="wf-field">Page URL
+      <input type="url" placeholder="https://example.org/page" maxLength={2048}
+        value={page?.source === "fixed" && typeof page.value === "string" ? page.value : ""}
+        onChange={(event) => onUpdate({ ...step,
+          settings: { ...step.settings, url: { source: "fixed", value: event.target.value } },
+        })} />
+    </label> : <label className="wf-field">Maximum search results
+      <Select value={String(count)} onValueChange={(value) => onUpdate({ ...step,
+        settings: { ...step.settings, max_results: { source: "fixed", value: Number(value) } },
+      })}>
+        {Array.from({ length: 10 }, (_, index) => <option value={String(index + 1)} key={index + 1}>{index + 1}</option>)}
+      </Select>
+    </label>}
+    <small>{fetch ? "Fetch checks the chosen offer’s reviewed domains and reads a cached copy of this exact page. Use a public HTTPS URL without a port, query, or fragment."
+      : "Search uses the chosen offer’s reviewed domains."} Connected text steps receive excerpts as untrusted source data.</small>
+  </fieldset>;
+}
+
+function DateTimeFields({ step, onUpdate }: { step: Step; onUpdate: (step: Step) => void }) {
+  const zoneChoices = useId();
+  const zoneInput = `${zoneChoices}-input`;
+  const zoneHint = `${zoneChoices}-hint`;
+  function read(name: string, fallback: string) {
+    const binding = step.settings[name];
+    return binding?.source === "fixed" && typeof binding.value === "string" ? binding.value : fallback;
+  }
+  function save(name: string, value: string) {
+    onUpdate({ ...step, settings: { ...step.settings, [name]: { source: "fixed", value } } });
+  }
+  return <>
+    <div className="wf-field">
+      <label htmlFor={zoneInput}>Time zone</label>
+      <input id={zoneInput} aria-describedby={zoneHint} value={read("timezone", "UTC")} list={zoneChoices} maxLength={64} spellCheck={false}
+        onChange={(event) => save("timezone", event.target.value)} />
+      <small id={zoneHint}>Enter an IANA time zone such as America/Chicago.</small>
+    </div>
+    <datalist id={zoneChoices}>
+      {["UTC", "America/Los_Angeles", "America/Chicago", "America/New_York", "Europe/London", "Asia/Kolkata", "Asia/Tokyo", "Australia/Sydney"]
+        .map((zone) => <option key={zone} value={zone} />)}
+    </datalist>
+    <label className="wf-field">Output format
+      <Select value={read("format", "rfc3339")} onValueChange={(value) => save("format", value)}>
+        <option value="rfc3339">Date and time with offset</option>
+        <option value="date">Local date</option>
+        <option value="unix_seconds">Unix seconds</option>
+      </Select>
+    </label>
+  </>;
+}
+
 export function StepInspector({ graph, step, capabilities, outputCatalog, onChange, onRemove, focusedField }: {
   graph: Graph; step: Step; capabilities: Capabilities; outputCatalog?: ModelCatalog | null;
   onChange: (graph: Graph) => void; onRemove: () => void; focusedField?: string;
@@ -203,7 +360,8 @@ export function StepInspector({ graph, step, capabilities, outputCatalog, onChan
   const optional = settings.filter((setting) => !setting.required);
   const binding = capabilities.tools?.find((item) => item.revision === step.tool?.binding_revision);
   const operation = binding?.manifest.tools.find((item) => item.id === step.model && item.revision === step.tool?.revision);
-  const logic = step.kind === "condition" || step.kind === "select";
+  const logic = step.kind === "condition" || step.kind === "select" || step.kind === "approval";
+  const clock = step.kind === "date_time";
   const configuresOutput = !step.tool && (step.kind === "image" || step.kind === "video");
   const optionalConfigured = optional.filter(({ name }) => !!step.settings[name]).length
     + (configuresOutput ? Object.keys(step.output ?? {}).length : 0);
@@ -220,16 +378,24 @@ export function StepInspector({ graph, step, capabilities, outputCatalog, onChan
   const field = (setting: Setting) => <BindingEditor key={setting.name} graph={graph} step={step}
     setting={setting} model={model} onChange={onChange} focused={focusedField === setting.name} />;
   const tool = step.tool;
+  const webRetrieval = step.kind === "web_search" || step.kind === "web_fetch";
+  const decision = step.kind === "decision";
+  const rerank = step.kind === "rerank";
   return <aside className="wf-inspector" aria-label="Step inspector">
-    <div className="wf-inspector-heading"><span>{tool ? "Media tool" : (primitive?.label ?? (logic ? "Flow control" : step.kind))}</span><h3>{step.title}</h3></div>
+    <div className="wf-inspector-heading"><span>{tool ? "Media tool" : (primitive?.label ?? (logic ? "Flow control" : clock ? "Workflow utility" : step.kind))}</span><h3>{step.title}</h3></div>
     <label className="wf-field">Step name<input value={step.title} maxLength={100}
       onChange={(event) => onChange(updateStep(graph, { ...step, title: event.target.value }))} /></label>
     {tool ? <div className="wf-model-selection"><div>
       <small>{binding?.name ?? "Binding unavailable"} · Revision {tool.revision}</small>
       <strong>{operation?.label ?? step.model}</strong>
-    </div></div> : !logic && <ModelSearch step={step} models={capabilities.models}
+    </div></div> : !logic && !clock && <ModelSearch step={step} models={capabilities.models}
       focusedField={focusedField}
-      onSelect={(id) => onChange(updateStep(graph, { ...step, model: id }))} />}
+      onSelect={(id) => update({ ...step, model: id, ...((webRetrieval || decision || rerank) && id !== step.model && { pinned_offer_id: undefined }) })} />}
+    {webRetrieval && <WebRetrievalSettings step={step} model={model} onUpdate={update} />}
+    {decision && <DecisionSettings step={step} model={model} onUpdate={update} />}
+    {rerank && <RerankSettings step={step} model={model} onUpdate={update} />}
+    {clock && <DateTimeFields step={step} onUpdate={update} />}
+    {step.kind === "approval" && <p className="wf-muted">The step name appears in Runs. Connect the Boolean output to a Condition to choose what each decision runs.</p>}
     {step.kind === "condition" && <label className="wf-field">Operator
       <Select value={step.condition ?? "is_true"} onValueChange={(value) => {
         const condition = value as ConditionOperator;
@@ -248,7 +414,7 @@ export function StepInspector({ graph, step, capabilities, outputCatalog, onChan
         const condition = step.settings.condition;
         update({ ...step, select_type, settings: condition ? { condition } : {} });
       }}>
-        <option value="text">Text</option><option value="boolean">Boolean</option>
+        <option value="text">Text</option><option value="boolean">Boolean</option><option value="integer">Integer</option>
         <option value="image">Image</option><option value="video">Video</option><option value="audio">Audio</option>
         <option value="mesh">3D mesh</option><option value="document">Document</option>
         <option value="metadata">Metadata</option><option value="archive">Archive</option>
@@ -275,7 +441,7 @@ export function StepInspector({ graph, step, capabilities, outputCatalog, onChan
     {required.length > 0 && <h4>Required inputs</h4>}
     {required.map(field)}
     {tool && operation && <ToolParameters graph={graph} step={step} tool={tool} operation={operation} onChange={onChange} />}
-    {!tool && !logic && <details className="wf-disclosure" ref={advanced}>
+    {!tool && !logic && !clock && <details className="wf-disclosure" ref={advanced}>
       <summary>Optional &amp; advanced {optionalConfigured > 0 && <span>{optionalConfigured} set</span>}</summary>
       <div className="wf-stack">
         {optional.map(field)}

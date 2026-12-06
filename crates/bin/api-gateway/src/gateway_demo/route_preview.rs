@@ -12,13 +12,14 @@ use serde::{Deserialize, Serialize};
 use super::{
     access::{self, GatewayCaller, Permission, ReadRecheck, ScopeQuery},
     availability::{AvailabilityInput, RouteAvailability},
-    catalog::Provider,
+    catalog::{Catalog, Provider},
     catalog_refresh::CatalogStore,
+    chat::model_routing,
     handlers::parse_request_id,
     providers::ProviderRuntime,
-    quote::{Quote, QuoteProfile, QuoteTarget},
+    quote::{Quote, QuoteInput, QuoteProfile, QuoteTarget},
     requests, route_performance,
-    routing_policy::Policies,
+    routing_policy::{Policies, PolicySubject},
 };
 use crate::{
     error::{ApiError, ApiResult},
@@ -85,12 +86,14 @@ pub(super) async fn preview(
         let request = requests::get(&mut *connection, access.scope(), &id).await?;
         let client_ref = request.client_ref;
         let scope = RequestScope { client_ref: client_ref.as_deref(), ..access.scope() };
-        let recorded = request.quote;
+        let subject = PolicySubject::recorded(request.api_key_ref.as_deref(), request.credential_id.as_deref());
+        let mut recorded = request.quote;
         let profile = recorded.profile.unwrap_or_default();
-        let mut input = recorded.input.clone();
+        let mut input = fresh_input(&recorded);
         if let Some(cap) = options.max_total_usd_nanos {
             input.max_total_usd_nanos = Some(cap);
         }
+        let replace_provider_order = options.preferred_providers.is_some();
         if let Some(order) = options.preferred_providers {
             input.preferred_providers = Some(order);
         }
@@ -103,29 +106,23 @@ pub(super) async fn preview(
             Err(error) => return Err(error),
         }
 
-        let policies = Policies::load(&mut *connection, scope).await?;
-        let availability = RouteAvailability::load(&mut *connection, AvailabilityInput {
-            scope, catalog: &catalog, providers: providers.as_deref(), quote: &input, policies: &policies,
-        }).await?;
-        let current = match profile {
-            QuoteProfile::QueueMedia => requests::media_quote(
-                &catalog, input, scope, &policies, providers.as_deref(), &availability, recorded.image_edit,
-            ),
-            QuoteProfile::Chat => {
-                catalog.scoped_quote(input, scope, &policies, &availability, QuoteTarget::Chat)
+        let policies = Policies::load_for(&mut *connection, scope, &access).await?
+            .with_recorded_subject(subject);
+        let original_routing = recorded.provider_routing.clone();
+        if replace_provider_order {
+            if let Some(routing) = recorded.provider_routing.as_mut() {
+                routing.replace_effective_cost_for_preview();
             }
-            QuoteProfile::Native => {
-                let target = recorded.pinned_offer_id.as_deref().map_or(QuoteTarget::Any, QuoteTarget::Offer);
-                catalog.scoped_quote(input, scope, &policies, &availability, target)
-            }
-        };
+        }
+        let current = requote(&mut *connection, scope, &catalog, providers.as_deref(), policies, input, &recorded).await;
+        recorded.provider_routing = original_routing;
         let (current, unavailable_reason) = match current {
-            Ok(quote) => {
-                let mut quote = route_performance::rank(&mut *connection, scope, &catalog, providers.as_deref(), quote)
-                    .await?;
+            Ok(mut quote) => {
                 quote.profile = Some(profile);
                 quote.image_edit = recorded.image_edit;
                 quote.chat_options = recorded.chat_options;
+                quote.chat_preset.clone_from(&recorded.chat_preset);
+                quote.chat_routing_shortcut = recorded.chat_routing_shortcut;
                 quote.include_alternatives();
                 (Some(quote.into_preview()), None)
             }
@@ -145,4 +142,50 @@ pub(super) async fn preview(
     let scope = RequestScope { client_ref: client_ref.as_deref(), ..access.scope() };
     ReadRecheck { state: &state, headers }.confirm(scope, Permission::ReadRequests).await?;
     Ok(Json(preview))
+}
+
+pub(super) fn fresh_input(recorded: &Quote) -> QuoteInput {
+    let mut input = recorded.input.clone();
+    if recorded.provider_routing.is_some() || recorded.can_switch_models() {
+        input.fallback_offer_ids.clear();
+    }
+    input
+}
+
+/// Re-evaluate a saved workload after its caller has checked any referenced assets.
+pub(super) async fn requote(
+    connection: &mut sqlx::PgConnection,
+    scope: RequestScope<'_>,
+    catalog: &Catalog,
+    providers: Option<&ProviderRuntime>,
+    mut policies: Policies,
+    input: QuoteInput,
+    recorded: &Quote,
+) -> ApiResult<Quote> {
+    let profile = recorded.profile.unwrap_or_default();
+    if profile == QuoteProfile::Chat && recorded.decision.is_none() && recorded.extraction.is_none()
+        && recorded.classification.is_none() && recorded.synthesis.is_none()
+    {
+        policies.apply_chat_provider_default(&input, recorded.provider_routing.as_ref(), recorded.session_affinity.is_some())?;
+    }
+    let availability = RouteAvailability::load_for_models(&mut *connection, AvailabilityInput {
+        scope, catalog, providers, quote: &input, policies: &policies,
+    }, &recorded.model_order).await?;
+    let quote = match profile {
+        QuoteProfile::QueueMedia => requests::media_quote(catalog, input, scope, &policies, providers, &availability, recorded.image_edit),
+        QuoteProfile::Chat if !recorded.model_order.is_empty() => {
+            return model_routing::quote(&mut *connection, AvailabilityInput {
+                scope, catalog, providers, quote: &input, policies: &policies,
+            }, &availability, &recorded.model_order, recorded.provider_routing.as_ref()).await;
+        }
+        QuoteProfile::Chat => {
+            let target = recorded.provider_routing.as_ref().map_or(QuoteTarget::Chat, QuoteTarget::RoutedChat);
+            catalog.scoped_quote(input, scope, &policies, &availability, target)
+        }
+        QuoteProfile::Native => {
+            let target = recorded.pinned_offer_id.as_deref().map_or(QuoteTarget::Any, QuoteTarget::Offer);
+            catalog.scoped_quote(input, scope, &policies, &availability, target)
+        }
+    }?;
+    route_performance::rank_with_tool_quality(connection, scope, catalog, providers, quote, None).await
 }

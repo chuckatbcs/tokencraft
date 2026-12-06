@@ -115,6 +115,7 @@ export function MediaOperationControls({ capabilities, kind, onKind, output, onO
   const formats = Array.from(new Set(available.flatMap((capability) => capability.output.formats ?? [])));
   const qualities = Array.from(new Set(available.flatMap((capability) => capability.output.qualities ?? [])));
   const styles = Array.from(new Set(available.flatMap((capability) => capability.output.styles ?? [])));
+  const backgrounds = Array.from(new Set(available.flatMap((capability) => capability.output.backgrounds ?? [])));
   const dimensions = new Map(available.flatMap(({ output }) => output.dimensions ?? [])
     .map((size) => [`${size.width}x${size.height}`, size]));
   const assetLimits = (Object.keys(roles) as AssetRole[]).flatMap((role) => {
@@ -150,7 +151,7 @@ export function MediaOperationControls({ capabilities, kind, onKind, output, onO
           onClick={() => onEntry(role, shown, emptyAsset)}>Add {roles[role].toLowerCase()}</Button>}
       </div>;
     })}
-    {(formats.length || qualities.length || styles.length || dimensions.size) > 0 &&
+    {(formats.length || qualities.length || styles.length || backgrounds.length || dimensions.size) > 0 &&
       <details className="rounded-md border border-border p-3">
         <summary className="cursor-pointer text-sm font-medium">Output settings</summary>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -174,6 +175,15 @@ export function MediaOperationControls({ capabilities, kind, onKind, output, onO
           {styles.length > 0 && <label className={labelClass}>Style
             <Select value={output.style ?? ""} onValueChange={(value) => onOutput({ ...output, style: value || undefined })}>
               <option value="">Use default</option>{styles.map((style) => <option key={style} value={style}>{style.replaceAll("_", " ")}</option>)}
+            </Select>
+          </label>}
+          {backgrounds.length > 0 && <label className={labelClass}>Background
+            <Select value={output.background ?? ""} onValueChange={(value) => onOutput({ ...output,
+              background: value === "transparent" || value === "opaque" ? value : undefined })}>
+              <option value="">Use default</option>
+              {backgrounds.map((background) => <option key={background} value={background}>
+                {background === "transparent" ? "Transparent" : "Opaque"}
+              </option>)}
             </Select>
           </label>}
         </div>

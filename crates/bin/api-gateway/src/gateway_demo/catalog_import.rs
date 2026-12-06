@@ -359,6 +359,12 @@ fn prepare(
     }
     let mut catalog = base.map(Catalog::into_file).unwrap_or_else(|| CatalogFile {
         version: 1, offers: Vec::new(),
+        cell_processing_regions: None,
+        model_aliases: Default::default(),
+        model_metadata: Default::default(),
+        model_retirements: Default::default(),
+        public_release: None,
+        benchmark_snapshot: None,
         connection_access: Default::default(), rate_feed_offers: None,
     });
     // A revision identifies one publication even when a deployment imports its offers separately.
@@ -431,6 +437,12 @@ fn prepare_offer(entry: &ReferenceOffer, choice: Selection, preset: ArtCraftRefe
         provider,
         model: choice.model.unwrap_or_else(|| entry.model.clone()),
         adapter,
+        service_tier: Default::default(),
+        reasoning: None,
+        quantization: None,
+        chat_limits: None,
+        zero_rated: false,
+        coding_priority: None,
         mock_latency_ms: None,
         upstream_model: Some(entry.upstream_model.clone()),
         local_binding: Some(choice.binding.context("supply a local binding for the new offer")?),
@@ -438,6 +450,7 @@ fn prepare_offer(entry: &ReferenceOffer, choice: Selection, preset: ArtCraftRefe
         artcraft_reference: Some(preset),
         image_edit: false,
         pricing,
+        prompt_cache_rates: None,
         capabilities: Vec::new(),
     })
 }

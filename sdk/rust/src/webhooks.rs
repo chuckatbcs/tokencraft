@@ -8,6 +8,11 @@ use sha2::Sha256;
 
 use crate::valid_id;
 
+mod verification;
+mod catalog;
+pub use catalog::{verify_catalog_webhook, CatalogAliasPromotion, CatalogReleaseData, VerifiedCatalogWebhook};
+pub use verification::{verify_otlp_test, verify_webhook_test, VerifiedOtlpTest, VerifiedWebhookTest, WebhookTestData};
+
 #[derive(Clone, Copy, Debug)]
 pub struct WebhookOptions {
     pub now_seconds: Option<u64>,
@@ -119,6 +124,47 @@ pub struct VerifiedWorkflowWebhook {
     pub data: WorkflowWebhookData,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetWebhookScope {
+    Project,
+    Client,
+    Principal,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetWebhookPeriod {
+    Daily,
+    Weekly,
+    Monthly,
+    Lifetime,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BudgetWebhookData {
+    pub budget_alert_id: String,
+    pub project_id: String,
+    pub scope: BudgetWebhookScope,
+    pub subject_ref: Option<String>,
+    pub period: BudgetWebhookPeriod,
+    pub resets_at: Option<String>,
+    pub threshold_percent: u8,
+    pub limit_usd_nanos: String,
+    pub reserved_usd_nanos: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct VerifiedBudgetWebhook {
+    pub id: String,
+    pub schema_version: u32,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub occurred_at: String,
+    pub sequence: u32,
+    pub data: BudgetWebhookData,
+}
+
 /// Check the original received bytes before deserializing them into a v1 event.
 pub fn verify_webhook(
     headers: &HeaderMap,
@@ -194,6 +240,52 @@ pub fn verify_workflow_webhook(
         return Err(VerificationError::Payload);
     }
     Ok(event)
+}
+
+/// Verify a signed project budget alert without inspecting provider or request content.
+pub fn verify_budget_webhook(
+    headers: &HeaderMap,
+    body: &[u8],
+    signing_secrets: &[&str],
+    options: WebhookOptions,
+) -> Result<VerifiedBudgetWebhook, VerificationError> {
+    let id = verify_signature(headers, body, signing_secrets, options)?;
+    let event: VerifiedBudgetWebhook = serde_json::from_slice(body).map_err(|_| VerificationError::Payload)?;
+    let data = &event.data;
+    let valid_subject = match data.scope {
+        BudgetWebhookScope::Project => data.subject_ref.is_none(),
+        BudgetWebhookScope::Client => data.subject_ref.as_deref().is_some_and(valid_client_ref),
+        BudgetWebhookScope::Principal => data.subject_ref.as_deref().is_some_and(|value| valid_id(value, "svc_")),
+    };
+    let valid_period = match data.period {
+        BudgetWebhookPeriod::Lifetime => data.resets_at.is_none(),
+        _ => data.resets_at.as_ref().is_some_and(|value| !value.is_empty()),
+    };
+    let limit = budget_nanos(&data.limit_usd_nanos).ok_or(VerificationError::Payload)?;
+    let reserved = budget_nanos(&data.reserved_usd_nanos).ok_or(VerificationError::Payload)?;
+    if event.id != id || event.schema_version != 1 || event.sequence != 1 || event.occurred_at.is_empty()
+        || event.kind != "budget.threshold_reached" || !valid_id(&data.project_id, "proj_")
+        || !valid_subject || !valid_period || !valid_budget_alert_id(&data.budget_alert_id)
+        || !matches!(data.threshold_percent, 80 | 100) || reserved > limit
+        || reserved * 100 < limit * u64::from(data.threshold_percent)
+    {
+        return Err(VerificationError::Payload);
+    }
+    Ok(event)
+}
+
+fn valid_budget_alert_id(value: &str) -> bool {
+    value.len() == 36 && value.bytes().enumerate().all(|(offset, byte)| {
+        if matches!(offset, 8 | 13 | 18 | 23) { byte == b'-' }
+        else { byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) }
+    })
+}
+
+fn budget_nanos(value: &str) -> Option<u64> {
+    if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok().filter(|&amount| (1..=1_000_000_000_000_000).contains(&amount))
 }
 
 fn valid_client_ref(value: &str) -> bool {

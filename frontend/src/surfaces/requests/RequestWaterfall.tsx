@@ -1,9 +1,9 @@
 import { TraceSummaryPanel } from "./TraceSummaryPanel";
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
-  AlertTriangle, ArrowUpLeft, Check, Circle, Clock3, Copy, Pause, Play, RefreshCw, Sparkles, X,
+  AlertTriangle, ArrowUpLeft, Check, Circle, Clock3, Copy, Link2, Pause, Play, RefreshCw, Sparkles, X,
 } from "lucide-react";
-import { Button, Textarea } from "@/components/ui";
+import { Button, Input, Textarea } from "@/components/ui";
 import type { ProjectScope } from "@/lib/gateway";
 import {
   comparisonApi, errorMessage, type EvidenceStep, type EvidenceTone, type Trace, type TraceAnalysis, type TraceSnapshot,
@@ -11,6 +11,9 @@ import {
 import { ProviderPathPanel } from "@/surfaces/comparison/ProviderPathPanel";
 import { RoutePreviewPanel } from "@/surfaces/comparison/RoutePreviewPanel";
 import { TraceDownload } from "./TraceDownload";
+import { TraceBaseline } from "./TraceBaseline";
+import { TraceEvents } from "./TraceEvents";
+import { durationLabel, routingDurationLabel } from "./traceTiming";
 import { requestIsActive, useRequestEvidence } from "./useRequestListener";
 import "./request-waterfall.css";
 
@@ -26,13 +29,6 @@ const deliveryStates = { pending: "Pending", sending: "Sending", delivered: "Del
 function waiting(snapshot: TraceSnapshot) {
   const { status, delivery_status } = snapshot.evidence;
   return requestIsActive(status) || status === "awaiting_reconciliation" || delivery_status === "pending" || delivery_status === "sending";
-}
-
-function durationLabel(ms: number) {
-  if (ms < 1000) return Math.round(ms) + " ms";
-  if (ms < 60_000) return (ms / 1000).toFixed(2) + " s";
-  if (ms < 3_600_000) return (ms / 60_000).toFixed(1) + " min";
-  return (ms / 3_600_000).toFixed(1) + " h";
 }
 
 function getTiming(snapshot: TraceSnapshot, horizon: string) {
@@ -83,11 +79,13 @@ function summaryChange(before: TraceSnapshot["evidence"], after: TraceSnapshot["
   if (retry) return { message: "Routing · Retry recorded for " + retry.offer_id + ".", stepId: retry.step_id };
 }
 
-export function RequestWaterfall({ scope, requestId, canAnalyze, request }: {
+export function RequestWaterfall({ scope, requestId, canAnalyze, request, sampleLink, linkedStep }: {
   scope: ProjectScope;
   requestId: string;
   canAnalyze: boolean;
   request?: Pick<Trace, "status" | "cost_state" | "recheck" | "content_removed_at">;
+  sampleLink?: (id: string) => string;
+  linkedStep?: string;
 }) {
   const contentRemovedAt = request?.content_removed_at;
   const refreshKey = [request?.status, request?.cost_state, request?.recheck?.state].join("/");
@@ -97,7 +95,7 @@ export function RequestWaterfall({ scope, requestId, canAnalyze, request }: {
     <section className="tc-request-debugger" aria-label="Request waterfall">
       {snapshot?.evidence.steps.length ? <TraceView
         key={JSON.stringify([scope.account_id, scope.project_id, requestId, contentRemovedAt])}
-        scope={scope} snapshot={snapshot} canAnalyze={canAnalyze} loading={loading}
+        scope={scope} snapshot={snapshot} canAnalyze={canAnalyze} loading={loading} sampleLink={sampleLink} linkedStep={linkedStep}
         live={waiting(snapshot) && !error} onRefresh={refresh} /> : (
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
           <div>
@@ -114,8 +112,10 @@ export function RequestWaterfall({ scope, requestId, canAnalyze, request }: {
   );
 }
 
-function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh }: {
+function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh, sampleLink, linkedStep }: {
   scope: ProjectScope; snapshot: TraceSnapshot; canAnalyze: boolean; loading: boolean; live: boolean; onRefresh: () => void;
+  sampleLink?: (id: string) => string;
+  linkedStep?: string;
 }) {
   const { revision, evidence } = snapshot;
   const { summary } = evidence;
@@ -126,6 +126,7 @@ function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh }: {
   const [playing, setPlaying] = useState(false);
   const [copyNotice, setCopyNotice] = useState("");
   const [manualCopy, setManualCopy] = useState<{ revision: string; text: string }>();
+  const [stepLink, setStepLink] = useState<{ stepId: string; manualUrl?: string }>();
   const [analysis, setAnalysis] = useState<TraceAnalysis>();
   const [analysisError, setAnalysisError] = useState("");
   const [pending, setPending] = useState(false);
@@ -134,17 +135,33 @@ function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh }: {
   const animation = useRef<number | undefined>(undefined);
   const analysisRequest = useRef<AbortController | null>(null);
   const copyArea = useRef<HTMLTextAreaElement>(null);
+  const manualStepLink = useRef<HTMLInputElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const position = playhead?.revision === revision ? playhead : undefined;
   const horizon = position?.horizon ?? snapshot.observed_at;
   const timing = useMemo(() => getTiming(snapshot, horizon), [snapshot, horizon]);
-  const selected = evidence.steps.find((step) => step.id === selection)
+  const linked = evidence.steps.find((step) => step.id === linkedStep)?.id;
+  const selected = evidence.steps.find((step) => step.id === (selection ?? linked))
     ?? evidence.steps.find((step) => step.id === summary?.next_check.step_id)
     ?? evidence.steps.find((step) => step.tone === "error")
     ?? evidence.steps.find((step) => step.id === "outcome")
     ?? evidence.steps.find((step) => step.tone === "active") ?? evidence.steps[evidence.steps.length - 1];
   const parent = evidence.steps.find((step) => step.id === selected.parent_id);
   const cursor = position?.ms ?? timing.total;
+  const stepLinkFeedback = stepLink?.stepId === selected.id ? stepLink : undefined;
+
+  useEffect(() => {
+    if (linked) {
+      setSelection(linked);
+      heading.current?.focus();
+    }
+  }, [linked]);
+  useEffect(() => {
+    if (stepLinkFeedback?.manualUrl) {
+      manualStepLink.current?.focus();
+      manualStepLink.current?.select();
+    }
+  }, [stepLinkFeedback]);
 
   useEffect(() => {
     const previous = previousEvidence.current;
@@ -178,6 +195,7 @@ function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh }: {
 
   function select(stepId: string, focusEvidence = false) {
     pause();
+    setStepLink(undefined);
     setSelection(stepId);
     if (focusEvidence) heading.current?.focus();
   }
@@ -232,6 +250,20 @@ function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh }: {
     }
   }
 
+  async function copyStepLink() {
+    const url = new URL(window.location.pathname, window.location.origin);
+    url.searchParams.set("project_id", scope.project_id);
+    url.searchParams.set("request_id", evidence.request_id);
+    const stepId = selected.id;
+    url.searchParams.set("step", stepId);
+    try {
+      await navigator.clipboard.writeText(url.href);
+      setStepLink({ stepId });
+    } catch {
+      setStepLink({ stepId, manualUrl: url.href });
+    }
+  }
+
   async function analyze() {
     if (analysisRequest.current) return;
     const controller = new AbortController();
@@ -254,6 +286,16 @@ function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh }: {
   const ratio = (ms: number) => timing.total ? (100 * ms / timing.total) + "%" : "0%";
   const reducedMotion = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const analyzeEnabled = canAnalyze && snapshot.analysis_available;
+  const routingDecision = evidence.routing_decision;
+  const routingDuration = routingDecision?.source === "gateway_admission_monotonic"
+    && Number.isSafeInteger(routingDecision.duration_us) && routingDecision.duration_us >= 0
+    && routingDecision.duration_us <= 120_000_000
+    ? routingDurationLabel(routingDecision.duration_us) : undefined;
+  const lifecycle = [
+    { id: "queue", label: "Gateway queue" },
+    { id: "provider", label: "Provider window" },
+    { id: "artifact-publication", label: "Artifact publication" },
+  ];
   return (
     <>
       <div className="tc-debug-header">
@@ -292,8 +334,29 @@ function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh }: {
       {summary && <TraceSummaryPanel summary={summary} steps={evidence.steps} change={change}
         onSelect={(id) => select(id, true)} />}
 
+      {(sampleLink || routingDuration) && <div className="tc-trace-lifecycle" data-has-routing={routingDuration ? "" : undefined}
+        aria-label="Recorded lifecycle timings" role="group">
+        {routingDuration && <div className="min-w-0 p-3">
+          <p className="text-xs text-muted">Routing decision</p>
+          <button type="button" onClick={() => select("routing", true)} className="mt-1 text-left font-mono text-sm font-semibold text-brand underline decoration-dotted underline-offset-4">
+            {routingDuration}
+            <span className="sr-only"> · Inspect routing decision</span>
+          </button>
+        </div>}
+        {sampleLink && lifecycle.map(({ id, label }) => {
+          const row = timing.rows.find(({ step }) => step.id === id && step.kind === "interval");
+          return <div key={id} className="min-w-0 p-3">
+            <p className="text-xs text-muted">{label}</p>
+            {row ? <button type="button" onClick={() => select(id, true)} className="mt-1 text-left font-mono text-sm font-semibold text-brand underline decoration-dotted underline-offset-4">
+              {durationLabel(row.to - row.from)}{row.open && <span className="font-sans text-xs font-normal text-muted"> so far</span>}
+              <span className="sr-only"> · Inspect {label.toLowerCase()}</span>
+            </button> : <p className="mt-1 text-xs text-muted">Unavailable</p>}
+          </div>;
+        })}
+      </div>}
+
       {snapshot.provider_path && (
-        <ProviderPathPanel path={snapshot.provider_path} steps={evidence.steps} selected={selected.id} onSelect={(id) => select(id, true)} />
+        <ProviderPathPanel path={snapshot.provider_path} scope={scope} steps={evidence.steps} selected={selected.id} onSelect={(id) => select(id, true)} />
       )}
       <div className="tc-debug-main">
         <section className="tc-debug-timeline" aria-label="Request step timings">
@@ -359,6 +422,14 @@ function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh }: {
             <span className="tc-debug-tone text-xs font-semibold" data-tone={selected.tone}>{selected.status}</span>
           </div>
           <h4 ref={heading} tabIndex={-1} className="mt-2 text-lg font-bold tracking-tight">{selected.name}</h4>
+          {sampleLink && <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="ghost" type="button" onClick={() => void copyStepLink()} className="px-1">
+              <Link2 className="h-3.5 w-3.5" aria-hidden /> Copy step link
+            </Button>
+            {stepLinkFeedback && !stepLinkFeedback.manualUrl && <span className="text-xs text-muted" role="status">Link copied</span>}
+            {stepLinkFeedback?.manualUrl && <Input ref={manualStepLink} aria-label="Evidence step link"
+              className="basis-full font-mono text-xs" readOnly value={stepLinkFeedback.manualUrl} />}
+          </div>}
           <p className="mt-1 wrap-break-word font-mono text-xs text-muted">
             {selected.component} · +{durationLabel(Math.max(0, Date.parse(selected.started_at) - timing.start))}
           </p>
@@ -395,6 +466,11 @@ function TraceView({ scope, snapshot, canAnalyze, loading, live, onRefresh }: {
         </section>
       </div>
 
+      {sampleLink && <TraceBaseline scope={scope} requestId={evidence.request_id} revision={revision} sampleLink={sampleLink} />}
+      {sampleLink && <TraceEvents steps={evidence.steps} start={timing.start} onSelect={(id) => {
+        setShowAttributes(false);
+        select(id, true);
+      }} />}
       <div className="tc-debug-footer">
         <RoutePreviewPanel key={evidence.request_id} scope={scope} requestId={evidence.request_id} />
         <details className="text-xs text-muted">

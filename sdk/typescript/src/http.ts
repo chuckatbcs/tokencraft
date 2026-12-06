@@ -1,3 +1,5 @@
+import { checkedAdmissionRejection, type ChatAdmissionRejection } from "./routing-metadata.js";
+
 export class TokenCraftError extends Error {
   constructor(
     readonly status: number,
@@ -5,6 +7,7 @@ export class TokenCraftError extends Error {
     message: string,
     readonly requestId?: string,
     options?: ErrorOptions,
+    readonly admissionRejection?: ChatAdmissionRejection,
   ) {
     super(message, options);
     this.name = "TokenCraftError";
@@ -25,12 +28,12 @@ export async function gatewayError(
   response: Response, signal: AbortSignal, requestId?: string,
 ): Promise<TokenCraftError> {
   const detail = await readErrorDetail(response, signal);
-  const code = typeof detail?.code === "string" ? detail.code : "http_error";
-  const message = typeof detail?.message === "string" ? detail.message : `Gateway returned HTTP ${response.status}.`;
-  return new TokenCraftError(response.status, code, message, requestId);
+  const code = typeof detail?.error.code === "string" ? detail.error.code : "http_error";
+  const message = typeof detail?.error.message === "string" ? detail.error.message : `Gateway returned HTTP ${response.status}.`;
+  return new TokenCraftError(response.status, code, message, requestId, undefined, detail?.admissionRejection);
 }
 
-async function readErrorDetail(response: Response, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
+async function readErrorDetail(response: Response, signal: AbortSignal): Promise<{ error: Record<string, unknown>; admissionRejection?: ChatAdmissionRejection } | undefined> {
   const body = response.body;
   if (!body || body.locked) return;
   if (Number(response.headers.get("content-length")) > maxGatewayErrorBytes) {
@@ -60,7 +63,11 @@ async function readErrorDetail(response: Response, signal: AbortSignal): Promise
       text += decoder.decode(value, { stream: true });
     }
     const payload: unknown = JSON.parse(text + decoder.decode());
-    if (object(payload) && object(payload.error)) return payload.error;
+    if (object(payload) && object(payload.error)) return {
+      error: payload.error,
+      admissionRejection: object(payload.tokencraft_metadata)
+        ? checkedAdmissionRejection(payload.tokencraft_metadata.admission_rejection) : undefined,
+    };
   } catch {
     // The status and request ID are available even when the error body cannot be decoded.
   } finally {

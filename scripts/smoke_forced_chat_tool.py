@@ -71,6 +71,41 @@ def add_alternate(env, supplier_port):
     bindings.write_text(json.dumps(profile))
 
 
+def verify_tool_checks(port, session, account, project, auth, query):
+    path = "/v1/chat/tool-checks"
+    call_payload = {"id": "call_fixture", "type": "function",
+                    "function": {"name": TOOL["function"]["name"], "arguments": "[]"}}
+    scalar_call = dict(call_payload, function=dict(call_payload["function"], arguments='{"x":7}'))
+    suite = {"tools": [TOOL], "cases": [
+        {"tool_calls": [], "expected_tools": []},
+        {"tool_calls": [call_payload]},
+        {"tool_calls": [scalar_call], "argument_checks": [
+            {"call_index": 0, "pointer": "/x", "equals": 7},
+            {"call_index": 0, "pointer": "/x", "equals": 9},
+        ]},
+    ]}
+    count = query("SELECT count(*) FROM gateway_requests")
+    call(port, path, 401, method="POST", body=suite)
+    call(port, path, 404, method="POST", body=suite,
+         headers={**auth, "X-TokenCraft-Client-Ref": "different-client"})
+    readonly, _ = call(port, f"/v1/projects/{project}/service-principals?account_id={account}", 201,
+                       method="POST", headers=session,
+                       body={"name": "Read only tool fixture", "scopes": ["requests:read"]})
+    call(port, path, 403, method="POST", headers={"Authorization": "Bearer " + readonly["token"]}, body=suite)
+    for route, headers in [(path, auth), (path + f"?account_id={account}&project_id={project}", session)]:
+        report, response = call(port, route, 200, method="POST", headers=headers, body=suite)
+        assert report == {"cases": [
+            {"status": "passed", "issues": []},
+            {"status": "failed", "issues": [{"code": "arguments_must_be_object", "call_index": 0}]},
+            {"status": "failed", "issues": [
+                {"code": "argument_value_mismatch", "call_index": 0, "assertion_index": 1},
+            ]},
+        ]}
+        assert "no-store" in response["Cache-Control"] and response["Location"] is None
+    assert query("SELECT count(*) FROM gateway_requests") == count
+    print("PASS tool checks scope project sessions and keys and evaluate without admitting inference")
+
+
 def verify(gateway, directory, settings, session, account, project):
     _, _, query = database_fixture(directory, settings)
     with ExitStack() as stack:
@@ -88,6 +123,8 @@ def verify(gateway, directory, settings, session, account, project):
                           "scopes": ["requests:submit", "requests:read"],
                       })
         auth = {"Authorization": "Bearer " + key["token"]}
+        verify_tool_checks(port, session, account, project, auth, query)
+        assert not primary.requests and not alternate.requests
         response_tool = {"type": "function", **TOOL["function"]}
         response_choice = {"type": "function", "name": TOOL["function"]["name"]}
         prompt = "Use the required palette tool."

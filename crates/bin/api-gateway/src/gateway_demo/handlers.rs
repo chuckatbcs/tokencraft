@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::access::{self, Access, GatewayCaller, Permission, ScopeQuery};
 use super::catalog::{alternate_model_id, public_model_id, valid_identifier, Catalog, ModelCatalog, ModelQuote, Provider};
 use super::catalog_refresh::CatalogStore;
+use super::discovery::{CompatibleModel, ModelDiscoveryQuery, ModelFilters};
 use super::providers::ProviderRuntime;
 use super::quote::{Quote, QuoteInput};
 use super::read_capacity::ReadCapacity;
@@ -70,14 +71,39 @@ pub async fn catalog(Extension(catalog): Extension<Arc<CatalogStore>>) -> Respon
 
 #[utoipa::path(
     get, path = "/v1/catalog/models", operation_id = "listGatewayModels", tag = "native",
+    params(
+        ("q" = Option<String>, Query, description = "Case-insensitive substring of the public model alias, up to 64 characters."),
+        ("input_modalities" = Option<String>, Query, description = "Comma-separated input modalities required together: text, image, audio, video, file."),
+        ("output_modalities" = Option<String>, Query, description = "At least one of text, image, audio, video, mesh, embeddings, rerank. Use all to include every modality."),
+        ("operation" = Option<super::capabilities::OperationKind>, Query, description = "A named operation, such as chat, text_to_image, or image_edit."),
+        ("features" = Option<String>, Query, description = "Comma-separated capability features required together, such as tool_calls or structured_output."),
+        ("provider" = Option<Provider>, Query, description = "Exact gateway provider ID."),
+        ("model_authors" = Option<String>, Query, description = "Match at least one of up to 16 exact lowercase author IDs, separated by commas."),
+        ("arch" = Option<String>, Query, description = "Match an exact lowercase model family ID."),
+        ("region" = Option<String>, Query, description = "Exact native region ID. All declared processing locations must be in that region."),
+        ("zdr" = Option<bool>, Query, description = "Select declared zero retention with true or declared positive retention with false."),
+        ("context" = Option<u32>, Query, description = "Minimum declared context on a matching compatible chat offer."),
+        ("min_completion_tokens" = Option<u32>, Query, description = "Minimum declared completion capacity on the same offer."),
+        ("supported_parameters" = Option<String>, Query, description = "Comma-separated parameters supported together on the same offer."),
+        ("sort" = Option<String>, Query, description = "Use id or context-high-to-low. Price sorting requires a project scope."),
+        ("limit" = Option<u16>, Query, description = "Maximum model rows to return, from 1 to 1000."),
+        ("offset" = Option<u32>, Query, description = "Number of sorted model rows to skip."),
+    ),
     responses(
         (status = 200, description = "Configured model IDs and supported workloads.", body = ModelCatalog),
         (status = "default", response = super::RequestErrorResponse),
     ),
 )]
-pub(super) async fn models(Extension(catalog): Extension<Arc<CatalogStore>>) -> Json<ModelCatalog> {
+pub(super) async fn models(
+    Extension(catalog): Extension<Arc<CatalogStore>>,
+    Query(query): Query<ModelDiscoveryQuery>,
+) -> ApiResult<Json<ModelCatalog>> {
+    let (_, filters) = query.parse()?;
+    if filters.sort.is_price() {
+        return Err(ApiError::BadRequest("price sorting requires /v1/catalog/models/scoped or /v1/models".into()));
+    }
     let catalog = catalog.current();
-    Json(catalog.model_catalog(None))
+    Ok(Json(catalog.model_catalog(None, &filters)))
 }
 
 #[utoipa::path(
@@ -85,7 +111,7 @@ pub(super) async fn models(Extension(catalog): Extension<Arc<CatalogStore>>) -> 
     summary = "List models available to a project",
     description = "Includes model and provider IDs shared with the project and applies provider allowlists and connection exclusions. A project key requires requests:submit. Request a scoped quote for a specific workload and current availability.",
     security(("project_api_key" = []), ("session_cookie" = []), ("api_key" = [])),
-    params(ScopeQuery),
+    params(ModelDiscoveryQuery),
     responses(
         (status = 200, description = "Project-visible model and provider IDs and supported workloads.", body = ModelCatalog),
         (status = "default", response = super::RequestErrorResponse),
@@ -94,60 +120,109 @@ pub(super) async fn models(Extension(catalog): Extension<Arc<CatalogStore>>) -> 
 pub(super) async fn scoped_models(
     State(state): State<AppState>,
     Extension(catalog): Extension<Arc<CatalogStore>>,
+    Extension(providers): Extension<Option<Arc<ProviderRuntime>>>,
     caller: GatewayCaller,
-    Query(query): Query<ScopeQuery>,
+    Query(query): Query<ModelDiscoveryQuery>,
+    headers: HeaderMap,
 ) -> ApiResult<Json<ModelCatalog>> {
+    let (scope, filters) = query.parse()?;
+    let (models, _) = scoped_model_catalog_with_runtime(&state, &catalog, caller, scope, &filters, headers, providers.as_deref()).await?;
+    Ok(Json(models))
+}
+
+pub(super) async fn scoped_model_catalog(
+    state: &AppState,
+    catalog: &CatalogStore,
+    caller: GatewayCaller,
+    query: ScopeQuery,
+    filters: &ModelFilters,
+    headers: HeaderMap,
+) -> ApiResult<(ModelCatalog, Access)> {
+    scoped_model_catalog_with_runtime(state, catalog, caller, query, filters, headers, None).await
+}
+
+async fn scoped_model_catalog_with_runtime(
+    state: &AppState,
+    catalog: &CatalogStore,
+    caller: GatewayCaller,
+    query: ScopeQuery,
+    filters: &ModelFilters,
+    headers: HeaderMap,
+    providers: Option<&ProviderRuntime>,
+) -> ApiResult<(ModelCatalog, Access)> {
     let access = access::resolve(&state, caller, query, Permission::SubmitRequests).await?;
     let scope = access.scope();
-    let policies = Policies::load(&state.pool, scope).await?;
+    let policies = Policies::load_for(&state.pool, scope, &access).await?;
     let catalog = catalog.current();
-    Ok(Json(catalog.model_catalog(Some((&policies, scope)))))
+    let prices = if filters.sort.is_price() {
+        Some(super::discovery::pricing::Snapshot::load(&state.pool, &catalog, providers, scope, &policies, filters).await?)
+    } else { None };
+    let models = catalog.model_catalog_with_prices(Some((&policies, scope)), filters, prices.as_ref());
+    access::ReadRecheck { state, headers }.confirm(scope, Permission::SubmitRequests).await?;
+    Ok((models, access))
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct CompatibleModels {
     object: &'static str,
     data: Vec<CompatibleModel>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-struct CompatibleModel {
-    id: String,
-    object: &'static str,
-    /// Zero when the operator has no model publication timestamp.
-    created: u64,
-    /// Unknown when the catalog does not declare a model owner.
-    owned_by: &'static str,
+    /// Catalog read clock used to exclude expired price evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price_sort_at: Option<DateTime<Utc>>,
+    /// Count of matching model rows before pagination, when pagination is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_count: Option<usize>,
 }
 
 #[utoipa::path(
     get, path = "/v1/models", operation_id = "listCompatibleModels", tag = "catalog",
     summary = "List project models for compatible API clients",
-    description = "Uses the same project restrictions as the native model catalog. The native catalog includes detailed capability information.",
+    description = "Uses the same project restrictions as the native model catalog. Modalities describe matching offers, and chat offer profiles retain provider-attributed context and declared capabilities.",
     security(("project_api_key" = []), ("session_cookie" = []), ("api_key" = [])),
-    params(ScopeQuery),
+    params(ModelDiscoveryQuery),
     responses(
-        (status = 200, description = "Project-visible model identifiers in the compatible list format.", body = CompatibleModels),
+        (status = 200, description = "Project-visible models and offer-attributed compatibility details.", body = CompatibleModels),
         (status = "default", response = super::RequestErrorResponse),
     ),
 )]
 pub(super) async fn compatible_models(
-    state: State<AppState>,
-    catalog: Extension<Arc<CatalogStore>>,
+    State(state): State<AppState>,
+    Extension(catalog): Extension<Arc<CatalogStore>>,
+    Extension(providers): Extension<Option<Arc<ProviderRuntime>>>,
     caller: GatewayCaller,
-    query: Query<ScopeQuery>,
+    Query(query): Query<ModelDiscoveryQuery>,
+    headers: HeaderMap,
 ) -> ApiResult<Json<CompatibleModels>> {
-    let Json(models) = scoped_models(state, catalog, caller, query).await?;
-    let data = models
-        .into_model_ids()
-        .map(|id| CompatibleModel {
-            id,
-            object: "model",
-            created: 0,
-            owned_by: "unknown",
-        })
-        .collect();
-    Ok(Json(CompatibleModels { object: "list", data }))
+    let (scope, filters) = query.parse()?;
+    let (models, access) = scoped_model_catalog_with_runtime(&state, &catalog, caller, scope, &filters, headers, providers.as_deref()).await?;
+    Ok(Json(CompatibleModels::from_catalog(models, access.scope())))
+}
+
+#[utoipa::path(
+    get, path = "/v1/embeddings/models", operation_id = "listCompatibleEmbeddingModels", tag = "catalog",
+    summary = "List project models that support embeddings",
+    security(("project_api_key" = []), ("session_cookie" = []), ("api_key" = [])),
+    params(ScopeQuery),
+    responses(
+        (status = 200, description = "Project-visible embedding model identifiers.", body = CompatibleModels),
+        (status = "default", response = super::RequestErrorResponse),
+    ),
+)]
+pub(super) async fn compatible_embedding_models(
+    State(state): State<AppState>, Extension(catalog): Extension<Arc<CatalogStore>>,
+    caller: GatewayCaller, Query(scope): Query<ScopeQuery>, headers: HeaderMap,
+) -> ApiResult<Json<CompatibleModels>> {
+    let filters = ModelFilters::for_operation(super::capabilities::OperationKind::Embeddings);
+    let (models, access) = scoped_model_catalog(&state, &catalog, caller, scope, &filters, headers).await?;
+    Ok(Json(CompatibleModels::from_catalog(models, access.scope())))
+}
+
+impl CompatibleModels {
+    fn from_catalog(models: ModelCatalog, scope: RequestScope<'_>) -> Self {
+        let total_count = models.total_count;
+        let price_sort_at = models.price_sort_at;
+        Self { object: "list", data: models.into_compatible(scope), total_count, price_sort_at }
+    }
 }
 
 #[utoipa::path(
@@ -227,6 +302,7 @@ fn require_scoped_asset_quote(input: &QuoteInput) -> ApiResult<()> {
                 ("TokenCraft-Request-Id" = String, description = "Canonical request ID."),
                 ("TokenCraft-Trace-Id" = String, description = "Gateway trace ID, when recorded."),
             )),
+        (status = 403, description = "The request lacks permission or a project policy blocks outbound user text.", body = crate::error::GatewayError),
         (status = 409, description = "Stale quote, changed intent, or exceeded estimated budget.", body = crate::error::GatewayError),
         (status = 429, description = "The active-request limit or organization submission rate was reached.", body = crate::error::GatewayError,
             headers(("Retry-After" = u32, description = "Wait before retrying the same intent and idempotency key, in seconds."))),
@@ -529,12 +605,12 @@ pub struct HistoryQuery {
     /// Project ID. Project keys already identify their project.
     project_id: Option<String>,
     /// Exact client reference inside the caller’s authorized scope.
-    client_ref: Option<String>,
+    pub(super) client_ref: Option<String>,
     /// Only requests without a client reference. Omit client_ref when using this filter.
     #[serde(default)]
     client_unattributed: bool,
     /// Use the previous page’s next_after value.
-    after: Option<String>,
+    pub(super) after: Option<String>,
     /// Exact application reference.
     app_ref: Option<String>,
     /// Stable project service principal or account API key.
@@ -562,7 +638,7 @@ pub struct HistoryQuery {
     cost_state: Option<CostState>,
     /// Filter for recorded warnings, or include failed requests as well.
     #[param(schema_with = request_diagnostic_schema)]
-    diagnostic: Option<RequestDiagnostic>,
+    pub(super) diagnostic: Option<RequestDiagnostic>,
     /// Inclusive UTC date. Supply both dates for a window of up to 92 days.
     from: Option<NaiveDate>,
     /// Exclusive UTC date. Omit both dates to read the complete history.
@@ -570,6 +646,13 @@ pub struct HistoryQuery {
 }
 
 impl HistoryQuery {
+    pub(super) fn take_scope_query(&mut self) -> ScopeQuery {
+        ScopeQuery {
+            account_id: self.account_id.take(),
+            project_id: self.project_id.take(),
+        }
+    }
+
     pub(super) fn client_scope<'a>(&'a self, access: &'a Access) -> ApiResult<RequestScope<'a>> {
         if self.account_id.is_some() || self.project_id.is_some() {
             return Err(ApiError::BadRequest("request history scope comes from authorization".into()));
@@ -636,10 +719,7 @@ pub async fn list(
     Query(mut query): Query<HistoryQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<RequestPage>> {
-    let scope = ScopeQuery {
-        account_id: query.account_id.take(),
-        project_id: query.project_id.take(),
-    };
+    let scope = query.take_scope_query();
     let access = access::resolve(&state, caller, scope, Permission::ReadRequests).await?;
     let scope = query.client_scope(&access)?;
     let page = history(&state.pool, &capacity, scope, &query).await?;
@@ -653,8 +733,41 @@ pub(super) async fn history(
     scope: db_queries::gateway_requests::RequestScope<'_>,
     query: &HistoryQuery,
 ) -> ApiResult<RequestPage> {
+    history_page(pool, capacity, scope, query, false).await
+}
+
+pub(super) async fn history_page(
+    pool: &db::PgPool,
+    capacity: &ReadCapacity,
+    scope: RequestScope<'_>,
+    query: &HistoryQuery,
+    video_only: bool,
+) -> ApiResult<RequestPage> {
     const PAGE_SIZE: usize = 25;
     let after = query.after.as_deref().map(parse_request_id).transpose()?;
+    let mut filter = request_history_filter(scope, query, after.as_ref())?;
+    filter.video_only = video_only;
+    let rows = capacity.history(pool, filter.trace_id.is_some(), async |connection| {
+        list_requests(connection, scope, filter, (PAGE_SIZE + 1) as i64).await
+    }).await?;
+    let next_after = (rows.len() > PAGE_SIZE).then(|| rows[PAGE_SIZE - 1].id.clone());
+    let requests = rows
+        .into_iter()
+        .take(PAGE_SIZE)
+        .map(RequestView::try_from)
+        .collect::<ApiResult<_>>()?;
+    Ok(RequestPage {
+        requests,
+        next_after,
+        diagnostic: query.diagnostic,
+    })
+}
+
+pub(super) fn request_history_filter<'a>(
+    scope: RequestScope<'_>,
+    query: &'a HistoryQuery,
+    after: Option<&'a GatewayRequestId>,
+) -> ApiResult<RequestFilter<'a>> {
     let app_ref = query.app_ref.as_deref();
     requests::validate_app_ref(app_ref)?;
     let api_key_ref = query.api_key_ref.as_deref();
@@ -696,8 +809,8 @@ pub(super) async fn history(
             ))
         }
     };
-    let filter = RequestFilter {
-        after: after.as_ref(),
+    Ok(RequestFilter {
+        after,
         app_ref,
         api_key_ref,
         credential_id,
@@ -717,20 +830,7 @@ pub(super) async fn history(
         diagnostic: query.diagnostic,
         from,
         to,
-    };
-    let rows = capacity.history(pool, trace_id.is_some(), async |connection| {
-        list_requests(connection, scope, filter, (PAGE_SIZE + 1) as i64).await
-    }).await?;
-    let next_after = (rows.len() > PAGE_SIZE).then(|| rows[PAGE_SIZE - 1].id.clone());
-    let requests = rows
-        .into_iter()
-        .take(PAGE_SIZE)
-        .map(RequestView::try_from)
-        .collect::<ApiResult<_>>()?;
-    Ok(RequestPage {
-        requests,
-        next_after,
-        diagnostic: query.diagnostic,
+        video_only: false,
     })
 }
 

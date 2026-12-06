@@ -7,6 +7,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use db_queries::{
     account_audit_logs::{self, NewAccountAuditLog},
+    gateway_projects::principal_budget::BudgetPeriod,
     gateway_requests::{
         client_budgets::{self, ClientBudget},
         monthly_budget, RequestScope,
@@ -49,6 +50,9 @@ struct BudgetSetting {
     client_ref: String,
     revision: i32,
     limit_usd_nanos: Option<i64>,
+    daily_limit_usd_nanos: Option<i64>,
+    weekly_limit_usd_nanos: Option<i64>,
+    lifetime_limit_usd_nanos: Option<i64>,
 }
 
 impl From<ClientBudget> for BudgetSetting {
@@ -57,6 +61,9 @@ impl From<ClientBudget> for BudgetSetting {
             client_ref: row.client_ref,
             revision: row.revision,
             limit_usd_nanos: row.limit_usd_nanos,
+            daily_limit_usd_nanos: row.daily_limit_usd_nanos,
+            weekly_limit_usd_nanos: row.weekly_limit_usd_nanos,
+            lifetime_limit_usd_nanos: row.lifetime_limit_usd_nanos,
         }
     }
 }
@@ -67,20 +74,50 @@ pub(super) struct BudgetView {
     setting: BudgetSetting,
     reserved_usd_nanos: String,
     resets_at: DateTime<Utc>,
+    /// Configured nonmonthly windows. The original top-level fields describe the UTC month.
+    periods: Vec<ClientBudgetWindow>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ClientBudgetWindow {
+    #[schema(schema_with = period_schema)]
+    period: BudgetPeriod,
+    limit_usd_nanos: i64,
+    reserved_usd_nanos: String,
+    /// Lifetime windows do not reset.
+    #[schema(required = true)]
+    resets_at: Option<DateTime<Utc>>,
+}
+
+fn period_schema() -> utoipa::openapi::Object {
+    super::requests::enum_schema([BudgetPeriod::Daily, BudgetPeriod::Weekly, BudgetPeriod::Lifetime])
 }
 
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BudgetUpdate {
-    expected_revision: i32,
-    /// Send null to clear the limit.
+    pub(super) expected_revision: i32,
+    /// Monthly cap. Send null to clear it.
     #[serde(deserialize_with = "required_limit")]
     #[schema(required = true)]
-    limit_usd_nanos: Option<i64>,
+    pub(super) limit_usd_nanos: Option<i64>,
+    /// Omit to preserve the daily cap. Send null to clear it.
+    #[serde(default, deserialize_with = "optional_limit")]
+    daily_limit_usd_nanos: Option<Option<i64>>,
+    /// Omit to preserve the weekly cap. Send null to clear it.
+    #[serde(default, deserialize_with = "optional_limit")]
+    weekly_limit_usd_nanos: Option<Option<i64>>,
+    /// Omit to preserve the lifetime cap. Send null to clear it.
+    #[serde(default, deserialize_with = "optional_limit")]
+    lifetime_limit_usd_nanos: Option<Option<i64>>,
 }
 
-fn required_limit<'de, D: Deserializer<'de>>(value: D) -> Result<Option<i64>, D::Error> {
+pub(super) fn required_limit<'de, D: Deserializer<'de>>(value: D) -> Result<Option<i64>, D::Error> {
     Option::deserialize(value)
+}
+
+fn optional_limit<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Option<i64>>, D::Error> {
+    required_limit(value).map(Some)
 }
 
 #[utoipa::path(
@@ -122,7 +159,7 @@ pub(super) async fn list(
         ("client_ref" = String, Path, description = "Exact client reference."),
         ("account_id" = String, Query, description = "Organization account ID."),
     ),
-    responses((status = 200, description = "Client estimate budget and current UTC month reservation.", body = BudgetView)),
+    responses((status = 200, description = "Client estimate caps and reservations for their UTC windows.", body = BudgetView)),
 )]
 pub(super) async fn get(
     State(state): State<AppState>,
@@ -149,7 +186,7 @@ pub(super) async fn get(
     ),
     request_body = BudgetUpdate,
     responses(
-        (status = 200, description = "Current saved estimate budget and month reservation.", body = BudgetView),
+        (status = 200, description = "Saved client estimate caps and reservations for their UTC windows.", body = BudgetView),
         (status = 409, description = "The client budget revision changed."),
     ),
 )]
@@ -164,16 +201,27 @@ pub(super) async fn update(
     if !(0..i32::MAX).contains(&input.expected_revision) {
         return Err(ApiError::BadRequest("invalid client budget revision".into()));
     }
-    if input.limit_usd_nanos.is_some_and(|limit| !(0..=MAX_MONTHLY_BUDGET_NANOS).contains(&limit)) {
-        return Err(ApiError::BadRequest("monthly estimated budget must be between $0 and $1,000,000".into()));
+    if [input.limit_usd_nanos, input.daily_limit_usd_nanos.flatten(), input.weekly_limit_usd_nanos.flatten(),
+        input.lifetime_limit_usd_nanos.flatten()]
+        .into_iter().flatten().any(|limit| !(0..=MAX_MONTHLY_BUDGET_NANOS).contains(&limit))
+    {
+        return Err(ApiError::BadRequest("estimated budget must be between $0 and $1,000,000".into()));
     }
     let mut tx = state.pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     access::lock_browser_account_write(&mut tx, &auth, &account).await?;
-    let mut budget = current(&mut tx, &account, &project.id, client_ref).await?;
-    if budget.revision != input.expected_revision {
+    let previous = current(&mut tx, &account, &project.id, client_ref).await?;
+    if previous.revision != input.expected_revision {
         return Err(ApiError::Conflict("client budget changed; reload its current revision".into()));
     }
-    if budget.limit_usd_nanos != input.limit_usd_nanos {
+    let mut budget = ClientBudget {
+        client_ref: previous.client_ref.clone(),
+        revision: previous.revision,
+        limit_usd_nanos: input.limit_usd_nanos,
+        daily_limit_usd_nanos: input.daily_limit_usd_nanos.unwrap_or(previous.daily_limit_usd_nanos),
+        weekly_limit_usd_nanos: input.weekly_limit_usd_nanos.unwrap_or(previous.weekly_limit_usd_nanos),
+        lifetime_limit_usd_nanos: input.lifetime_limit_usd_nanos.unwrap_or(previous.lifetime_limit_usd_nanos),
+    };
+    if budget != previous {
         budget.revision += 1;
         budget.limit_usd_nanos = input.limit_usd_nanos;
         client_budgets::save(&mut *tx, &account, &project.id, &budget).await?;
@@ -190,6 +238,9 @@ pub(super) async fn update(
                     "client_ref": budget.client_ref,
                     "revision": budget.revision,
                     "limit_usd_nanos": budget.limit_usd_nanos,
+                    "daily_limit_usd_nanos": budget.daily_limit_usd_nanos,
+                    "weekly_limit_usd_nanos": budget.weekly_limit_usd_nanos,
+                    "lifetime_limit_usd_nanos": budget.lifetime_limit_usd_nanos,
                 })),
                 ip: None,
             },
@@ -204,7 +255,7 @@ pub(super) async fn update(
 
 pub(super) struct AdmissionLimits<'a> {
     pub evidence: Option<(i32, i64)>,
-    pub clients: BTreeMap<&'a str, i64>,
+    pub clients: BTreeMap<&'a str, ClientBudget>,
 }
 
 pub(super) async fn admission_limits<'a>(
@@ -215,12 +266,12 @@ pub(super) async fn admission_limits<'a>(
     let mut limits = AdmissionLimits { evidence: None, clients: BTreeMap::new() };
     let application = application.filter(|reference| Some(*reference) != scope.client_ref);
     for reference in scope.client_ref.into_iter().chain(application) {
-        let budget = client_budgets::find(&mut *conn, scope.account, scope.project, reference).await?;
-        if let Some((revision, limit)) = budget.and_then(|row| row.limit_usd_nanos.map(|cap| (row.revision, cap))) {
-            limits.clients.insert(reference, limit);
-            if Some(reference) == scope.client_ref {
-                limits.evidence = Some((revision, limit));
-            }
+        let Some(budget) = client_budgets::find(&mut *conn, scope.account, scope.project, reference).await? else { continue };
+        if Some(reference) == scope.client_ref {
+            limits.evidence = budget.limit_usd_nanos.map(|limit| (budget.revision, limit));
+        }
+        if budget.limit_usd_nanos.is_some() || budget.periodic_limits().next().is_some() {
+            limits.clients.insert(reference, budget);
         }
     }
     Ok(limits)
@@ -235,7 +286,10 @@ async fn current(
     validate_client_ref(Some(&client_ref))?;
     Ok(client_budgets::find(conn, account, project, &client_ref)
         .await?
-        .unwrap_or(ClientBudget { client_ref, revision: 0, limit_usd_nanos: None }))
+        .unwrap_or(ClientBudget {
+            client_ref, revision: 0, limit_usd_nanos: None, daily_limit_usd_nanos: None,
+            weekly_limit_usd_nanos: None, lifetime_limit_usd_nanos: None,
+        }))
 }
 
 async fn view(
@@ -244,10 +298,16 @@ async fn view(
     project: &GatewayProjectId,
     budget: ClientBudget,
 ) -> ApiResult<BudgetView> {
-    let usage = monthly_budget::usage(conn, account, Some(project), Some(&budget.client_ref), budget.limit_usd_nanos).await?;
+    let usage = monthly_budget::usage(&mut *conn, account, Some(project), Some(&budget.client_ref), budget.limit_usd_nanos).await?;
+    let mut periods = Vec::new();
+    for (period, limit_usd_nanos) in budget.periodic_limits() {
+        let usage = monthly_budget::client_usage(&mut *conn, account, project, &budget.client_ref, limit_usd_nanos, period).await?;
+        periods.push(ClientBudgetWindow { period, limit_usd_nanos, reserved_usd_nanos: usage.reserved_usd_nanos, resets_at: usage.resets_at });
+    }
     Ok(BudgetView {
         setting: budget.into(),
         reserved_usd_nanos: usage.reserved_usd_nanos,
         resets_at: usage.resets_at,
+        periods,
     })
 }

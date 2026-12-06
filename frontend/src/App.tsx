@@ -2,6 +2,7 @@ import { lazy, Suspense } from "react";
 import { Routes, Route, Navigate, useLocation, useParams } from "react-router-dom";
 import { ThemeProvider } from "@/lib/theme";
 import { AuthProvider, useAuth } from "@/lib/auth";
+import { RetainedDraftBoundary } from "@/surfaces/playground/RetainedDraftBoundary";
 import { RequireAuth } from "@/components/RequireAuth";
 import { GuestOnly } from "@/components/GuestOnly";
 import { SignOutStatus } from "@/components/SignOutStatus";
@@ -22,9 +23,13 @@ const Docs = lazy(() => import("@/surfaces/marketing/Docs"));
 const ApiReference = lazy(() => import("@/surfaces/marketing/ApiReference"));
 const GenerationReference = lazy(() => import("@/surfaces/marketing/GenerationReference"));
 const Catalog = lazy(() => import("@/surfaces/models/Catalog"));
+const ModelReleases = lazy(() => import("@/surfaces/models/ModelReleases"));
 const ModelPage = lazy(() => import("@/surfaces/models/ModelPage"));
 const ExamplePage = lazy(() => import("@/surfaces/models/ExamplePage"));
 const RankingsOverview = lazy(() => import("@/surfaces/rankings/Overview"));
+const ProjectRankings = lazy(() => import("@/surfaces/rankings/ProjectRankings"));
+const ProviderPerformancePage = lazy(() => import("@/surfaces/dashboard/performance/ProviderPerformancePage"));
+const ProviderDirectoryPage = lazy(() => import("@/surfaces/projects/providers/ProviderDirectoryPage"));
 const MediaRankings = lazy(() => import("@/surfaces/rankings/MediaRankings"));
 const RankingModel = lazy(() => import("@/surfaces/rankings/RankingModel"));
 
@@ -32,6 +37,7 @@ const Login = lazy(() => import("@/surfaces/auth/Login"));
 const Signup = lazy(() => import("@/surfaces/auth/Signup"));
 const Connect = lazy(() => import("@/surfaces/auth/Connect"));
 const ConnectAgents = lazy(() => import("@/surfaces/auth/ConnectAgents"));
+const ConnectInference = lazy(() => import("@/surfaces/auth/ConnectInference"));
 const GithubCallback = lazy(() => import("@/surfaces/auth/GithubCallback"));
 const Join = lazy(() => import("@/surfaces/auth/Join"));
 const Reset = lazy(() => import("@/surfaces/auth/Reset"));
@@ -44,13 +50,21 @@ const Requests = lazy(() => import("@/surfaces/dashboard/Requests"));
 const GatewayRequestsLayout = lazy(() => import("@/surfaces/dashboard/GatewayRequestsLayout"));
 const GatewayRequests = lazy(() => import("@/surfaces/dashboard/GatewayRequests"));
 const RequestLibrary = lazy(() => import("@/surfaces/requests/RequestLibrary"));
+const RequestSessions = lazy(() => import("@/surfaces/requests/RequestSessions"));
+const RequestComparisonPage = lazy(() => import("@/surfaces/requests/RequestComparisonPage"));
+const MediaComparison = lazy(() => import("@/surfaces/requests/MediaComparison"));
+const ChatBatches = lazy(() => import("@/surfaces/requests/ChatBatches"));
+const UpstreamRequests = lazy(() => import("@/surfaces/requests/UpstreamRequests"));
+const RequestVideos = lazy(() => import("@/surfaces/requests/RequestVideos"));
 const Providers = lazy(() => import("@/surfaces/dashboard/Providers"));
 const Projects = lazy(() => import("@/surfaces/projects/Projects"));
 const Workflows = lazy(() => import("@/surfaces/workflows/WorkflowsPage"));
 const Usage = lazy(() => import("@/surfaces/dashboard/Usage"));
+const RouterActivity = lazy(() => import("@/surfaces/requests/RouterActivity"));
 const Exports = lazy(() => import("@/surfaces/dashboard/Exports"));
 const Billing = lazy(() => import("@/surfaces/dashboard/Billing"));
 const Keys = lazy(() => import("@/surfaces/dashboard/Keys"));
+const CredentialInventory = lazy(() => import("@/surfaces/dashboard/CredentialInventory"));
 const Organization = lazy(() => import("@/surfaces/dashboard/Organization"));
 const AuditLogPage = lazy(() => import("@/surfaces/dashboard/AuditLog"));
 const Settings = lazy(() => import("@/surfaces/dashboard/Settings"));
@@ -107,6 +121,7 @@ function BillingRoute() {
 export default function App() {
   return (
     <AuthProvider>
+    <RetainedDraftBoundary />
     <SignOutStatus />
     <Suspense fallback={<p className="p-8 text-muted" role="status">Loading…</p>}>
     <Routes>
@@ -132,6 +147,7 @@ export default function App() {
         <Route path="/docs/primitives/:primitive" element={<GenerationReference />} />
         <Route path="/docs/models/:model" element={<GenerationReference />} />
         <Route path="/models" element={<Catalog />} />
+        <Route path="/models/releases" element={<ModelReleases />} />
         <Route path="/models/artcraft" element={<Navigate to="/models" replace />} />
         <Route path="/models/:slug" element={<ModelPage />} />
         <Route path="/models/:slug/gallery/:exampleId" element={<ExamplePage />} />
@@ -165,6 +181,7 @@ export default function App() {
         <Route element={<RequireAuth />}>
           <Route path={connectPath} element={<Connect />} />
           <Route path="/connect/agents" element={<ConnectAgents />} />
+          <Route path="/connect/inference" element={<ConnectInference />} />
         </Route>
         {/* NOT guest-only: /join branches on session itself, and the emailed token pages
             must work regardless of login state. */}
@@ -193,27 +210,42 @@ export default function App() {
           {gatewayEnabled ? (
             <Route path="/dashboard/:accountId?/requests" element={<GatewayRequestsLayout />}>
               <Route index element={<GatewayRequests />} />
+              <Route path="sessions" element={<RequestSessions />} />
+              <Route path="compare" element={<RequestComparisonPage />} />
               <Route path="library" element={<RequestLibrary />} />
+              <Route path="media" element={<MediaComparison />} />
+              <Route path="videos" element={<RequestVideos />} />
+              <Route path="batches" element={<ChatBatches />} />
+              <Route path="upstream" element={<UpstreamRequests />} />
+              <Route path="routers" element={<RouterActivity />} />
               <Route path="exports" element={<Exports />} />
               <Route path="generation" element={<Requests />} />
             </Route>
           ) : <Route path="/dashboard/:accountId?/requests" element={<Requests />} />}
           {gatewayEnabled && <Route path="/dashboard/:accountId?/usage" element={<Usage />} />}
+          {gatewayEnabled && <Route path="/dashboard/:accountId?/usage/rankings" element={<ProjectRankings />} />}
+          {gatewayEnabled && <Route path="/dashboard/:accountId?/usage/performance" element={<ProviderPerformancePage />} />}
           {gatewayEnabled && <Route path="/dashboard/:accountId?/exports" element={<LegacyExportsRoute />} />}
           {gatewayEnabled && (
             <Route path="/dashboard/:accountId?/projects" element={<Projects />}>
               <Route path="keys" />
+              <Route path="management-keys" />
+              <Route path="inference-apps" />
               <Route path="routing" />
               <Route path="providers" />
+              <Route path="presets" />
+              <Route path="classifiers" />
             </Route>
           )}
           {gatewayEnabled && <Route path="/dashboard/:accountId?/workflows" element={<Workflows />} />}
           {gatewayEnabled && <Route path="/dashboard/:accountId?/providers" element={<Providers />} />}
+          {gatewayEnabled && <Route path="/dashboard/:accountId?/providers/data-handling" element={<ProviderDirectoryPage />} />}
           {gatewayEnabled && <Route path="/dashboard/:accountId?/providers/operations" element={<FormerOperationsRoute />} />}
           {gatewayEnabled && <Route path="/dashboard/:accountId?/projects/providers/operations" element={<FormerOperationsRoute />} />}
           {gatewayEnabled && <Route path="/dashboard/:accountId?/setup" element={<FormerOperationsRoute />} />}
           <Route path="/dashboard/:accountId?/billing" element={<BillingRoute />} />
           <Route path="/dashboard/:accountId?/keys" element={<Keys />} />
+          {gatewayEnabled && <Route path="/dashboard/:accountId?/keys/inventory" element={<CredentialInventory />} />}
           <Route path="/dashboard/:accountId?/organization" element={<Organization />} />
           {gatewayEnabled && <Route path="/dashboard/:accountId?/organization/routing-policy" element={<Organization routing />} />}
           <Route path="/dashboard/:accountId?/business" element={<LegacyBusinessRoute />} />

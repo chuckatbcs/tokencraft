@@ -11,15 +11,19 @@
       "import": "./dist/index.js"
     }
   },
+  "bin": {
+    "tokencraft-eval": "./bin/tokencraft-eval.mjs"
+  },
   "files": [
-    "dist"
+    "dist",
+    "bin"
   ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test test/client.test.mjs"
+    "test": "npm run build && node --test test/client.test.mjs test/evaluation-cli.test.mjs test/webhook-verification.test.mjs"
   },
   "devDependencies": {
     "typescript": "5.9.3"

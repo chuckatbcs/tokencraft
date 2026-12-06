@@ -82,9 +82,21 @@ use crate::middleware::cache_control::PublicSchema;
     submit_audio,
     submit_mesh,
     chat::complete,
+    chat::tool_checks::check,
+    crate::gateway_demo::chat_batches::create,
+    crate::gateway_demo::chat_batches::list,
+    crate::gateway_demo::chat_batches::detail,
+    crate::gateway_demo::chat_batches::cancel,
+    crate::gateway_demo::chat_synthesis::quote,
+    crate::gateway_demo::chat_synthesis::submit,
     chat::responses::create,
+    chat::responses::background::get,
+    chat::responses::background::cancel,
     chat::anthropic::create,
     crate::gateway_demo::plugin_inference::create,
+    crate::gateway_demo::embeddings::create,
+    crate::gateway_demo::compatible_audio::speech,
+    crate::gateway_demo::compatible_audio::transcription,
     crate::gateway_demo::plugin_batches::create,
     crate::gateway_demo::plugin_batches::detail,
     connector_completion::receive,
@@ -94,7 +106,7 @@ use crate::middleware::cache_control::PublicSchema;
     artifacts::download_archived,
     request_content::delete,
   ),
-  components(schemas(crate::gateway_demo::media::MediaRequest, request_content::RemovedContent)),
+  components(schemas(crate::gateway_demo::media::MediaRequest, request_content::RemovedContent, chat::RoutingMetadataOptIn)),
   modifiers(&NativeContract, &SessionCookieSecurity),
   tags(
     (name = "meta", description = "Landing page and service health"),
@@ -190,6 +202,12 @@ impl Modify for SessionCookieSecurity {
         .description(Some("Project-scoped TokenCraft bearer key (`tc_project_…`)."))
         .build()),
     );
+    components.add_security_scheme(
+      "management_api_key",
+      SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer)
+        .description(Some("Credential management bearer bound to one project and exact client scope (`tc_mgmt_…`)."))
+        .build()),
+    );
   }
 }
 
@@ -228,6 +246,7 @@ mod tests {
     // axum `:param` ↔ OpenAPI `{param}`
     let documented: std::collections::BTreeSet<String> = doc.paths.paths.keys().cloned().collect();
     assert!(documented.contains("/v1/auth/me"));
+    assert!(documented.contains("/v1/key"));
     assert!(documented.contains("/v1/chat/completions"));
     assert!(documented.contains("/v1/responses"));
     assert!(documented.contains("/ready"));
@@ -249,6 +268,7 @@ mod tests {
     let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
     for (method, path, status) in [
       ("get", "/v1/projects/{project}/webhook-destinations", "200"),
+      ("get", "/v1/projects/{project}/trace-destinations", "200"),
       ("get", "/v1/projects/{project}/webhooks", "200"),
       ("post", "/v1/projects/{project}/webhooks", "201"),
       ("delete", "/v1/projects/{project}/webhooks/{subscription}", "204"),
@@ -270,6 +290,41 @@ mod tests {
     assert!(subscription["properties"]["signing_secret"].is_null());
     assert!(schemas["IssuedWebhookSubscription"].to_string().contains("signing_secret"));
     assert!(schemas["WebhookDeliveryDetail"]["properties"]["attempts"].is_object());
+    assert!(schemas["WebhookDelivery"]["properties"]["budget_alert_id"].is_object());
+    assert!(schemas["WebhookDelivery"]["properties"]["catalog_sequence"].is_object());
+    assert_eq!(schemas["WebhookFormat"]["enum"], serde_json::json!(["event", "otlp", "budget", "catalog"]));
+  }
+
+  #[test]
+  fn openapi_describes_admin_only_network_policy() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let path = &doc["paths"]["/v1/organizations/{account}/key-networks"];
+    let session = serde_json::json!([{"session_cookie": []}]);
+    assert_eq!(path["get"]["security"], session);
+    assert_eq!(path["put"]["security"], session);
+    assert!(path["put"]["responses"]["409"].is_object());
+    let schema = &doc["components"]["schemas"]["OrganizationKeyNetworksUpdate"];
+    assert_eq!(schema["properties"]["networks"]["maxItems"], 32);
+  }
+
+  #[test]
+  fn openapi_describes_chat_fallback_and_cache_options() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    for name in ["/v1/chat/completions", "/v1/responses"] {
+      let schema = doc["paths"][name]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+        .as_str().unwrap().rsplit('/').next().unwrap();
+      assert_eq!(doc["components"]["schemas"][schema]["properties"]["models"]["maxItems"], 4);
+    }
+    let chat = &doc["paths"]["/v1/chat/completions"]["post"];
+    assert!(chat["parameters"].as_array().unwrap().iter().any(|parameter| {
+      parameter["name"] == "X-TokenCraft-Cache" && parameter["in"] == "header"
+    }));
+    let ttl = chat["parameters"].as_array().unwrap().iter().find(|parameter| {
+      parameter["name"] == "X-TokenCraft-Cache-TTL" && parameter["in"] == "header"
+    }).expect("custom cache TTL opt-in is a documented header");
+    assert_eq!(ttl["schema"]["minimum"].as_f64(), Some(1.0));
+    assert_eq!(ttl["schema"]["maximum"].as_f64(), Some(300.0));
+    assert!(chat["responses"]["200"]["headers"]["TokenCraft-Cache-Status"].is_object());
   }
 
   #[test]
@@ -381,6 +436,13 @@ mod tests {
       "#/components/schemas/UploadReceipt");
     assert!(asset["responses"]["404"].is_object());
     assert!(asset["security"].as_array().unwrap().iter().any(|scheme| scheme.get("project_api_key").is_some()));
+    let retain = &doc["paths"]["/v1/assets/{asset_id}/retain"]["post"];
+    assert_eq!(retain["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+      "#/components/schemas/UploadReceipt");
+    assert!(retain["responses"]["409"].is_object());
+    assert!(doc["components"]["schemas"]["UploadReceipt"]["properties"]["retained_at"].is_object());
+    assert!(doc["paths"]["/v1/assets"]["get"]["parameters"].as_array().unwrap().iter()
+      .any(|param| param["name"] == "retained_only"));
     for path in ["/v1/image", "/v1/video", "/v1/audio", "/v1/3d"] {
       let operation = &doc["paths"][path]["post"];
       assert_eq!(operation["requestBody"]["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/ScopedMediaRequest");

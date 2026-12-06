@@ -18,7 +18,8 @@ pub async fn recheck_provider(
         r#"WITH scoped AS (
              SELECT r.id, r.uncertain_at, r.adapter, r.content_removed_at,
                     r.provider_credential_version, r.provider_credential_scope_id,
-                    r.provider_credential_binding_slot, r.account_id
+                    r.provider_credential_binding_slot, r.account_id,
+                    r.quote #>> '{input,workload,operation}' = 'chat_batch' AS provider_batch
              FROM gateway_requests r
              WHERE r.id = $1 AND r.account_id = $2 AND r.project_id = $3
                AND ($4::text IS NULL OR r.client_ref = $4)
@@ -28,7 +29,8 @@ pub async fn recheck_provider(
                recheck_requested_at = statement_timestamp(),
                recheck_unconfirmed_at = r.uncertain_at,
                poll_after = greatest(statement_timestamp(), p.poll_retry_after),
-               poll_deadline = statement_timestamp() + interval '15 minutes',
+               poll_deadline = statement_timestamp() + CASE WHEN r.provider_batch
+                   THEN interval '25 hours' ELSE interval '15 minutes' END,
                publication_retry_step = 0
              FROM scoped r WHERE p.request_id = r.id
                AND r.adapter IN ('fal_queue', 'kinovi_queue', 'connector_queue')

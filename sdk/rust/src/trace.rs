@@ -100,6 +100,19 @@ pub struct TraceEvidence {
     pub coverage: Vec<String>,
     pub summary: Option<TraceSummary>,
     pub routing: Option<TraceRouting>,
+    pub routing_decision: Option<RoutingDecisionTiming>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct RoutingDecisionTiming {
+    pub duration_us: u64,
+    pub source: RoutingDecisionTimingSource,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingDecisionTimingSource {
+    GatewayAdmissionMonotonic,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -183,6 +196,7 @@ pub struct TraceRouteAttempt {
     pub provider: Option<Provider>,
     pub state: ProviderAttemptState,
     pub step_id: String,
+    pub catalog_model: Option<String>,
     pub requested_model: Option<String>,
     pub reported_model: Option<String>,
     pub acknowledged_at: Option<String>,

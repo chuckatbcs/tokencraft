@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "bindings": [
+    {
+      "name": "exa-search",
+      "revision": "exa-search-v1",
+      "origin": "http://127.0.0.1:4027/",
+      "token_env": "TOKENCRAFT_CONNECTOR_TOKEN_EXA_SEARCH",
+      "receipt_lookup": true
+    }
+  ]
+}

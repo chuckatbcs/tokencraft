@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { ArrowRight, BarChart3 } from "lucide-react";
 import { Badge, Card, Container, ToggleChips, buttonClass } from "@/components/ui";
 import { cn } from "@/lib/cn";
+import { gatewayEnabled } from "@/lib/gateway";
 import { LeaderboardTable, MoversStrip, ShareDonut, StackedBars } from "./components";
 import {
   MEDIA,
@@ -38,9 +39,11 @@ export default function RankingsOverview() {
             The generative media <span className="brand-text">index</span>
           </h1>
           <p className="mt-3 max-w-2xl text-muted">
-            Real usage across every model on Foundation — ranked by market share, broken down by task, content
-            category, and language, week by week. Image and video, first-class alongside language, speech, and more.
+            Example data for exploring model rankings, market share, and trends across image, video, language, and speech.
           </p>
+          {gatewayEnabled && <Link to="/dashboard/usage/rankings" className={cn("mt-4", buttonClass({ variant: "outline", size: "sm" }))}>
+            Project rankings <ArrowRight className="h-4 w-4" aria-hidden />
+          </Link>}
         </div>
         <PeriodSwitch period={period} onChange={setPeriod} />
       </div>

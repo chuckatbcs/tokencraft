@@ -61,6 +61,52 @@ Add a Markdown file under `content/gallery/{model}/` using the [existing entries
 
 Catalog usage figures and rankings use deterministic fixture data. See the [catalog statistics](src/lib/model-stats.ts) and [rankings data](src/lib/rankings.ts).
 
+Open **Usage → Saved reports** to keep a personal or project-shared chart and breakdown. Save fixed dates or preserve a rolling UTC period. Use **Copy report link** to share a project report with its readers.
+
+Open **Usage → Compare previous period → Investigate change drivers** to rank increases and decreases using the active filters and their preceding UTC window. Group by model, selected provider, client, or application. Switch between accepted requests, quoted USD estimates, and recorded provider-reported USD without reloading the report. New and dropped groups reflect request presence. Earlier provider amounts may change when additional reports arrive. Open either period’s matching requests when you have request history access. If the report cannot finish reading both complete windows, narrow the filters or choose shorter dates.
+
+**Usage → Project rankings** reads the selected project’s Usage report. It ranks models by requests, reported tokens, separate USD cost bases, or mean successful completion time. The catalog modality filter selects models with the matching declared capability, and each model total covers all of its accepted requests in the window. Exact model and daily trend links open request history when the reader has permission.
+
 ## API and usage
 
+Open **Usage → Provider performance** or follow an endpoint history link from a scoped catalog offer or a request’s execution path. Choose a model, select up to four endpoints, and compare measurements in an exact UTC bucket. The chart keeps send-to-completion and acceptance-to-completion clocks separate. Counts and percentiles use the selected project’s eligible sampled requests, and client-bound viewers see their own scope. Gaps indicate unavailable measurements.
+
+**Download performance CSV** exports each bucket for all selected endpoints after their reports load. The rows include the exact window bounds, clock, sample counts, and sampling cap. Missing measurements appear as empty values.
+
+Organization owners and admins can open **Projects → Management keys** to issue expiring credentials for scripts that inspect or manage inference keys. Bind a management key to one client reference or leave it unattributed. Write access has an explicit set of permissions the script can delegate to inference keys. Copy the token when it is issued.
+
 The searchable reference at `/docs/api` uses the [gateway OpenAPI contract](../contracts/openapi.json). For quote, submission, receipt recovery, and results, see the [API walkthrough](../docs/api-schema.md).
+
+Organization owners and admins can open **Usage → Budget Watch** to see estimated reservations, remaining budget, and the next UTC reset for the selected project and its organization. Apply an exact client reference in **More filters** to see that client’s budget alongside them. Budget Watch marks reservations at 80% and 100% of each configured cap. Usage date, provider, and model filters do not change the monthly reservation totals.
+
+**Requests → Media comparison** lets project readers compare up to four completed image, video, or audio receipts in the current browser tab. Choose from recent runs or enter a request receipt ID. Sort by end-to-end time or one cost basis at a time. Use **Check retained prompts** to compare exact input text when it is available. The browser remembers only the selected receipt IDs for the tab. Media previews use the gateway’s verified artifacts and retention checks.
+
+Select two to four retained image receipts and choose **Start blind review** to rank one verified image per receipt in shuffled order. Give images the same rank to record a tie. Reveal shows each image’s model, provider, request link, and recorded receipt-level timing and cost. You can download a JSON scorecard with ranks and provenance while the retained images remain authorized. The scorecard contains no prompts, image data, URLs, or checksums.
+
+Expand **Budget alert history** to see the first recorded threshold crossings in each budget window and the reserved amount at the time. The history includes organization and project budgets, plus applicable client and service principal budgets.
+
+Open **Projects → Routing → Delivery** to create a **Budget alert webhook** for a registered event destination. Set an optional client reference to forward just that client’s alert events. Retry and signing-key controls are available in the same delivery section.
+
+In desktop **Requests → History**, open **Columns** to show provider token counts, charges, result observation times, or attribution on the table. Column choices are saved in the current browser for your project and access scope. Open a request to compare its recorded and current routing evidence.
+
+In **Requests → History**, choose **Compare receipts** and select two requests with the same client attribution, including across pages. You can also paste two request IDs in **Requests → Compare**. The comparison shows recorded model and offer changes, provider attempts, token counts, and timing, with B minus A deltas for comparable measurements. Estimated, provider-reported, and supplier-settled costs appear on separate rows. Provider-window deltas require a recorded send and completion on both requests, a single attempt per request, and matching adapter types. Share the link with someone who can read both receipts. The link carries organization, project, and receipt IDs, and the view reads receipt metadata and traces without opening retained content.
+
+In **Requests → Router activity**, choose Auto Code or Zero-rated and a UTC window to see observed route shares, outcomes, and costs by model and provider. Select a populated day to drill into its breakdown, and follow a receipt to inspect how its route was chosen.
+
+In **Requests → Chat batches**, choose **Provider batch** to review ordered prompts, an eligible model, and a signed estimate under a dollar cap. One TokenCraft receipt tracks the supplier batch. Reopen it by request ID to see ordered row outcomes or download retained results as JSON Lines. An interrupted submission can reuse the original idempotency key. After reloading the tab, recovery looks up the receipt without resending the prompts.
+
+In **Playground → Retrieval**, choose a project embedding or reranking model, review a scoped quote, and submit against that estimate. Reopen the request from its receipt to inspect or export retained results. Embedding results also support local cosine comparison against a reference vector.
+
+In **Playground → Audio**, choose a voice to synthesize speech or upload a private recording for transcription. Review the scoped provider estimate under a per-job dollar cap before submitting. Transcription models can offer segment and word timestamps. The receipt opens the retained transcript or a verified WAV preview and download.
+
+In **Playground → Background Responses**, review the prompt, output limit, and estimated cost cap before submitting a durable text job. Follow its status, open its native receipt, cancel while the gateway still permits it, or recover the same job after an interrupted admission.
+
+In **Playground → Compare models**, use **Panel Review** to select complete retained answers, add a rubric, and review the evidence and capped estimate before sending a typed decision to a separate judge model.
+
+In **Playground → Evaluations**, grade the retained outputs to compare pass rates against average reported cost or median completion time for the same suite. The chart includes models with a grade and a measurement for every case. The case table shows the underlying receipts, including failed requests and unavailable grades.
+
+Open **Saved suites** to reuse approved evaluation cases. Enter a client reference before opening a client-specific suite. Organization administrators can save the current editor as a new suite or append a revision to a loaded suite. Load an exact revision and review it before running. A batch submitted from an unchanged saved revision carries the gateway-verified suite reference, and its evaluation report includes that revision. Expected answers are used to grade retained results in the browser. Only prompts are sent to the selected models.
+
+Use **Playground → Extraction** to select a structured-output model, define typed fields, and submit text or a scoped image or PDF supported by that model. The receipt shows the validated values and cost evidence and supports JSON export while the result is retained.
+
+After uploading a PDF in Extraction, choose **Local PDF text** to use the gateway’s configured extractor and send the extracted text to a structured-output model. Choose **Provider PDF** to send the document to an offer that declares PDF support. The same private upload can be used for either choice. [Local PDF limits and configuration](../docs/api-schema.md#read-text-from-a-private-pdf-in-chat)

@@ -165,7 +165,7 @@ pub(super) async fn update(
             .revision
             .checked_add(1)
             .ok_or_else(|| ApiError::Internal("routing revision is out of range".into()))?;
-        save_revision(&mut tx, &auth, &account, project.as_ref(), &prior).await?;
+        save_revision(&mut tx, &auth, &account, project.as_ref(), &prior, None).await?;
     }
     access::lock_browser_account_admin(&mut tx, &auth, &account).await?;
     tx.commit().await?;
@@ -273,6 +273,7 @@ mod tests {
     #[test]
     fn model_catalog_only_advertises_providers_available_to_scope() {
         use serde_json::{json, to_value};
+        use super::super::discovery::ModelFilters;
 
         let mut catalog = Catalog::parse(include_bytes!(
             "../../../../../examples/connector/catalog.json"
@@ -298,15 +299,16 @@ mod tests {
             CatalogAccess { account: account.clone(), projects: Some(BTreeSet::from([project.clone()])) },
         );
 
-        let public = to_value(catalog.model_catalog(None)).unwrap();
+        let filters = ModelFilters::default();
+        let public = to_value(catalog.model_catalog(None, &filters)).unwrap();
         assert!(public.get("providers").is_none());
         assert_eq!(public["models"].as_array().unwrap().len(), 1);
 
         let mut policies = Policies::default();
-        let providers = |policies: &Policies| to_value(catalog.model_catalog(Some((policies, scope)))).unwrap();
+        let providers = |policies: &Policies| to_value(catalog.model_catalog(Some((policies, scope)), &filters)).unwrap();
         assert_eq!(providers(&policies)["providers"], json!(["private-connector", "self_hosted"]));
         let sibling_scope = RequestScope { project: &sibling, ..scope };
-        let unshared = to_value(catalog.model_catalog(Some((&policies, sibling_scope)))).unwrap();
+        let unshared = to_value(catalog.model_catalog(Some((&policies, sibling_scope)), &filters)).unwrap();
         assert_eq!(unshared["providers"], json!(["self_hosted"]));
         assert_eq!(unshared["models"], public["models"]);
 

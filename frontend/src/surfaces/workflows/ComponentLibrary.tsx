@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Clapperboard, GitBranch, GitMerge, Image, Mic, Plus, Search, TextCursorInput, Volume2, Wrench, X, type LucideIcon } from "lucide-react";
+import { CircleCheck, Clapperboard, Clock, FileText, GitBranch, GitMerge, Image, ListOrdered, Mic, Plus, Search, ShieldCheck, TextCursorInput, Volume2, Wrench, X, type LucideIcon } from "lucide-react";
 import { MODEL_BY_SLUG } from "@/lib/catalog";
 import type { Capabilities, PrimitiveKind } from "./types";
 import { COMPONENT_TRANSFER } from "./wiring";
@@ -7,9 +7,12 @@ import { COMPONENT_TRANSFER } from "./wiring";
 export type ComponentChoice = { kind: PrimitiveKind; model?: string }
   | { kind: "condition"; model?: never }
   | { kind: "select"; model?: never }
+  | { kind: "date_time"; model?: never }
+  | { kind: "approval"; model?: never }
   | { kind: "tool"; model: string; binding: string; revision: number };
 export const primitiveIcons = {
-  text: TextCursorInput, image: Image, video: Clapperboard, speech_synthesis: Volume2, transcription: Mic, tool: Wrench, condition: GitBranch, select: GitMerge,
+  text: TextCursorInput, image: Image, video: Clapperboard, speech_synthesis: Volume2, transcription: Mic, web_search: Search, web_fetch: FileText,
+  tool: Wrench, condition: GitBranch, select: GitMerge, date_time: Clock, approval: ShieldCheck, decision: CircleCheck, rerank: ListOrdered,
 };
 
 const componentTasks: Record<PrimitiveKind, string> = {
@@ -18,6 +21,10 @@ const componentTasks: Record<PrimitiveKind, string> = {
   video: "Clips, motion, animation",
   speech_synthesis: "Generate spoken audio",
   transcription: "Transcribe audio",
+  web_search: "Find and cite reviewed public sources",
+  web_fetch: "Read a cached public page",
+  decision: "Answer with a Boolean, choice, or score",
+  rerank: "Rank text candidates by relevance",
 };
 
 export function modelName(id: string) {
@@ -31,7 +38,7 @@ export function ComponentLibrary({ capabilities, canAdd, onAdd, onClose }: {
   const query = search.trim().toLowerCase();
   const matches = (value: string) => query.split(/\s+/).every((term) => value.toLowerCase().includes(term));
   const components = capabilities.primitives.filter((primitive) => {
-    const requiresConfiguredModel = primitive.kind === "speech_synthesis" || primitive.kind === "transcription";
+    const requiresConfiguredModel = ["speech_synthesis", "transcription", "web_search", "web_fetch", "decision", "rerank"].includes(primitive.kind);
     return (!requiresConfiguredModel || capabilities.models.some((model) => model.kind === primitive.kind))
       && matches(`${primitive.label} ${primitive.kind} ${componentTasks[primitive.kind]}`);
   });
@@ -42,6 +49,8 @@ export function ComponentLibrary({ capabilities, canAdd, onAdd, onClose }: {
     { kind: "condition", label: "Condition", detail: "Choose a true or false path", search: "boolean if branch fork compare" },
     { kind: "select", label: "Select", detail: "Choose which branch result continues", search: "join merge branch output" },
   ] as const).filter(({ label, detail, search }) => matches(`${label} ${detail} ${search}`)) : [];
+  const dateTime = capabilities.date_time_step && matches("Run date and time clock timestamp timezone admission");
+  const approval = capabilities.approval_step && matches("human review approve decline pause resume");
   const tools = (capabilities.tools ?? []).flatMap((binding) => binding.manifest.tools
     .filter((tool) => matches(`${tool.label} ${tool.id} ${binding.name} revision ${tool.revision}`))
     .map((tool) => ({ binding, tool })));
@@ -73,8 +82,10 @@ export function ComponentLibrary({ capabilities, canAdd, onAdd, onClose }: {
     <div className="wf-library-results">
       {components.map((primitive) => item({ kind: primitive.kind }, primitive.label,
         componentTasks[primitive.kind], primitiveIcons[primitive.kind]))}
-      {logic.length > 0 && <h4>Flow control</h4>}
+      {(logic.length > 0 || approval) && <h4>Flow control</h4>}
       {logic.map(({ kind, label, detail }) => item({ kind }, label, detail, primitiveIcons[kind]))}
+      {approval && item({ kind: "approval" }, "Human review", "Pause for a project administrator’s decision", ShieldCheck)}
+      {dateTime && item({ kind: "date_time" }, "Run date and time", "Use the time the gateway accepted this run", Clock)}
       {models.length > 0 && <h4>Models</h4>}
       {models.map((model) => item({ kind: model.kind, model: model.id }, modelName(model.id),
         model.providers.join(" · "), primitiveIcons[model.kind]))}
@@ -82,7 +93,7 @@ export function ComponentLibrary({ capabilities, canAdd, onAdd, onClose }: {
       {tools.map(({ tool, binding }) => item({
         kind: "tool", model: tool.id, binding: binding.revision, revision: tool.revision,
       }, tool.label, `${binding.name} · ${tool.output.kind} · Revision ${tool.revision}`, primitiveIcons.tool))}
-      {components.length + models.length + tools.length + logic.length === 0 && <p className="wf-muted" role="status">No matching components.</p>}
+      {components.length + models.length + tools.length + logic.length === 0 && !dateTime && !approval && <p className="wf-muted" role="status">No matching components.</p>}
     </div>
     <small>{canAdd ? "Drag onto the canvas or select to add." : "This workflow has reached its 20-step limit."}</small>
   </section>;

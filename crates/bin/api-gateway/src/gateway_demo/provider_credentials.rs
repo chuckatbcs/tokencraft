@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Context, ensure};
 use axum::{Extension, Json, extract::{Path, Query, State}, http::{HeaderValue, StatusCode}};
@@ -13,7 +13,7 @@ use crate::{authz::require_account_role, error::{ApiError, ApiResult}, middlewar
 
 use super::{
     access::{lock_browser_account_admin, lock_browser_account_write, parse_id, recheck_browser_account_admin},
-    catalog::{valid_identifier, Adapter, Catalog}, catalog_refresh::CatalogStore,
+    catalog::{digest, public_model_id, valid_identifier, Adapter, Catalog}, catalog_refresh::CatalogStore,
     projects::{OrganizationQuery, audit, managed_project}, providers::ProviderRuntime,
     routing_policy::Policies, sealed::SealedBytes,
 };
@@ -37,6 +37,7 @@ impl Vault {
     {
         let Some(row) = db_keys::pinned(pool, request, binding).await? else { return Ok(None); };
         let aad = credential_context(&row.adapter, &row.account_id, &row.scope_id, &row.binding_slot, row.version, binding);
+        let aad = model_context(aad, row.allowed_models.as_deref());
         let key = self.0.open(&aad, &row.encrypted_key).and_then(|mut plaintext| {
             let header = HeaderValue::from_bytes(&plaintext);
             plaintext.fill(0);
@@ -58,6 +59,13 @@ fn credential_context(adapter: &str, account: &str, scope: &str, slot: &str, ver
     match adapter {
         "connector_queue" => format!("connector_queue/{context}"),
         _ => context,
+    }
+}
+
+fn model_context(context: String, models: Option<&[String]>) -> String {
+    match models {
+        Some(models) => format!("{context}/models-v1/{}", digest(models.join("\n"))),
+        None => context,
     }
 }
 
@@ -109,25 +117,23 @@ fn resolve_binding<'a>(
     Ok((adapter.as_str(), configured.filter(|(kind, _)| *kind == adapter).map(|(_, digest)| digest)))
 }
 
-async fn can_use_binding(
+async fn binding_models(
     connection: &mut sqlx::PgConnection,
     catalog: &Catalog,
     slot: &db_keys::Scope<'_>,
-) -> ApiResult<bool> {
-    let connections: Vec<_> = catalog.offers.iter().filter(|offer| {
+) -> ApiResult<BTreeSet<String>> {
+    let offers = catalog.offers.iter().filter(|offer| {
         offer.local_binding.as_deref() == Some(slot.binding)
             && offer.adapter.as_str() == slot.adapter
             && catalog.visible_to(offer, Some(slot.account))
-    }).map(|offer| offer.connection_id()).collect();
-    if connections.is_empty() {
-        return Ok(false);
-    }
-    let Some(project) = slot.project else {
-        return Ok(true);
-    };
-    let scope = RequestScope { account: slot.account, project, client_ref: None };
-    let policies = Policies::load(connection, scope).await?;
-    Ok(connections.iter().any(|connection| policies.allows_connection(catalog, connection, scope)))
+    });
+    let project_policy = if let Some(project) = slot.project {
+        let scope = RequestScope { account: slot.account, project, client_ref: None };
+        Some((Policies::load(connection, scope).await?, scope))
+    } else { None };
+    Ok(offers.filter(|offer| project_policy.as_ref().is_none_or(|(policies, scope)|
+        policies.allows_connection(catalog, &offer.connection_id(), *scope)))
+        .map(|offer| public_model_id(&offer.model).to_owned()).collect())
 }
 
 #[derive(Serialize, ToSchema)]
@@ -135,6 +141,7 @@ pub(super) struct CredentialList {
     enabled: bool,
     versions: Vec<CredentialVersion>,
     organization_default: Option<CredentialVersion>,
+    available_models: BTreeSet<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -142,6 +149,7 @@ struct CredentialVersion {
     version: i32,
     created_at: DateTime<Utc>,
     status: &'static str,
+    allowed_models: Option<Vec<String>>,
 }
 
 fn active(row: &db_keys::Version, binding: Option<&str>) -> bool {
@@ -159,7 +167,7 @@ impl CredentialVersion {
             _ if active(&row, digest) => "active",
             _ => "unavailable",
         };
-        Self { version: row.version, created_at: row.created_at, status }
+        Self { version: row.version, created_at: row.created_at, status, allowed_models: row.allowed_models }
     }
 }
 
@@ -189,11 +197,9 @@ pub(super) async fn list(
     let scope = db_keys::Scope { account: &account, project: project.as_ref(), binding: &binding, adapter };
     let mut tx = state.pool.begin().await?;
     read_snapshot(&mut *tx).await?;
-    let digest = if digest.is_some() && can_use_binding(&mut tx, &catalog.current(), &scope).await? {
-        digest
-    } else {
-        None
-    };
+    let c = catalog.current();
+    let available_models = if digest.is_some() { binding_models(&mut tx, &c, &scope).await? } else { BTreeSet::new() };
+    let digest = digest.filter(|_| !available_models.is_empty());
     let versions = db_keys::versions(&mut tx, scope, 25).await?.into_iter()
         .map(|row| CredentialVersion::metadata(row, digest)).collect();
     let organization_default = if project.is_some() && digest.is_some() {
@@ -205,7 +211,7 @@ pub(super) async fn list(
     };
     tx.commit().await?;
     recheck_browser_account_admin(&state.pool, &auth, &account).await?;
-    Ok(Json(CredentialList { enabled: digest.is_some(), versions, organization_default }))
+    Ok(Json(CredentialList { enabled: digest.is_some(), versions, organization_default, available_models }))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -216,11 +222,19 @@ pub(super) struct SaveKey {
     key: Option<String>,
     #[serde(default)]
     inherit: bool,
+    /// Omit to preserve the current restriction. Null explicitly allows all models for this binding.
+    #[serde(default, deserialize_with = "model_update")]
+    #[schema(value_type = Option<Vec<String>>, required = false)]
+    allowed_models: Option<Option<Vec<String>>>,
+}
+
+fn model_update<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<Vec<String>>>, D::Error> {
+    Option::<Vec<String>>::deserialize(deserializer).map(Some)
 }
 
 impl SaveKey {
     pub(super) fn consumer(expected_version: i32, key: String) -> Self {
-        Self { expected_version, key: Some(key), inherit: false }
+        Self { expected_version, key: Some(key), inherit: false, allowed_models: None }
     }
 }
 
@@ -247,7 +261,7 @@ pub(super) async fn save(
         .ok_or(ApiError::ProviderCredentialUnavailable)?;
     let digest = digest.ok_or(ApiError::ProviderCredentialUnavailable)?;
     if input.expected_version < 0 || input.key.is_some() == input.inherit
-        || (input.inherit && project.is_none())
+        || (input.inherit && (project.is_none() || input.allowed_models.is_some()))
     {
         return Err(ApiError::BadRequest("supply a key or select organization inheritance for a project".into()));
     }
@@ -268,27 +282,50 @@ pub(super) async fn save(
             return Err(ApiError::ProviderCredentialUnavailable);
         }
     }
-    if !can_use_binding(&mut tx, &catalog, &scope()).await? {
+    let available_models = binding_models(&mut tx, &catalog, &scope()).await?;
+    if available_models.is_empty() {
         return Err(ApiError::ProviderCredentialUnavailable);
     }
-    let latest = db_keys::versions(&mut tx, scope(), 1).await?.pop().map_or(0, |row| row.version);
+    let previous = db_keys::versions(&mut tx, scope(), 1).await?.pop();
+    let latest = previous.as_ref().map_or(0, |row| row.version);
     if latest != input.expected_version {
         return Err(ApiError::Conflict("the provider key version changed; reload and try again".into()));
     }
     let version = latest.checked_add(1)
         .ok_or_else(|| ApiError::Conflict("provider key version limit reached".into()))?;
+    let organization = || db_keys::Scope { account: &account, project: None, binding: &binding, adapter };
+    let allowed_models = match input.allowed_models {
+        Some(Some(mut models)) => {
+            if models.is_empty() || models.len() > 64 || models.iter().any(|model| !available_models.contains(model)) {
+                return Err(ApiError::BadRequest("select 1–64 concrete models available for this provider binding".into()));
+            }
+            models.sort_unstable();
+            if models.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(ApiError::BadRequest("provider credential models must be unique".into()));
+            }
+            Some(models)
+        }
+        Some(None) => None,
+        None if input.inherit => None,
+        None => match previous {
+            Some(row) if !row.inherits_organization => row.allowed_models,
+            _ if project.is_some() => db_keys::versions(&mut tx, organization(), 1).await?.pop()
+                .and_then(|row| row.allowed_models),
+            _ => None,
+        },
+    };
     let encrypted = if let Some(key) = input.key {
         let aad = credential_context(adapter, account.as_str(), scope().id(), &binding, version, digest);
+        let aad = model_context(aad, allowed_models.as_deref());
         Some(vault.0.seal(&aad, key.into_bytes())
             .ok_or_else(|| ApiError::Internal("could not seal provider key".into()))?)
     } else {
-        let organization = db_keys::Scope { account: &account, project: None, binding: &binding, adapter };
-        if !db_keys::versions(&mut tx, organization, 1).await?.pop().is_some_and(|row| active(&row, Some(digest))) {
+        if !db_keys::versions(&mut tx, organization(), 1).await?.pop().is_some_and(|row| active(&row, Some(digest))) {
             return Err(ApiError::Conflict("save an active organization key before enabling inheritance".into()));
         }
         None
     };
-    db_keys::save(&mut tx, scope(), version, digest, encrypted.as_deref()).await?;
+    db_keys::save(&mut tx, scope(), version, digest, encrypted.as_deref(), allowed_models.as_deref()).await?;
     audit(&mut tx, &account, &auth.user.id, AuditEvent::GatewayProviderCredentialSaved,
         "gateway_provider_credential", &format!("{}/{binding}/{version}", scope().id())).await?;
     lock_browser_account_admin(&mut tx, &auth, &account).await?;
@@ -358,5 +395,17 @@ mod tests {
         ] {
             assert!(vault.0.open(&wrong, &ciphertext).is_none());
         }
+    }
+
+    #[test]
+    fn restricted_ciphertext_cannot_be_opened_by_legacy_readers_or_changed_metadata() {
+        let vault = Vault(SealedBytes::new(&[22; 32], b"tokencraft/chat-connector-credentials/aes256/v1"));
+        let legacy = credential_context("openai_compatible_chat", "account", "project", "router", 2, "binding");
+        let allowed = model_context(legacy.clone(), Some(&["model-a".into(), "model-b".into()]));
+        let ciphertext = vault.0.seal(&allowed, b"fixture-bearer".to_vec()).unwrap();
+        assert_eq!(vault.0.open(&allowed, &ciphertext).unwrap(), b"fixture-bearer".as_slice());
+        assert!(vault.0.open(&legacy, &ciphertext).is_none());
+        let different = model_context(legacy, Some(&["model-a".into()]));
+        assert!(vault.0.open(&different, &ciphertext).is_none());
     }
 }

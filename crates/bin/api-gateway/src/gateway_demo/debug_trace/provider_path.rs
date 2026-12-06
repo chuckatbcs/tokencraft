@@ -25,6 +25,9 @@ struct ProviderAttempt {
     adapter: Option<String>,
     /// Waterfall step containing the recorded evidence for this attempt.
     step_id: String,
+    /// Catalog alias selected from a compatible model fallback list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requested_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +82,8 @@ struct DiagnosticAttempt {
     state: AttemptState,
     step_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     requested_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reported_model: Option<String>,
@@ -95,6 +100,7 @@ impl ProviderPath {
                 provider: attempt.provider.clone(),
                 state: attempt.state,
                 step_id: attempt.step_id.clone(),
+                catalog_model: attempt.catalog_model.clone(),
                 requested_model: attempt.requested_model.clone(),
                 reported_model: attempt.reported_model.clone(),
                 acknowledged_at: attempt.acknowledged_at,
@@ -114,13 +120,14 @@ impl ProviderPath {
             .map(|retry| retry.decision.next_offer_id.as_str())
             .or(admitted);
         let upstream = request.upstream.as_ref();
-        let provider = |offer_id: &str| {
-            request
-                .quote
-                .candidates
-                .iter()
-                .find(|candidate| candidate.offer_id == offer_id)
-                .map(|candidate| candidate.provider.clone())
+        let candidate = |offer_id: &str| request.quote.candidates.iter().find(|candidate| candidate.offer_id == offer_id);
+        let provider = |offer_id: &str| candidate(offer_id).map(|candidate| candidate.provider.clone());
+        let catalog_model = |offer_id: &str| {
+            let candidate = candidate(offer_id)?;
+            candidate.model.clone().or_else(|| {
+                (!request.quote.input.selects_model() && request.quote.model_order.is_empty())
+                    .then(|| request.quote.selected_model().to_owned())
+            })
         };
         let mut attempts: Vec<_> = retries
             .iter()
@@ -131,6 +138,7 @@ impl ProviderPath {
                 state: if retry.is_fallback() { AttemptState::Failed } else { AttemptState::RateLimited },
                 adapter: None,
                 step_id: format!("route-retry-{}", index + 1),
+                catalog_model: catalog_model(&retry.decision.offer_id),
                 requested_model: None,
                 reported_model: None,
                 correlation_id: None,
@@ -175,6 +183,7 @@ impl ProviderPath {
                         .to_owned(),
                 ),
                 step_id: step_id.into(),
+                catalog_model: catalog_model(offer_id),
                 requested_model: upstream
                     .and_then(|row| model_label(row.requested_model.as_deref()))
                     .map(str::to_owned),

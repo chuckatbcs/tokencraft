@@ -124,7 +124,7 @@
 .wf-node-heading small { font-size: .66rem; }
 .wf-node-icon { background: var(--wf-accent); color: var(--wf-brand); width: 1.75rem; height: 1.75rem; display: grid; place-items: center; flex: none; }
 .wf-node-text { color: light-dark(#65488d, #d6c3ef); background: light-dark(#eee7f6, #3d334e); }
-.wf-node-condition, .wf-node-select { color: light-dark(#694d88, #d8c1f0); background: light-dark(#f0e8f7, #403050); }
+.wf-node-condition, .wf-node-select, .wf-node-date_time, .wf-node-approval { color: light-dark(#694d88, #d8c1f0); background: light-dark(#f0e8f7, #403050); }
 .wf-node-tool { color: light-dark(#4b6156, #b7d1c1); background: light-dark(#e9f0ec, #2e4238); }
 .wf-node-video { color: light-dark(#325a79, #a6d0ea); background: light-dark(#e6edf5, #2b3b49); }
 .wf-node-output { color: var(--wf-success); background: light-dark(#e6eee8, #293a31); }
@@ -207,6 +207,7 @@
 .wf-status { font-size: .72rem; font-weight: 650; padding: .14rem .38rem; color: var(--wf-muted); background: var(--wf-canvas); white-space: nowrap; }
 .wf-status-succeeded { color: var(--wf-success); background: light-dark(#e5eee8, #2a3930); }
 .wf-status-running, .wf-status-reconciling { color: var(--wf-brand); background: var(--wf-accent); }
+.wf-status-awaiting_review { color: light-dark(#70440b, #f6d495); background: light-dark(#fff0d3, #4b3619); }
 .wf-status-failed { color: var(--wf-failure); }
 .wf-run-row, .wf-workflow-row {
   width: 100%; display: flex; text-align: left; gap: .6rem; align-items: center; margin-top: .4rem;

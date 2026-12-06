@@ -25,7 +25,7 @@ export default function RankingModel() {
       <div className="flex flex-col gap-6 border-b border-border pb-8 lg:flex-row lg:items-start lg:justify-between">
         <div>
           <div className="flex items-center gap-2 text-sm text-muted">
-            <OwnerDot ownerSlug={model.ownerSlug} /> {model.owner} · {m.label}
+            <OwnerDot ownerSlug={model.ownerSlug} /> {model.owner} · {m.label} · Example data
           </div>
           <h1 className="mt-1 font-display text-4xl font-extrabold tracking-tight">{model.name}</h1>
           <div className="mt-3 flex flex-wrap items-center gap-3">

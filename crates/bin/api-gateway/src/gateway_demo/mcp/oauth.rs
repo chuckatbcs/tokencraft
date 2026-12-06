@@ -76,7 +76,11 @@ pub(super) async fn authenticate(
         .ok_or_else(unauthorized)?;
     let hash = sha256_hex(token);
     let grant = credential_read(&state.pool, CredentialRead::Mcp, async |connection| {
-        Ok(gateway_mcp::find_access(connection, &hash, &settings.resource).await?)
+        let grant = gateway_mcp::find_access(&mut *connection, &hash, &settings.resource).await?;
+        if let Some(grant) = &grant {
+            crate::middleware::key_network::require(connection, &grant.account_id).await?;
+        }
+        Ok(grant)
     }).await.map_err(IntoResponse::into_response)?
         .ok_or_else(unauthorized)?;
     settings.client(&grant.oauth_client_id).ok_or_else(unauthorized)?;

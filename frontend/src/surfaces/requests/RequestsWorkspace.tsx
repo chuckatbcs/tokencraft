@@ -1,18 +1,96 @@
 import { useLayoutEffect, useId, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, Link2, ChevronDown, ChevronLeft, ChevronRight, Clock, List, Radio, RefreshCw, SlidersHorizontal, Sparkles, X } from "lucide-react";
-import { Badge, Button, Card } from "@/components/ui";
-import { providerLabel, usd, type HistoryFilters, type Trace } from "@/surfaces/comparison/api";
+import { Link } from "react-router-dom";
+import { ArrowLeft, ArrowLeftRight, Bookmark, Link2, ChevronDown, ChevronLeft, ChevronRight, Clock, Columns3, List, Radio, RefreshCw, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import { Badge, Button, buttonClass, Card, Checkbox } from "@/components/ui";
+import { useAuth } from "@/lib/auth";
+import { historyKeyFilters } from "@/lib/keyAttribution";
+import { useOrg } from "@/lib/org";
+import { formatNanoUsd, formatProviderCharge, providerLabel, type HistoryFilters, type Trace } from "@/surfaces/comparison/api";
 import { costStateNames, RequestHistoryFilters, statusNames } from "@/surfaces/comparison/RequestHistoryFilters";
 import { fundingLabel } from "@/surfaces/providers/consumerApi";
+import { useProject } from "@/surfaces/projects/ProjectScope";
 import { CopyRequestId } from "./CopyRequestId";
 import { diagnosticNames, shiftDate, validDate } from "./historyDiagnostics";
 import type { useRequestHistory } from "./useRequestHistory";
 import { RequestHistoryError } from "./RequestHistoryError";
 import { RequestFilterChat } from "./RequestFilterChat";
+import { RequestSavedViews } from "./RequestSavedViews";
+import { RequestActivityChart } from "./RequestActivityChart";
+import { requestCost, requestCostLabels } from "./requestCost";
 import { catalogModelName } from "./modelOptions";
+import { durationLabel } from "./traceTiming";
+import { comparisonReceiptId, comparisonUrl } from "./requestComparisonData";
 import "./requests-workspace.css";
 
 const shortTime = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+const unavailable = <span className="text-muted"><span aria-hidden>—</span><span className="sr-only">Unavailable</span></span>;
+
+function historyTime(value?: string) {
+  if (!value || !Number.isFinite(Date.parse(value))) return null;
+  return <time dateTime={value} title={value}>{shortTime.format(new Date(value))}</time>;
+}
+
+function attribution(value?: string | null) {
+  return value ? <span className="block max-w-36 truncate" title={value}>{value}</span> : unavailable;
+}
+
+function resultObserved(row: Trace) {
+  const upstream = row.upstream;
+  const observed = upstream && "result_observed_at" in upstream && typeof upstream.result_observed_at === "string"
+    ? upstream.result_observed_at : undefined;
+  const time = historyTime(observed);
+  if (!time || !observed) return unavailable;
+  const elapsed = Date.parse(observed) - Date.parse(row.created_at);
+  return <>{time}{Number.isFinite(elapsed) && elapsed >= 0 && (
+    <span className="mt-0.5 block whitespace-nowrap text-muted" title="Includes gateway queue and provider polling">
+      {durationLabel(elapsed)} from admission
+    </span>
+  )}</>;
+}
+
+function costCell(row: Trace) {
+  const cost = requestCost(row);
+  return <>
+    <span className="font-mono tabular-nums">{cost.amount != null ? formatNanoUsd(cost.amount) : unavailable}</span>
+    {cost.amount != null && <span className="mt-0.5 block text-muted">{requestCostLabels[cost.state]}</span>}
+  </>;
+}
+
+const requestColumns = [
+  { id: "provider", label: "Provider", render: (row: Trace) => providerLabel(row.provider) },
+  { id: "created", label: "Created", render: (row: Trace) => historyTime(row.created_at) ?? unavailable },
+  { id: "cost", label: "Cost (USD)", render: costCell },
+  { id: "input", label: "Provider input tokens", render: (row: Trace) => row.upstream?.input_tokens?.toLocaleString() ?? unavailable },
+  { id: "output", label: "Provider output tokens", render: (row: Trace) => row.upstream?.output_tokens?.toLocaleString() ?? unavailable },
+  { id: "reasoning", label: "Reasoning tokens", render: (row: Trace) => row.upstream?.reasoning_tokens?.toLocaleString() ?? unavailable },
+  { id: "cached", label: "Cached input tokens", render: (row: Trace) => row.upstream?.cached_input_tokens?.toLocaleString() ?? unavailable },
+  { id: "observed", label: "Result observed", render: resultObserved },
+  { id: "charge", label: "Provider charge", render: (row: Trace) => row.upstream?.provider_charge
+    ? formatProviderCharge(row.upstream.provider_charge) : unavailable },
+  { id: "app", label: "App reference", render: (row: Trace) => attribution(row.app_ref) },
+  { id: "client", label: "Client reference", render: (row: Trace) => attribution(row.client_ref) },
+  { id: "apiKey", label: "API key reference", render: (row: Trace) => attribution(row.api_key_ref) },
+] as const;
+
+type ColumnId = typeof requestColumns[number]["id"];
+const defaultColumns: readonly ColumnId[] = ["provider", "created", "cost"];
+
+function readColumns(key: string | null): readonly ColumnId[] {
+  if (!key) return defaultColumns;
+  try {
+    const stored = localStorage.getItem(key);
+    if (!stored || stored.length > 512) return defaultColumns;
+    const values: unknown = JSON.parse(stored);
+    if (Array.isArray(values)) {
+      const known = requestColumns.map(({ id }) => id).filter(id => values.includes(id));
+      if (!values.length || known.length > 0) return known;
+    }
+  } catch {
+    // The history table still works when the browser blocks storage.
+  }
+  return defaultColumns;
+}
 
 function filterChips(filters: HistoryFilters) {
   const chips: { label: string; keys: (keyof HistoryFilters)[] }[] = [];
@@ -60,20 +138,59 @@ export function RequestsWorkspace({
   onOpen: (id: string) => void; onClose: () => void;
 }) {
   const { history, rows, loading, error, page, hasOlder, hasNewer } = requestHistory;
+  const { user } = useAuth();
+  const { withScope } = useOrg();
+  const { scope } = useProject();
+  const preferenceScope = user?.id && scope ? JSON.stringify([user.id, scope.account_id, scope.project_id, boundClient ?? null]) : null;
+  const viewScope = preferenceScope && `tokencraft:request-views:v1:${preferenceScope}`;
+  const columnScope = preferenceScope && `tokencraft:request-columns:v1:${preferenceScope}`;
   const historyId = useId();
   const filtersId = useId();
   const chatId = useId();
+  const viewsId = useId();
+  const columnsId = useId();
+  const comparisonId = useId();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileHistory, setMobileHistory] = useState(false);
   const [copyStatus, setCopyStatus] = useState("");
-  const [panel, setPanel] = useState<"filters" | "chat" | null>(null);
+  const [histogramRevision, setHistogramRevision] = useState(0);
+  const [panel, setPanel] = useState<"filters" | "chat" | "views" | "columns" | null>(null);
+  const [columnChoice, setColumnChoice] = useState(() => ({ scope: columnScope, ids: readColumns(columnScope), temporary: false }));
+  const [comparison, setComparison] = useState<{ scope: string | null; active: boolean; selected: Pick<Trace, "id" | "client_ref">[] }>(
+    { scope: null, active: false, selected: [] },
+  );
+  const comparing = Boolean(preferenceScope) && comparison.scope === preferenceScope && comparison.active && !requestId;
+  const selectedReceipts = comparing ? comparison.selected : [];
+  const chosen = columnChoice.scope === columnScope ? columnChoice.ids : defaultColumns;
+  const available = requestColumns.filter(({ id }) => id !== "apiKey" || keyAttribution);
+  const columns = available.filter(({ id }) => chosen.includes(id));
+  const wideTable = columns.some(({ id }) => !defaultColumns.includes(id));
   const filterButton = useRef<HTMLButtonElement>(null);
+  const viewsButton = useRef<HTMLButtonElement>(null);
+  const columnsButton = useRef<HTMLButtonElement>(null);
   const historyTitle = useRef<HTMLHeadingElement>(null);
   const traceTitle = useRef<HTMLHeadingElement>(null);
   const historyScroll = useRef<number | null>(null);
   const previousRequest = useRef<string | null>(null);
   const chips = filterChips(filters);
   const paginated = page > 1 || Boolean(history?.next_after);
+
+  useLayoutEffect(() => {
+    setComparison({ scope: preferenceScope, active: false, selected: [] });
+  }, [preferenceScope]);
+
+  useLayoutEffect(() => {
+    function sync() {
+      setColumnChoice({ scope: columnScope, ids: readColumns(columnScope), temporary: false });
+    }
+    function onStorage(event: StorageEvent) {
+      if (event.key === columnScope || event.key === null) sync();
+    }
+    sync();
+    if (!columnScope) return;
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [columnScope]);
 
   useLayoutEffect(() => {
     setCopyStatus("");
@@ -94,8 +211,21 @@ export function RequestsWorkspace({
     previousRequest.current = requestId;
   }, [requestId]);
 
-  function togglePanel(next: "filters" | "chat") {
+  function togglePanel(next: "filters" | "chat" | "views" | "columns") {
     setPanel((current) => current === next ? null : next);
+  }
+
+  function changeColumns(ids: readonly ColumnId[], reset = false) {
+    let temporary = !columnScope;
+    try {
+      if (columnScope) {
+        if (reset) localStorage.removeItem(columnScope);
+        else localStorage.setItem(columnScope, JSON.stringify(ids));
+      }
+    } catch {
+      temporary = true;
+    }
+    setColumnChoice({ scope: columnScope, ids, temporary });
   }
 
   function open(id: string) {
@@ -115,7 +245,10 @@ export function RequestsWorkspace({
               <h2 ref={historyTitle} tabIndex={-1} className="mr-auto flex items-center gap-2 text-base font-semibold">
                 <Clock className="h-4 w-4 text-brand" aria-hidden /> Request history
               </h2>
-              <Button type="button" size="sm" variant="ghost" onClick={requestHistory.refresh} disabled={loading}
+              <Button type="button" size="sm" variant="ghost" onClick={() => {
+                requestHistory.refresh();
+                setHistogramRevision((value) => value + 1);
+              }} disabled={loading}
                 aria-label="Refresh history" title="Refresh history" className="px-2">
                 <RefreshCw className="h-4 w-4" aria-hidden />
               </Button>
@@ -148,6 +281,37 @@ export function RequestsWorkspace({
                   onClick={() => togglePanel("chat")}>
                   <Sparkles className="h-4 w-4" aria-hidden /> Ask AI
                 </Button>
+                {viewScope && <Button ref={viewsButton} type="button" size="sm" variant={panel === "views" ? "secondary" : "outline"}
+                  className="h-10 rounded-lg" aria-controls={viewsId} aria-expanded={panel === "views"}
+                  onClick={() => togglePanel("views")}>
+                  <Bookmark className="h-4 w-4" aria-hidden /> Saved views
+                </Button>}
+                {preferenceScope && !requestId && <Button type="button" size="sm" variant={comparing ? "secondary" : "outline"}
+                  className="h-10 rounded-lg" aria-expanded={comparing} aria-controls={comparisonId}
+                  onClick={() => setComparison({ scope: preferenceScope, active: !comparing, selected: [] })}>
+                  <ArrowLeftRight className="h-4 w-4" aria-hidden /> Compare receipts
+                </Button>}
+                <Button ref={columnsButton} type="button" size="sm" variant={panel === "columns" ? "secondary" : "outline"}
+                  className="tc-requests-wide h-10 rounded-lg" aria-controls={columnsId} aria-expanded={panel === "columns"}
+                  onClick={() => togglePanel("columns")}>
+                  <Columns3 className="h-4 w-4" aria-hidden /> Columns
+                </Button>
+              </div>
+            </div>
+            <div id={comparisonId} hidden={!comparing}>
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface2 px-3 py-2">
+                <p className="mr-auto text-xs text-muted" role="status">
+                  {selectedReceipts.length}/2 selected. Choose two requests with the same client attribution.
+                </p>
+                {selectedReceipts.map(({ id }, index) => <Button key={id} type="button" size="sm" variant="ghost"
+                  aria-label={`Remove receipt ${index === 0 ? "A" : "B"} ${id}`}
+                  onClick={() => setComparison(current => ({ ...current, selected: current.selected.filter(row => row.id !== id) }))}>
+                  {index === 0 ? "A" : "B"} · <span className="font-mono">{id.slice(-6)}</span><X className="size-3" aria-hidden />
+                </Button>)}
+                {scope && selectedReceipts.length === 2 && <Link className={buttonClass({ size: "sm" })}
+                  to={comparisonUrl(withScope("/requests/compare"), scope, [selectedReceipts[0].id, selectedReceipts[1].id])}>
+                  Compare 2 receipts
+                </Link>}
               </div>
             </div>
             <div id={filtersId} hidden={panel !== "filters"}>
@@ -161,6 +325,44 @@ export function RequestsWorkspace({
             <div id={chatId} hidden={panel !== "chat"}>
               <RequestFilterChat filters={filters} providers={rows.map((row) => row.provider)} onApply={onApply}
                 describe={(value) => filterChips(value).map(({ label }) => label).join(" · ") || "All requests"} />
+            </div>
+            {viewScope && <div id={viewsId} hidden={panel !== "views"}>
+              {panel === "views" && <RequestSavedViews key={viewScope} storageKey={viewScope} filters={filters}
+                describe={(value) => filterChips(value).map(({ label }) => label).join(" · ") || "All requests"}
+                onApply={(next) => {
+                  onApply(next);
+                  setPanel(null);
+                  viewsButton.current?.focus();
+                }} />}
+            </div>}
+            <div id={columnsId} className="tc-requests-wide" hidden={panel !== "columns"} onKeyDown={event => {
+              if (event.key === "Escape") {
+                setPanel(null);
+                columnsButton.current?.focus();
+              }
+            }}>
+              <fieldset className="tc-request-column-picker">
+                <legend className="px-1 text-xs font-semibold">Visible columns</legend>
+                <div className="tc-request-column-options">
+                  {available.map(({ id, label }) => <label key={id} className="flex min-h-8 items-center gap-2 text-xs">
+                    <Checkbox checked={chosen.includes(id)} onCheckedChange={checked => {
+                      changeColumns(checked ? [...chosen, id] : chosen.filter(column => column !== id));
+                    }} />
+                    {label}
+                  </label>)}
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="ghost" size="sm" onClick={() => {
+                    changeColumns(defaultColumns, true);
+                    setPanel(null);
+                    columnsButton.current?.focus();
+                  }}
+                    disabled={chosen.length === defaultColumns.length && defaultColumns.every(id => chosen.includes(id))}>
+                    Reset columns
+                  </Button>
+                  {columnChoice.temporary && <p role="status" className="text-xs text-muted">Column changes apply to this page only.</p>}
+                </div>
+              </fieldset>
             </div>
             <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick views">
               {quickViews.map(({ label, status, diagnostic }) => {
@@ -188,22 +390,34 @@ export function RequestsWorkspace({
             {error && <div className="px-4 py-4">
               <RequestHistoryError error={error} showingPrevious={Boolean(history)} onRetry={requestHistory.refresh} />
             </div>}
+            {scope && !requestId && history && (keyAttribution || !historyKeyFilters.some((key) => filters[key])) && (
+              <RequestActivityChart scope={scope} filters={filters} boundClient={boundClient} revision={histogramRevision} onDay={(from) => {
+                onApply({ ...filters, from, to: shiftDate(from, 1) });
+                historyTitle.current?.focus({ preventScroll: true });
+              }} />
+            )}
             {rows.length ? (
-              <table className="tc-requests-table">
+              <div className="tc-requests-table-scroll" data-wide={wideTable}
+                role={wideTable ? "region" : undefined} aria-label={wideTable ? "Request history table" : undefined}
+                tabIndex={wideTable ? 0 : undefined}>
+              <table className="tc-requests-table" data-wide={wideTable}>
                 <thead><tr>
-                  <th scope="col">Request</th>
-                  <th scope="col">Status</th>
-                  <th scope="col" className="tc-requests-wide">Provider</th>
-                  <th scope="col" className="tc-requests-wide">Created</th>
-                  <th scope="col" className="tc-requests-cost">Est. cost</th>
-                  <th scope="col"><span className="sr-only">Copy</span></th>
+                  <th scope="col" data-column="request">Request</th>
+                  <th scope="col" data-column="status">Status</th>
+                  {columns.map(({ id, label }) => <th key={id} scope="col" data-column={id}
+                    className={id === "cost" ? "tc-requests-cost" : "tc-requests-wide"}>{label}</th>)}
+                  <th scope="col" data-column="copy"><span className="sr-only">{comparing ? "Compare or copy" : "Copy"}</span></th>
                 </tr></thead>
                 <tbody>
                   {rows.map((item) => {
-                    const time = item.created_at ? <time dateTime={item.created_at}>{shortTime.format(new Date(item.created_at))}</time> : null;
+                    const time = historyTime(item.created_at);
                     const provider = providerLabel(item.provider);
+                    const cost = requestCost(item);
                     const warning = history?.diagnostic === "warnings"
                       || (history?.diagnostic === "failed_or_warning" && item.status !== "failed");
+                    const selectionIndex = selectedReceipts.findIndex(row => row.id === item.id);
+                    const canCompare = comparisonReceiptId.test(item.id) && (!selectedReceipts.length
+                      || (selectedReceipts.length < 2 && (selectedReceipts[0].client_ref ?? null) === (item.client_ref ?? null)));
                     return <tr key={item.id} data-selected={item.id === requestId}>
                       <td>
                         <button type="button" data-request-id={item.id} aria-current={item.id === requestId || undefined}
@@ -211,9 +425,16 @@ export function RequestsWorkspace({
                           <span className="min-w-0">
                             <span className="block truncate font-semibold" title={item.model}>{catalogModelName(item.model) ?? item.model}</span>
                             <span className="tc-requests-wide block truncate text-xs text-muted">
-                              {[item.app_ref && `App ${item.app_ref}`, item.client_ref && `Client ${item.client_ref}`, item.api_key_ref && `Key ${item.api_key_ref}`].filter(Boolean).join(" · ")}
+                              {[
+                                item.app_ref && !chosen.includes("app") && `App ${item.app_ref}`,
+                                item.client_ref && !chosen.includes("client") && `Client ${item.client_ref}`,
+                                item.api_key_ref && !(keyAttribution && chosen.includes("apiKey")) && `Key ${item.api_key_ref}`,
+                              ].filter(Boolean).join(" · ")}
                             </span>
                             <span className="tc-requests-narrow block truncate text-xs text-muted">{provider}{time && <> · {time}</>}</span>
+                            {cost.amount != null && <span className="tc-requests-narrow block text-xs text-muted">
+                              {formatNanoUsd(cost.amount)} · {requestCostLabels[cost.state]}
+                            </span>}
                             {item.funding && <span className="block truncate text-xs text-muted">{fundingLabel(item.funding)}</span>}
                           </span>
                           <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
@@ -223,14 +444,24 @@ export function RequestsWorkspace({
                         <Badge className="text-xs" tone={statusTone[item.status]}>{statusNames[item.status]}</Badge>
                         {warning && <Badge className="ml-1 text-xs" tone="amber">Warning</Badge>}
                       </td>
-                      <td className="tc-requests-wide truncate text-muted">{provider}</td>
-                      <td className="tc-requests-wide text-xs text-muted">{time}</td>
-                      <td className="tc-requests-cost text-right text-xs text-muted">{usd(item.estimated_usd_nanos)}</td>
-                      <td><CopyRequestId id={item.id} /></td>
+                      {columns.map(({ id, render }) => <td key={id} data-column={id} className={id === "cost"
+                        ? "tc-requests-cost text-right text-xs" : `tc-requests-wide text-xs ${id === "provider" || id === "created" ? "text-muted" : ""}`}>
+                        {render(item)}
+                      </td>)}
+                      <td>
+                        {comparing ? <Checkbox checked={selectionIndex !== -1} disabled={selectionIndex === -1 && !canCompare}
+                          aria-label={`Select ${item.id} for comparison`}
+                          onCheckedChange={checked => setComparison(current => ({
+                            ...current,
+                            selected: checked ? [...current.selected, { id: item.id, client_ref: item.client_ref }]
+                              : current.selected.filter(row => row.id !== item.id),
+                          }))} /> : <CopyRequestId id={item.id} />}
+                      </td>
                     </tr>;
                   })}
                 </tbody>
               </table>
+              </div>
             ) : !error && <div className="px-4 py-8 text-center text-sm">
               <p role="status">{loading ? "Loading history…"
                 : chips.length ? "No matching requests" : "No requests yet"}</p>

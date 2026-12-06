@@ -257,7 +257,7 @@ pub(super) async fn quote(
             "Managed credits are unavailable on this gateway.".into(),
         ));
     }
-    if input.provider.is_some() || input.is_auto() {
+    if input.provider.is_some() || input.selects_model() {
         return Err(ApiError::BadRequest("Choose a named model for this connection.".into()));
     }
     let unavailable =
@@ -267,7 +267,7 @@ pub(super) async fn quote(
         None => configured_binding(catalog, selection.provider.as_str())?,
     };
     let connected = connection.offers(catalog, binding_name)
-        .find(|offer| offer.provider == selection.provider && input.considers(offer))
+        .find(|offer| offer.provider == selection.provider && input.considers(catalog, offer))
         .ok_or_else(unavailable)?;
     let offer = if byok {
         connected
@@ -449,16 +449,19 @@ pub(super) async fn list(
     }
     let policies = Policies::load(&mut *tx, scope).await?;
     let mut connections = Vec::new();
+    let now = chrono::Utc::now();
     for (binding, connection) in &catalog.provider_connections {
         let offers = connection.offers(&catalog, binding).collect::<Vec<_>>();
         let Some(first) = offers.first() else { continue; };
-        let eligible = offers.iter().filter(|offer| personal && policies.allows_offer(&catalog, offer, scope));
+        let eligible = offers.iter().filter(|offer| personal && !catalog.model_retired(&offer.model, now)
+            && policies.allows_offer(&catalog, offer, scope));
         let models = eligible.clone().map(|offer| public_model_id(&offer.model).to_owned())
             .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
         let managed_models = if providers.as_ref().is_some_and(|runtime| runtime.managed_credits_enabled) {
             eligible.filter(|offer| {
                 connection.integration.managed_offers.get(&offer.id).is_some_and(|id| {
-                    catalog.offers.iter().any(|managed| &managed.id == id && policies.allows_offer(&catalog, managed, scope))
+                    catalog.offers.iter().any(|managed| &managed.id == id && !catalog.model_retired(&managed.model, now)
+                        && policies.allows_offer(&catalog, managed, scope))
                 })
             }).map(|offer| public_model_id(&offer.model).to_owned())
                 .collect::<BTreeSet<_>>().into_iter().collect()

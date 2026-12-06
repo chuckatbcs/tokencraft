@@ -5,7 +5,7 @@ use ids::{AccountId, ApiKeyId, GatewayMcpGrantId, GatewayPrincipalId, GatewayPro
 use sqlx::{Postgres, Transaction};
 
 use super::{role_allows, Access, Permission};
-use crate::{authz::lock_account_role, error::{ApiError, ApiResult}, middleware::AuthContext};
+use crate::{authz::lock_account_role, error::{ApiError, ApiResult}, middleware::{key_network, AuthContext}};
 
 pub(super) enum Authority {
     AccountKey(ApiKeyId),
@@ -16,6 +16,20 @@ pub(super) enum Authority {
 }
 
 impl Access {
+    pub(in crate::gateway_demo) fn service_principal(&self) -> Option<&GatewayPrincipalId> {
+        match &self.authority {
+            Authority::ProjectKey { principal, .. } => Some(principal),
+            _ => None,
+        }
+    }
+
+    pub(in crate::gateway_demo) fn project_credential(&self) -> Option<&GatewayProjectKeyId> {
+        match &self.authority {
+            Authority::ProjectKey { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
     /// Account management locks the user before the account. Keep that order
     /// while deferring the session or token lock until admission has finished waiting.
     pub(in crate::gateway_demo) async fn lock_mutation_subject(
@@ -120,16 +134,19 @@ impl Access {
                 .await?
                 .ok_or_else(|| ApiError::Unauthorized("invalid MCP credential".into()))?;
                 self.require_client_scope(project.client_ref.as_deref(), client_ref.as_deref())?;
+                key_network::require(&mut **tx, &self.account).await?;
             }
             Authority::AccountKey(key) => {
                 if !api_keys::lock_gateway_key(tx, self.scope(), key).await? {
                     return Err(ApiError::Unauthorized("invalid API key".into()));
                 }
+                key_network::require(&mut **tx, &self.account).await?;
             }
             Authority::ProjectKey { key, principal } => {
                 if !gateway_projects::lock_credential(tx, self.scope(), key, principal, permission.as_str()).await? {
                     return Err(ApiError::Unauthorized("invalid project credential".into()));
                 }
+                key_network::require(&mut **tx, &self.account).await?;
             }
             Authority::Workflow => {}
         }

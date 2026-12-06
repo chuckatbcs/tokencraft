@@ -2,6 +2,10 @@ WITH decision AS (
     SELECT r.id, NOT EXISTS (
         SELECT 1 FROM gateway_dispatch_controls c WHERE c.account_id = r.account_id
           AND (c.pause_all OR r.provider = ANY(c.paused_providers))
+    ) AND NOT EXISTS (
+        SELECT 1 FROM gateway_dispatch_offer_holds h WHERE h.account_id = r.account_id AND h.offer_id = $5
+          AND (h.project_id IS NULL OR h.project_id = r.project_id)
+          AND h.resume_at > clock_timestamp()
     ) AND (r.adapter <> 'connector_queue' OR NOT EXISTS (
         SELECT 1 FROM gateway_queue_cooldowns c WHERE c.account_id = r.account_id
           AND c.project_id = r.project_id AND c.binding_digest = p.binding_digest
@@ -55,9 +59,15 @@ WITH decision AS (
             THEN decision.submit_started_at ELSE r.connector_submit_started_at END
     FROM decision WHERE r.id = decision.id AND decision.approval_valid
       AND (NOT decision.ready OR (decision.key_available AND decision.funding_available))
-    RETURNING r.id, decision.ready
+    RETURNING r.id, r.account_id, r.project_id, r.client_ref, r.provider, r.model,
+              decision.ready, decision.submit_started_at
 ), released AS (
     UPDATE gateway_provider_runs p SET lease_until = NULL FROM boundary
     WHERE p.request_id = boundary.id AND p.lease_until = $2 AND NOT boundary.ready
+), recorded AS (
+    INSERT INTO gateway_provider_dispatch_evidence
+        (account_id, project_id, request_id, client_ref, provider, offer_id, model, authorized_at)
+    SELECT account_id, project_id, id, client_ref, provider, $5, model, submit_started_at
+    FROM boundary WHERE ready
 )
 SELECT ready, key_available, approval_valid, funding_available FROM decision

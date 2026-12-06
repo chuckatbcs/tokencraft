@@ -89,6 +89,7 @@ pub enum WorkflowRunStatus {
     Queued,
     Running,
     Reconciling,
+    AwaitingReview,
     Succeeded,
     Failed,
     Canceled,
@@ -118,9 +119,20 @@ pub struct WorkflowRun {
     #[serde(default)]
     pub tools: BTreeMap<String, WorkflowToolStep>,
     pub reuse: Option<WorkflowReuse>,
+    #[serde(default)]
+    pub reviews: Vec<WorkflowReview>,
     pub error: Option<String>,
     /// Absent when outputs are unavailable or the key lacks `outputs:read`.
     pub outputs: Option<BTreeMap<String, WorkflowOutput>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WorkflowReview {
+    pub node_id: String,
+    pub requested_at: String,
+    pub deadline: String,
+    pub approved: Option<bool>,
+    pub decided_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -149,6 +161,13 @@ pub struct WorkflowReuse {
 pub enum WorkflowOutput {
     Text { text: String },
     Boolean { value: bool },
+    Integer { value: i64 },
+    WebSearch { request_id: String, text: String, results: Vec<crate::WebSearchHit>, expires_at: String },
+    WebFetch { request_id: String, text: String, page: Option<crate::WebFetchPage>, expires_at: String },
+    Rerank { request_id: String, ranking: Vec<crate::Ranking>, expires_at: String },
+    Decision { request_id: String, value: bool, expires_at: String },
+    DecisionChoice { request_id: String, value: String, expires_at: String },
+    DecisionScore { request_id: String, value: i32, expires_at: String },
     Media { kind: String, download_url: String },
     Fixture { kind: String },
 }
@@ -261,13 +280,13 @@ impl WorkflowEndpoint<'_> {
         Ok(run)
     }
 
-    /// Poll to a terminal status with a deadline and conditional requests.
+    /// Poll to a terminal status or a human review pause. Call again after the reviewer decides.
     pub async fn wait(&self, id: &str, options: WaitOptions) -> Result<WorkflowRun, Error> {
         let request = self.request(Method::GET, &self.run_path(id)?)?;
         self.client
             .poll(request, id, options, |run: &WorkflowRun| {
                 check_run(run, id)?;
-                Ok(run.status.is_terminal())
+                Ok(run.status.is_terminal() || run.status == WorkflowRunStatus::AwaitingReview)
             })
             .await
     }

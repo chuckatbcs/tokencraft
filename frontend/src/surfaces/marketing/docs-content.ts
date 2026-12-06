@@ -22,6 +22,9 @@ const repositorySource = "https://github.com/storytold/tokencraft/blob/";
 const gateway: Endpoint[] = [
   ["GET", "/v1/catalog/models", "List public model aliases and capabilities."],
   ["GET", "/v1/catalog/models/scoped", "List public models and offers shared with your project."],
+  ["GET", "/v1/catalog/retirements", "Read scheduled and elapsed public model retirements."],
+  ["GET", "/v1/catalog/retirements/scoped", "Read retirement dates and replacements available to your project."],
+  ["GET", "/v1/catalog/models/{model}/offers", "Inspect project-visible offers, capabilities, and configured rates for a model alias."],
   ["POST", "/v1/image", "Preview or submit text-to-image work."],
   ["POST", "/v1/video", "Preview or submit text-to-video work."],
   ["POST", "/v1/audio", "Preview or submit audio work."],
@@ -45,7 +48,7 @@ export function buildDocs({ baseUrl, demo, keyPath, sourceRevision, preview = fa
   sourceRevision: string | null;
   preview?: boolean;
 }) {
-  const connectionPath = "/v1/requests";
+  const connectionPath = "/v1/key";
   const gatewayContract = baseUrl.replace(/\/$/, "") + "/openapi.json";
   const contractUrl = import.meta.env.DEV && !preview ? gatewayContract : "/docs/openapi.json";
   const packaged = import.meta.env.VITE_TOKENCRAFT_PACKAGED === "true";
@@ -103,10 +106,10 @@ export function buildDocs({ baseUrl, demo, keyPath, sourceRevision, preview = fa
         },
         {
           id: "verify-connection", title: "Verify the connection",
-          paragraphs: [`Run the read-only shell command with your key set. A successful response from \`GET ${connectionPath}\` confirms the connection. An empty list is valid.`],
+          paragraphs: [`Run the read-only shell command with your key set. A successful response from \`GET ${connectionPath}\` confirms the connection and shows the key’s account, project, and scopes.`],
           keywords: ["first request", "test my key", "verify my key", "check connection", "health check", "read only", "how do i start", "setup", "curl"],
           example: connection,
-          links: [{ label: "Troubleshooting", href: "#troubleshooting" }],
+          links: [{ label: "Current key response schema", href: apiReferencePath("GET", connectionPath) }, { label: "Troubleshooting", href: "#troubleshooting" }],
         },
       ],
     },
@@ -122,6 +125,7 @@ export function buildDocs({ baseUrl, demo, keyPath, sourceRevision, preview = fa
           links: demo
             ? [{ label: "Manage project keys", href: "/dashboard/projects" }, { label: "Manage organization keys", href: "/dashboard/keys" }]
             : [{ label: "Manage keys", href: "/dashboard/keys" }],
+          endpoints: [["GET", connectionPath, "Inspect the key you presented and its available usage for this UTC month."]],
         },
       ],
     },
@@ -259,6 +263,8 @@ export function buildDocs({ baseUrl, demo, keyPath, sourceRevision, preview = fa
           paragraphs: [
             "A provider must be allowed by every configured allowlist. Turn on Restrict providers and leave the selections empty to pause provider routing in that scope. An unset list adds no restriction.",
             "For an explicit model, provider priority orders eligible offers from preferred providers first. It follows request, project, then organization order. Selecting Lowest estimated cost for provider priority clears inherited provider ordering. Route ranking orders eligible offers within priority groups using estimated price, recent reliability, or settled cost per completion. A project ranking inherits the organization setting when unset.",
+            "Chat provider sort sets a project default for compatible chat and chat batch items. Choose estimated cost, first-output latency, output throughput, or balanced price and performance. Callers can set their own ranking or use session affinity with an unlocked default. Require this sort to reject conflicting sort, order, and performance targets. Hard eligibility still applies.",
+            "Open Policy impact report to compare an independent draft against the saved project revision. The report uses current offers and estimated prices for recent provider-backed request shapes. Review changed routes, exclusions, unknowns, and matching estimate pairs, then open the exact receipts behind them.",
           ],
           keywords: ["provider allowlist", "preferred providers", "provider priority", "route ranking", "cost per completion"],
         },
@@ -279,9 +285,17 @@ export function buildDocs({ baseUrl, demo, keyPath, sourceRevision, preview = fa
           keywords: ["region allowlist", "data handling", "data residency", "retention"],
         },
         {
+          id: "policy-outbound-content", title: "Outbound chat content",
+          paragraphs: [
+            "Organization rules apply across all projects. Each project can add its own rules. A matching block at either level rejects the request before provider dispatch.",
+            "Set custom regular expressions and built-in detectors to Block or Redact. Test a sample before applying your rules. A project preview includes the current organization policy.",
+          ],
+          keywords: ["outbound chat content", "redaction", "sensitive data", "organization rules", "regular expressions"],
+        },
+        {
           id: "policy-spending-capacity", title: "Budgets and active request limits",
           paragraphs: [
-            "A monthly budget caps the combined estimates of accepted requests for a UTC calendar month. New requests must fit both configured budgets. An organization budget is shared by its projects. Per-client spending adds a project budget for a matching client reference.",
+            "A monthly budget caps the combined estimates of accepted requests for a UTC calendar month. An organization budget is shared by its projects. Per-client spending can add daily, weekly, monthly, and lifetime caps for an exact client reference within a project. Each new request must fit all applicable caps.",
             "Active request limits cover queued, running, and unconfirmed requests. The overall and per-provider caps for the project and organization apply together. Enter zero to pause new admissions under that cap. Leave a budget or capacity field blank to apply no value at that scope.",
           ],
           keywords: ["monthly budget", "client budget", "spending cap", "active request limit", "admission capacity", "UTC"],
@@ -410,6 +424,15 @@ function fixtureSections(): DocsSection[] {
             "  }'",
           ].join("\n") },
         },
+        {
+          id: "route-and-cache-chat", title: "Route and reuse chat completions",
+          paragraphs: [
+            "Send `models` with up to four aliases in priority order, or use `provider` to constrain eligible providers. The response names the model that produces the output. The request trace records attempted routes under one native receipt.",
+            "For eligible buffered text chat, set `X-TokenCraft-Cache: true` to reuse an exact response. Check `TokenCraft-Cache-Status` for a hit, miss, coalesced request, or bypass. Reuse returns the original receipt.",
+          ],
+          keywords: ["model fallback", "provider routing", "response cache", "cache hit", "chat receipt"],
+          links: [{ label: "Chat Completions request schema", href: apiReferencePath("POST", "/v1/chat/completions") }],
+        },
       ],
     },
     {
@@ -448,6 +471,15 @@ function fixtureSections(): DocsSection[] {
           keywords: ["webhook", "callback", "signature", "signing", "subscription", "terminal event", "notification", "deduplicate"],
           example: { label: "JSON field", lang: "json", code: '{\n  "delivery": { "webhook_subscription_id": "whs_…" }\n}' },
           links: [{ label: "Manage webhooks", href: "/dashboard/projects" }, { label: "Project and webhook endpoints", href: "#project-reference" }],
+        },
+        {
+          id: "automatic-otlp", title: "Send request traces to OpenTelemetry",
+          paragraphs: [
+            "With a collector registered on the gateway, create an OpenTelemetry subscription in Projects → Routing and access → Delivery. Optionally filter by client reference.",
+            "Each matching terminal request sends a signed OTLP/HTTP trace with timing and outcome metadata. Review delivery attempts and recover failed deliveries from the project’s delivery list.",
+          ],
+          keywords: ["opentelemetry", "otlp", "collector", "broadcast", "request tracing", "observability"],
+          links: [{ label: "Trace destination schema", href: apiReferencePath("GET", "/v1/projects/{project}/trace-destinations") }],
         },
       ],
     },
@@ -501,7 +533,8 @@ const fixtureReference: Topic[] = [
     id: "project-reference", title: "Projects and deliveries", paragraphs: [], endpoints: [
       ["GET", "/v1/projects", "List projects available to your signed-in account."],
       ["GET", "/v1/projects/{project}/webhooks", "List subscriptions as a project administrator with webhooks enabled."],
-      ["GET", "/v1/projects/{project}/webhook-deliveries", "Inspect terminal-event deliveries and retry progress."],
+      ["GET", "/v1/projects/{project}/trace-destinations", "List registered OpenTelemetry trace collectors for the project."],
+      ["GET", "/v1/projects/{project}/webhook-deliveries", "Inspect terminal events, trace deliveries, and retry progress."],
     ],
   },
 ];

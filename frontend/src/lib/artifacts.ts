@@ -20,7 +20,7 @@ class InterruptedTransfer extends Error {
 }
 
 const extensions: Record<string, string> = {
-  "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif",
+  "image/png": "png", "image/svg+xml": "svg", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif",
   "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov",
   "audio/wav": "wav", "audio/mpeg": "mp3", "audio/flac": "flac", "audio/ogg": "ogg",
   "model/gltf-binary": "glb", "model/gltf+json": "gltf", "text/plain": "txt", "text/vtt": "vtt",
@@ -112,11 +112,12 @@ export async function readArtifact(
   }
 }
 
-async function verifyArtifact(
+export async function verifyArtifact(
   response: Response,
   signal: AbortSignal,
   reference?: ArtifactReference,
   expectedType?: string,
+  limit = (reference ? 8 : 32) * 1024 * 1024,
 ): Promise<Blob> {
   if (response.status !== 200) {
     void response.body?.cancel().catch(() => {});
@@ -132,7 +133,6 @@ async function verifyArtifact(
     }
   }
 
-  const limit = (reference ? 8 : 32) * 1024 * 1024;
   const invalid = () => new Error("This output failed verification. Try downloading it again.");
   const mime = response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase();
   const sha256 = response.headers.get(sha256Header);

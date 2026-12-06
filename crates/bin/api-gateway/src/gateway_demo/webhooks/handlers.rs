@@ -20,12 +20,14 @@ use utoipa::ToSchema;
 
 use super::super::{
     access::{self, parse_id},
+    catalog_refresh::CatalogStore,
+    catalog_releases::delivery as catalog_delivery,
     projects::{audit, managed_project, validate_name, OrganizationQuery},
     handlers::idempotency_key,
     requests::{valid_idempotency_key, validate_client_ref},
     RequestErrorResponse,
 };
-use super::views::{WebhookDelivery, WebhookDeliveryAttempt, WebhookSubscription};
+use super::views::{WebhookDelivery, WebhookDeliveryAttempt, WebhookFormat, WebhookSubscription};
 use super::WebhookConfig;
 use crate::{
     error::{ApiError, ApiResult, GatewayError},
@@ -35,12 +37,15 @@ use crate::{
 
 const PAGE_SIZE: usize = 50;
 
-pub fn router(config: Arc<WebhookConfig>) -> Router<AppState> {
+pub(in crate::gateway_demo) mod verification;
+
+pub fn router(config: Arc<WebhookConfig>, catalog: Arc<CatalogStore>) -> Router<AppState> {
     Router::new()
         .route(
             "/v1/projects/:project/webhook-destinations",
             get(destination_ids),
         )
+        .route("/v1/projects/:project/trace-destinations", get(trace_destination_ids))
         .route(
             "/v1/projects/:project/webhooks",
             get(list_subscriptions).post(create),
@@ -62,6 +67,10 @@ pub fn router(config: Arc<WebhookConfig>) -> Router<AppState> {
             post(rotate_with_receipt),
         )
         .route(
+            "/v1/projects/:project/webhooks/:subscription/tests",
+            post(verification::send_test),
+        )
+        .route(
             "/v1/projects/:project/webhook-deliveries",
             get(list_deliveries),
         )
@@ -78,6 +87,7 @@ pub fn router(config: Arc<WebhookConfig>) -> Router<AppState> {
             post(redrive_with_receipt),
         )
         .layer(Extension(config))
+        .layer(Extension(catalog))
 }
 
 struct Project {
@@ -141,6 +151,31 @@ pub(in crate::gateway_demo) async fn destination_ids(
     let project = Project::authorized(&state, &auth, &query, &raw).await?;
     access::recheck_browser_account_admin(&state.pool, &auth, &project.account).await?;
     Ok(Json(config.destination_ids().map(str::to_owned).collect()))
+}
+
+#[utoipa::path(
+    get, path = "/v1/projects/{project}/trace-destinations",
+    operation_id = "listProjectTraceDestinations", tag = "webhooks",
+    security(("session_cookie" = [])),
+    params(
+        ("project" = String, Path, description = "Project ID."),
+        ("account_id" = String, Query, description = "Organization account ID."),
+    ),
+    responses(
+        (status = 200, description = "Operator-configured OTLP/HTTP JSON destination IDs.", body = [String]),
+        (status = "default", response = RequestErrorResponse),
+    ),
+)]
+pub(in crate::gateway_demo) async fn trace_destination_ids(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Query(query): Query<OrganizationQuery>,
+    Path(raw): Path<String>,
+    Extension(config): Extension<Arc<WebhookConfig>>,
+) -> ApiResult<Json<Vec<String>>> {
+    let project = Project::authorized(&state, &auth, &query, &raw).await?;
+    access::recheck_browser_account_admin(&state.pool, &auth, &project.account).await?;
+    Ok(Json(config.trace_destination_ids().map(str::to_owned).collect()))
 }
 
 #[derive(Deserialize)]
@@ -246,10 +281,16 @@ pub(in crate::gateway_demo) struct CreateWebhookSubscription {
     name: String,
     /// An ID from the operator's destination registry.
     destination_id: String,
-    /// Limit deliveries to requests with this client reference.
+    /// Limit deliveries to a client. Budget webhooks then receive only that client's budget alerts.
     client_ref: Option<String>,
     /// Deliver terminal runs for one workflow application in this project.
     workflow_app_id: Option<String>,
+    /// Choose attached terminal events, automatic OTLP traces, project budget alerts, or catalog releases.
+    #[serde(default)]
+    format: WebhookFormat,
+    /// Portion of matching sessions or requests to enqueue. OTLP only. Defaults to 10000 (100%).
+    #[schema(minimum = 0, maximum = 10000)]
+    sampling_basis_points: Option<i32>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -285,10 +326,11 @@ pub(in crate::gateway_demo) async fn create(
     Query(query): Query<OrganizationQuery>,
     Path(raw): Path<String>,
     Extension(config): Extension<Arc<WebhookConfig>>,
+    Extension(catalog): Extension<Arc<CatalogStore>>,
     Json(input): Json<CreateWebhookSubscription>,
 ) -> ApiResult<(StatusCode, Json<IssuedWebhookSubscription>)> {
     let project = Project::authorized(&state, &auth, &query, &raw).await?;
-    issue_creation(&state, &auth, &project, &config, input, None).await
+    issue_creation(&state, &auth, &project, &config, &catalog, input, None).await
 }
 
 #[utoipa::path(
@@ -316,6 +358,7 @@ pub(in crate::gateway_demo) async fn create_with_receipt(
     Query(query): Query<OrganizationQuery>,
     Path(raw): Path<String>,
     Extension(config): Extension<Arc<WebhookConfig>>,
+    Extension(catalog): Extension<Arc<CatalogStore>>,
     headers: HeaderMap,
     Json(input): Json<CreateWebhookSubscription>,
 ) -> ApiResult<(StatusCode, Json<IssuedWebhookSubscription>)> {
@@ -326,7 +369,7 @@ pub(in crate::gateway_demo) async fn create_with_receipt(
         project.account.as_str(), project.id.as_str(), key,
     )).expect("creation receipt key serializes");
     let digest: [u8; 32] = Sha256::digest(intent).into();
-    issue_creation(&state, &auth, &project, &config, input, Some(&digest)).await
+    issue_creation(&state, &auth, &project, &config, &catalog, input, Some(&digest)).await
 }
 
 async fn issue_creation(
@@ -334,23 +377,54 @@ async fn issue_creation(
     auth: &AuthContext,
     project: &Project,
     config: &WebhookConfig,
+    catalog: &CatalogStore,
     input: CreateWebhookSubscription,
     receipt: Option<&[u8]>,
 ) -> ApiResult<(StatusCode, Json<IssuedWebhookSubscription>)> {
     let name = validate_name(&input.name)?;
     let client_ref = input.client_ref.as_deref();
     validate_client_ref(client_ref)?;
+    let sampling_basis_points = input.sampling_basis_points.unwrap_or(10_000);
+    if input.sampling_basis_points.is_some() && input.format != WebhookFormat::Otlp {
+        return Err(ApiError::BadRequest("trace sampling requires OpenTelemetry delivery".into()));
+    }
+    if !(0..=10_000).contains(&sampling_basis_points) {
+        return Err(ApiError::BadRequest("sampling_basis_points must be between 0 and 10000".into()));
+    }
     let workflow_app = input.workflow_app_id.as_deref()
         .map(|value| parse_id::<WorkflowAppId>(value, "workflow app ID"))
         .transpose()?;
     if workflow_app.is_some() && client_ref.is_some() {
         return Err(ApiError::BadRequest("choose either a workflow app or a request client reference".into()));
     }
-    let destination = config
-        .destination(&input.destination_id)
-        .ok_or_else(|| ApiError::BadRequest("unknown webhook destination".into()))?;
+    let destination = match input.format {
+        WebhookFormat::Event => config.destination(&input.destination_id),
+        WebhookFormat::Catalog => {
+            if workflow_app.is_some() || client_ref.is_some() {
+                return Err(ApiError::BadRequest("catalog release delivery is project-wide".into()));
+            }
+            config.destination(&input.destination_id)
+        }
+        WebhookFormat::Budget => {
+            if workflow_app.is_some() {
+                return Err(ApiError::BadRequest("budget alerts are configured for a project or client".into()));
+            }
+            config.destination(&input.destination_id)
+        }
+        WebhookFormat::Otlp => {
+            if workflow_app.is_some() {
+                return Err(ApiError::BadRequest("trace delivery applies to requests".into()));
+            }
+            config.trace_destination(&input.destination_id)
+        }
+    }.ok_or_else(|| ApiError::BadRequest("unknown webhook destination".into()))?;
     let id = GatewayWebhookSubscriptionId::generate();
     let mut tx = project.begin_write(state, auth).await?;
+    let catalog_publication = if input.format == WebhookFormat::Catalog {
+        Some(catalog_delivery::publication(&mut tx, catalog.reviewed()).await?)
+    } else {
+        None
+    };
     if let Some(app) = &workflow_app {
         if !gateway_webhooks::workflow_app_exists(&mut *tx, project.scope(), app).await? {
             return Err(ApiError::NotFound("workflow app not found in this project".into()));
@@ -366,10 +440,19 @@ async fn issue_creation(
             destination_url: destination.as_str(),
             client_ref,
             workflow_app_id: workflow_app.as_ref(),
+            format: input.format.as_str(),
+            sampling_basis_points,
+            catalog_publication,
         },
         receipt,
     ).await?;
-    let unavailable = || ApiError::Conflict(if receipt.is_some() {
+    let unavailable = || ApiError::Conflict(if input.format == WebhookFormat::Budget {
+        "the budget destination is already active, its creation receipt is unavailable, or the project has four active budget destinations".into()
+    } else if input.format == WebhookFormat::Otlp {
+        "the trace sink is already active, its creation receipt is unavailable, or the project has four active trace sinks".into()
+    } else if input.format == WebhookFormat::Catalog {
+        "the catalog destination is already active, its creation receipt is unavailable, or the project has four active catalog destinations".into()
+    } else if receipt.is_some() {
         "the creation receipt is unavailable or this workflow app already has an active webhook subscription".into()
     } else {
         "this workflow app already has an active webhook subscription".into()

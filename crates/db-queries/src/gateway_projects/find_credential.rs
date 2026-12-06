@@ -11,12 +11,14 @@ pub async fn find_credential<'e, E: PgExecutor<'e>>(
         CredentialScope,
         r#"SELECT k.id AS "key_id: GatewayProjectKeyId",
              p.account_id AS "account_id: AccountId", p.project_id AS "project_id: GatewayProjectId",
-             p.id AS "principal_id: GatewayPrincipalId", p.scopes, p.client_ref
+             p.id AS "principal_id: GatewayPrincipalId", p.scopes, p.client_ref,
+             p.name AS label, k.created_at, k.expires_at
            FROM gateway_project_keys k JOIN gateway_service_principals p
              ON p.account_id = k.account_id AND p.project_id = k.project_id AND p.id = k.principal_id
            JOIN accounts a ON a.id = k.account_id
            WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND p.revoked_at IS NULL AND k.expires_at > now()
-             AND a.status = 'active' AND a.deleted_at IS NULL"#,
+             AND a.status = 'active' AND a.deleted_at IS NULL
+             AND public.gateway_key_lifetime_permits(a.gateway_key_lifetime_days, k.created_at, k.expires_at)"#,
         hash,
     ).fetch_optional(exec).await
 }

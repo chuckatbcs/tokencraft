@@ -1,4 +1,7 @@
-import { Route, Server } from "lucide-react";
+import { ArrowUpRight, Route, Server } from "lucide-react";
+import { Link } from "react-router-dom";
+import type { ProjectScope } from "@/lib/gateway";
+import { modelIdentifier, performanceLink } from "@/surfaces/dashboard/performance/providerPerformance";
 import {
   providerLabel, type ComputeTargetAttempt, type EvidenceStep, type EvidenceTone,
   type ProviderAttemptState, type ProviderPath,
@@ -21,7 +24,7 @@ type TraceSelection = {
   onSelect: (id: string) => void;
 };
 
-export function ProviderPathPanel({ path, ...selection }: TraceSelection & { path: ProviderPath }) {
+export function ProviderPathPanel({ path, scope, ...selection }: TraceSelection & { path: ProviderPath; scope: ProjectScope }) {
   if (!path.attempts.length && !path.downstream) return null;
 
   return (
@@ -37,6 +40,9 @@ export function ProviderPathPanel({ path, ...selection }: TraceSelection & { pat
           const label = attempt.provider ? providerLabel(attempt.provider) : "Provider offer";
           const state = states[attempt.state];
           const targets = attempt.compute_attempts ?? [];
+          const catalogModel = attempt.catalog_model;
+          const history = catalogModel && attempt.adapter !== "mock" && modelIdentifier.test(catalogModel)
+            && modelIdentifier.test(attempt.offer_id) && performanceLink(scope, catalogModel, attempt.offer_id);
           return (
             <li key={attempt.step_id} className={`min-w-0 space-y-2 rounded-md border border-border bg-surface2/50 p-2.5 ${targets.length ? "sm:col-span-2" : ""}`}>
               <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
@@ -49,6 +55,7 @@ export function ProviderPathPanel({ path, ...selection }: TraceSelection & { pat
                 <span className="tc-debug-tone text-xs font-medium" data-tone={state.tone}>{state.label}</span>
               </div>
               <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">
+                {attempt.catalog_model && <><dt className="text-muted">Catalog model</dt><dd className="break-all font-mono">{attempt.catalog_model}</dd></>}
                 {attempt.requested_model && <><dt className="text-muted">Requested model</dt><dd className="break-all font-mono">{attempt.requested_model}</dd></>}
                 {attempt.reported_model && attempt.reported_model !== attempt.requested_model && (
                   <><dt className="text-muted">Reported model</dt><dd className="break-all font-mono">{attempt.reported_model}</dd></>
@@ -58,6 +65,9 @@ export function ProviderPathPanel({ path, ...selection }: TraceSelection & { pat
                   <><dt className="text-muted">Compute placement</dt><dd className="text-muted">Not recorded</dd></>
                 )}
               </dl>
+              {history && <Link to={history} className="inline-flex items-center gap-1 text-xs font-medium text-brand hover:underline">
+                Endpoint history <ArrowUpRight className="size-3" aria-hidden />
+              </Link>}
               {targets.length > 0 && <ComputeAttempts attempts={targets} {...selection} />}
             </li>
           );

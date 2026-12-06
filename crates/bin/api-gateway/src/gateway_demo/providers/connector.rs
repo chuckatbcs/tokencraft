@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{ensure, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use image::{codecs::png::PngDecoder, ImageDecoder, Limits};
+use image::codecs::png::PngDecoder;
 use reqwest::{header, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
@@ -15,8 +15,8 @@ use db_queries::gateway_requests::workflow_frames;
 
 use super::super::{
     artifacts::{self, FetchedImage, FetchedMedia},
-    capabilities::{Dimensions, InputKind, InputMetadata, OperationKind},
-    catalog::{digest, valid_identifier, Adapter, Catalog, Offer},
+    capabilities::{Dimensions, ImageBackground, InputKind, InputMetadata, OperationKind, OutputFormat, OutputOptions},
+    catalog::{digest, valid_identifier, Adapter, Catalog, Offer, Pricing},
     cost_reconciliation::adapter as billing,
     quote::Workload,
     retry_after,
@@ -37,13 +37,69 @@ const VERSION: u8 = 1;
 const MAX_SUBMISSION_BACKOFF_MS: i32 = 60_000;
 pub(in crate::gateway_demo) const MAX_CONFIG_BYTES: u64 = 32 * 1024;
 pub(in crate::gateway_demo) const MAX_BINDINGS: usize = 64;
+const RECRAFT_VECTOR: &str = "fal-ai/recraft/v4.1/text-to-vector";
+
+pub(in crate::gateway_demo) fn declares_compressed_images(offer: &Offer) -> bool {
+    offer.capabilities.iter().any(|capability| capability.output.formats.iter().copied().any(OutputFormat::compressed))
+}
+
+pub(in crate::gateway_demo) fn validate_compressed_image_capability(offer: &Offer) -> anyhow::Result<()> {
+    if !declares_compressed_images(offer) {
+        return Ok(());
+    }
+    ensure!(offer.adapter == Adapter::ConnectorQueue && offer.provider.as_str() == "openai"
+        && offer.upstream_model.as_deref().is_some_and(|model| model.starts_with("gpt-image-"))
+        && matches!(&offer.pricing, Pricing::Image { aspect_ratios, .. }
+            if aspect_ratios.iter().all(|ratio| matches!(ratio.as_str(), "1:1" | "3:2" | "2:3")))
+        && !offer.image_edit && offer.capabilities.len() == 1
+        && offer.capability(OperationKind::TextToImage).is_some_and(|capability| {
+            capability.inputs.is_empty() && capability.max_output_count == Some(1)
+                && capability.output.styles.is_empty()
+                && capability.output.dimensions.iter().all(|size| {
+                    matches!((size.width, size.height), (1024, 1024) | (1536, 1024) | (1024, 1536))
+                })
+        }), "offer {} requires the managed GPT Image connector and single-image settings for JPEG or WebP", offer.id);
+    Ok(())
+}
 
 // Asset payloads and output settings supported by the bundled Fal model mappers.
 // Generic queue connectors can use their own inputs and output settings.
 pub(in crate::gateway_demo) fn validate_fal_asset_capability(offer: &Offer) -> anyhow::Result<()> {
+    let recraft = offer.adapter == Adapter::ConnectorQueue && offer.provider.as_str() == "fal"
+        && offer.upstream_model.as_deref() == Some(RECRAFT_VECTOR);
+    let svg = offer.capabilities.iter().any(|capability| capability.output.formats.contains(&OutputFormat::Svg));
+    ensure!(!svg || recraft, "offer {} requires the reviewed Fal Recraft vector connector for SVG", offer.id);
+    if recraft {
+        let capability = offer.capability(OperationKind::TextToImage);
+        ensure!(matches!(&offer.pricing, Pricing::Image { aspect_ratios, .. }
+            if aspect_ratios.iter().all(|ratio| matches!(ratio.as_str(), "1:1" | "4:3" | "3:4" | "16:9" | "9:16")))
+            && !offer.image_edit && offer.capabilities.len() == 1
+            && capability.is_some_and(|capability| capability.inputs.is_empty() && capability.max_output_count == Some(1)
+                && capability.features.is_empty() && capability.output.formats == [OutputFormat::Svg]
+                && capability.output.qualities.is_empty() && capability.output.styles.is_empty()
+                && capability.output.backgrounds.is_empty() && capability.output.dimensions.is_empty()),
+            "offer {} must declare one SVG and the supported Fal Recraft vector settings", offer.id);
+        return Ok(());
+    }
     if offer.adapter != Adapter::ConnectorQueue || offer.provider.as_str() != "fal" {
         return Ok(());
     }
+    if offer.upstream_model.as_deref() == Some("fal-ai/gpt-image-1.5") {
+        let capability = offer.capability(OperationKind::TextToImage);
+        ensure!(matches!(&offer.pricing, Pricing::Image { aspect_ratios, .. }
+            if aspect_ratios.iter().all(|ratio| matches!(ratio.as_str(), "1:1" | "3:2" | "2:3")))
+            && !offer.image_edit && offer.capabilities.len() == 1
+            && capability.is_some_and(|capability| {
+                capability.inputs.is_empty() && capability.max_output_count == Some(1)
+                    && capability.output.qualities.is_empty() && capability.output.styles.is_empty()
+                    && capability.output.dimensions.iter().all(|size| {
+                        matches!((size.width, size.height), (1024, 1024) | (1536, 1024) | (1024, 1536))
+                    })
+            }), "offer {} must declare one output and the fixed Fal GPT Image 1.5 settings", offer.id);
+        return Ok(());
+    }
+    ensure!(offer.capabilities.iter().all(|capability| capability.output.backgrounds.is_empty()),
+        "offer {} declares backgrounds unsupported by its Fal model", offer.id);
     use InputKind::{FirstFrame, LastFrame, Mask, SourceImage};
     let (operation, roles, fixed_dimensions): (_, &[InputKind], _) = match offer.upstream_model.as_deref() {
         Some("fal-ai/flux/dev") => (OperationKind::TextToImage, &[], None),
@@ -116,6 +172,16 @@ struct ConfigBinding {
     #[serde(default)]
     accepts_image_edits: bool,
     #[serde(default)]
+    accepts_image_previews: bool,
+    #[serde(default)]
+    accepts_jpeg_webp: bool,
+    #[serde(default)]
+    accepts_animated_gif: bool,
+    #[serde(default)]
+    accepts_video_seed: bool,
+    #[serde(default)]
+    accepts_rerank_images: bool,
+    #[serde(default)]
     billing_evidence: billing::Capabilities,
 }
 
@@ -137,6 +203,11 @@ pub(in crate::gateway_demo) struct Connector {
     pub(super) consumer_byok: Option<super::super::consumer_funding::Integration>,
     pub(super) accepts_workflow_frames: bool,
     pub(super) accepts_image_edits: bool,
+    pub(super) accepts_image_previews: bool,
+    pub(super) accepts_jpeg_webp: bool,
+    pub(super) accepts_animated_gif: bool,
+    pub(super) accepts_video_seed: bool,
+    pub(super) accepts_rerank_images: bool,
     pub(in crate::gateway_demo) billing_evidence: billing::Capabilities,
 }
 
@@ -147,6 +218,8 @@ pub(in crate::gateway_demo) enum MediaInput {
         prompt: String,
         count: u16,
         aspect_ratio: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        preview: bool,
         #[serde(default, skip_serializing_if = "super::super::capabilities::OutputOptions::is_empty")]
         output: super::super::capabilities::OutputOptions,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -194,6 +267,45 @@ pub(in crate::gateway_demo) enum MediaInput {
 }
 
 impl MediaInput {
+    pub(super) fn compressed_output(&self) -> Option<&OutputOptions> {
+        match self {
+            Self::Image { output, .. } if output.format.is_some_and(OutputFormat::compressed) => Some(output),
+            _ => None,
+        }
+    }
+
+    pub(super) fn requests_svg(&self) -> bool {
+        matches!(self, Self::Image { output, .. } if output.format == Some(OutputFormat::Svg))
+    }
+
+    pub(super) fn requests_image_preview(&self) -> bool {
+        matches!(self, Self::Image { preview: true, .. })
+    }
+
+    pub(super) fn image_background(&self) -> Option<(OperationKind, ImageBackground)> {
+        match self {
+            Self::Image { output, .. } => output.background.map(|background| (OperationKind::TextToImage, background)),
+            Self::ImageEdit { output, .. } => output.background.map(|background| (OperationKind::ImageEdit, background)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn speech_voice(&self) -> Option<&str> {
+        use super::super::plugin_inference::Payload;
+        match self {
+            Self::Inference { operation: Payload::SpeechSynthesis { voice, .. } } => Some(voice),
+            _ => None,
+        }
+    }
+
+    pub(super) fn transcription_timestamps(&self) -> Option<&super::super::transcript::TimestampGranularities> {
+        use super::super::plugin_inference::Payload;
+        match self {
+            Self::Inference { operation: Payload::Transcription { timestamp_granularities, .. } } => timestamp_granularities.as_ref(),
+            _ => None,
+        }
+    }
+
     fn append_assets(&mut self, additional: Vec<ConnectorAsset>) -> bool {
         let assets = match self {
             Self::Image { assets, .. } | Self::ImageEdit { assets, .. } | Self::Video { assets, .. }
@@ -208,9 +320,9 @@ impl MediaInput {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::gateway_demo) struct ConnectorAsset {
-    kind: InputKind,
-    media_type: String,
-    data_base64: String,
+    pub(super) kind: InputKind,
+    pub(super) media_type: String,
+    pub(super) data_base64: String,
 }
 
 impl ConnectorAsset {
@@ -533,12 +645,28 @@ impl ConfigBinding {
         let credential = if self.tenant_keys { "/tenant-keys-v1" } else { "" };
         let frame = if self.accepts_workflow_frames { "/workflow-frame-v1" } else { "" };
         let edit = if self.accepts_image_edits { "/image-edit-v1" } else { "" };
+        let previews = if self.accepts_image_previews { "/image-preview-v1" } else { "" };
+        let compressed = if self.accepts_jpeg_webp { "/jpeg-webp-v1" } else { "" };
+        let gif = if self.accepts_animated_gif { "/animated-gif-v1" } else { "" };
+        let video_seed = if self.accepts_video_seed { "/video-seed-v1" } else { "" };
+        let rerank_images = if self.accepts_rerank_images { "/rerank-images-v1" } else { "" };
+        ensure!(!self.accepts_image_previews || !self.tenant_keys,
+            "image previews require a managed connector binding");
+        ensure!(!self.accepts_jpeg_webp || !self.tenant_keys,
+            "JPEG and WebP require a managed connector binding");
+        ensure!(!self.accepts_animated_gif || (self.receipt_lookup && !self.tenant_keys && !self.completion_webhooks
+            && !self.accepts_image_edits && !self.accepts_image_previews && !self.accepts_jpeg_webp),
+            "GIF requires a dedicated managed connector binding with receipt lookup and polling");
+        ensure!(!self.accepts_video_seed || (self.receipt_lookup && !self.tenant_keys),
+            "video seed requires a managed connector binding with receipt lookup");
+        ensure!(!self.accepts_rerank_images || (self.receipt_lookup && !self.tenant_keys),
+            "image reranking requires a managed connector binding with receipt lookup");
         ensure!(!self.tenant_keys || !self.billing_evidence.enabled(),
             "managed billing evidence requires a managed connector binding");
         let inline = if self.billing_evidence.inline { "/billing-inline-v1" } else { "" };
         let lookup = if self.billing_evidence.lookup { "/billing-lookup-v1" } else { "" };
         let digest = digest(format!(
-            "connector_queue/{VERSION}/{}/{}/{}{completion}{credential}{frame}{edit}{inline}{lookup}",
+            "connector_queue/{VERSION}/{}/{}/{}{completion}{credential}{frame}{edit}{previews}{compressed}{gif}{video_seed}{rerank_images}{inline}{lookup}",
             self.name, self.revision, origin
         ));
         Ok(Connector {
@@ -553,6 +681,11 @@ impl ConfigBinding {
             consumer_byok: self.consumer_byok,
             accepts_workflow_frames: self.accepts_workflow_frames,
             accepts_image_edits: self.accepts_image_edits,
+            accepts_image_previews: self.accepts_image_previews,
+            accepts_jpeg_webp: self.accepts_jpeg_webp,
+            accepts_animated_gif: self.accepts_animated_gif,
+            accepts_video_seed: self.accepts_video_seed,
+            accepts_rerank_images: self.accepts_rerank_images,
             billing_evidence: self.billing_evidence,
         })
     }
@@ -599,6 +732,33 @@ fn valid_handle(handle: &str) -> bool {
 }
 
 impl Connector {
+    pub(super) fn supports_openai_edit_recovery(&self) -> bool {
+        self.receipt_lookup && !self.completion_webhooks
+    }
+
+    pub(in crate::gateway_demo) async fn image_preview(
+        &self, handle: &str, aspect_ratio: &str, after: u8,
+    ) -> Option<(u8, Vec<u8>)> {
+        use super::super::image_previews::{MAX_PREVIEW_BYTES, PREVIEW_SEQUENCE};
+
+        if !valid_handle(handle) {
+            return None;
+        }
+        let ratio = parse_ratio(aspect_ratio)?;
+        let response = self.authorize(self.client.get(self.endpoint(&["v1", "jobs", handle, "preview"])), None)
+            .query(&[("after", after)]).send().await.ok()?;
+        if response.status() != StatusCode::OK || !has_media_type(&response, artifacts::PNG) {
+            return None;
+        }
+        let sequence = response.headers().get(PREVIEW_SEQUENCE)?.to_str().ok()?.parse::<u8>().ok()?;
+        if sequence <= after || sequence > 2 {
+            return None;
+        }
+        let bytes = read_body(response, MAX_PREVIEW_BYTES).await.ok()?;
+        let frame = tokio::task::spawn_blocking(move || png(bytes, 0, ratio, None)).await.ok()??;
+        Some((sequence, frame.bytes))
+    }
+
     fn authorize(&self, request: reqwest::RequestBuilder, key: Option<&header::HeaderValue>)
         -> reqwest::RequestBuilder
     {
@@ -624,10 +784,15 @@ impl Connector {
         key: Option<&header::HeaderValue>,
     ) -> Submission {
         let request_id = run.request_id.as_str();
-        let request = attach_provider_trace(
+        let mut request = attach_provider_trace(
             self.authorize(self.client.post(self.endpoint(&["v1", "jobs"])), key),
             run.trace_id.as_deref(),
-        )
+        );
+        if run.provider_batch_max_estimate_usd_nanos.is_some() {
+            // The connector uploads one JSONL input file before creating the supplier job.
+            request = request.timeout(Duration::from_secs(10));
+        }
+        let request = request
         .header("idempotency-key", request_id)
         .json(&Submit {
             version: VERSION,
@@ -790,16 +955,45 @@ impl Connector {
                 let mut images = Vec::with_capacity(usize::from(count));
                 let expected = task.image_width.zip(task.image_height)
                     .and_then(|(width, height)| Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?)));
+                let background = task.image_background.as_deref()
+                    .map(|value| ImageBackground::recorded(value).ok_or(InvalidArtifact)).transpose()?;
+                let spec = match task.image_format.as_deref() {
+                    None | Some("png") => ArtifactSpec::Png,
+                    Some("svg") => ArtifactSpec::Svg,
+                    Some("jpeg") => ArtifactSpec::Jpeg,
+                    Some("webp") => ArtifactSpec::Webp,
+                    Some("gif") if count == 1 && background.is_none() && self.accepts_animated_gif => ArtifactSpec::Gif,
+                    _ => return Err(InvalidArtifact),
+                };
+                let animation = if matches!(spec, ArtifactSpec::Gif) {
+                    let (width, height) = expected.ok_or(InvalidArtifact)?;
+                    let duration = serde_json::from_value(task.image_animation.clone().ok_or(InvalidArtifact)?)
+                        .map_err(|_| InvalidArtifact)?;
+                    Some((Dimensions { width, height }, duration))
+                } else {
+                    None
+                };
+                let mut usage = None;
                 for slot in 0..i16::try_from(count).map_err(|_| Unavailable)? {
-                    let bytes = self.artifact(task, slot, ArtifactSpec::Png, fresh_key).await?;
-                    let image = tokio::task::spawn_blocking(move || png(bytes, slot, ratio))
+                    let (bytes, reported) = self.artifact(task, slot, spec, fresh_key).await?;
+                    if slot == 0 {
+                        usage = reported.image_usage;
+                    }
+                    let image = tokio::task::spawn_blocking(move || match spec {
+                        ArtifactSpec::Svg => svg(bytes, slot, ratio),
+                        ArtifactSpec::Png => png(bytes, slot, ratio, background),
+                        ArtifactSpec::Jpeg => super::raster_image::jpeg(bytes, slot, ratio, background),
+                        ArtifactSpec::Webp => super::raster_image::webp(bytes, slot, ratio, background),
+                        ArtifactSpec::Gif => animation.and_then(|(size, animation)| super::animated_gif::verify(bytes, size, animation)),
+                        _ => None,
+                    })
                         .await.map_err(|_| Unavailable)?.ok_or(InvalidArtifact)?;
                     if expected.is_some_and(|size| size != (image.width, image.height)) {
                         return Err(InvalidArtifact);
                     }
                     images.push(image);
                 }
-                Ok(FetchedMedia::Images(images))
+                Ok(FetchedMedia::Images { images, usage })
             }
             Workload::Video {
                 duration_seconds,
@@ -811,33 +1005,36 @@ impl Connector {
                     .as_deref()
                     .and_then(|ratio| video_dimensions(ratio, &resolution))
                     .ok_or(Unavailable)?;
-                let bytes = self.artifact(task, 0, ArtifactSpec::Mp4, fresh_key).await?;
+                let (bytes, reported) = self.artifact(task, 0, ArtifactSpec::Mp4, fresh_key).await?;
                 video::parse(bytes, duration_seconds, expected_size)
-                    .map(FetchedMedia::Video)
+                    .map(|mut video| {
+                        video.provider_reported_seed = reported.video_seed;
+                        FetchedMedia::Video(video)
+                    })
                     .ok_or(InvalidArtifact)
             }
             Workload::Audio {
                 duration_seconds,
                 format,
             } if format == "wav" => {
-                let bytes = self.artifact(task, 0, ArtifactSpec::Wav, fresh_key).await?;
+                let (bytes, _) = self.artifact(task, 0, ArtifactSpec::Wav, fresh_key).await?;
                 audio_format::parse(bytes, duration_seconds)
                     .map(FetchedMedia::Audio)
                     .ok_or(InvalidArtifact)
             }
             Workload::Mesh { format } if format == "glb" => {
-                let bytes = self.artifact(task, 0, ArtifactSpec::Glb, fresh_key).await?;
+                let (bytes, _) = self.artifact(task, 0, ArtifactSpec::Glb, fresh_key).await?;
                 mesh_format::parse(bytes)
                     .map(FetchedMedia::Mesh)
                     .ok_or(InvalidArtifact)
             }
             Workload::Inference { operation: super::super::capabilities::OperationKind::SpeechSynthesis, .. } => {
-                let bytes = self.artifact(task, 0, ArtifactSpec::Wav, fresh_key).await?;
+                let (bytes, _) = self.artifact(task, 0, ArtifactSpec::Wav, fresh_key).await?;
                 audio_format::parse_speech(bytes).map(FetchedMedia::Audio).ok_or(InvalidArtifact)
             }
             Workload::Inference { .. } => {
-                let bytes = self.artifact(task, 0, ArtifactSpec::Json, fresh_key).await?;
-                let output = serde_json::from_slice::<super::super::plugin_inference::StructuredResult>(&bytes)
+                let (bytes, _) = self.artifact(task, 0, ArtifactSpec::Json, fresh_key).await?;
+                let mut output = serde_json::from_slice::<super::super::plugin_inference::StructuredResult>(&bytes)
                     .map_err(|_| InvalidArtifact)?;
                 output.validate(&workload).then_some(FetchedMedia::Structured(output)).ok_or(InvalidArtifact)
             }
@@ -851,22 +1048,35 @@ impl Connector {
         slot: i16,
         spec: ArtifactSpec,
         fresh_key: &(impl Fn() -> F + Sync),
-    ) -> Result<Vec<u8>, FetchError>
+    ) -> Result<(Vec<u8>, ArtifactEvidence), FetchError>
     where
         F: Future<Output = sqlx::Result<Option<header::HeaderValue>>> + Send,
     {
+        use super::super::image_usage::{HEADER, ImageTokenUsage};
         let key = fresh_key().await.map_err(FetchError::Database)?;
         if self.tenant_keys != key.is_some() {
             return Err(FetchError::CredentialUnavailable);
         }
         let url = self.endpoint(&["v1", "jobs", &task.handle, "artifacts", &slot.to_string()]);
-        let response = attach_provider_trace(
+        let mut request = attach_provider_trace(
             self.authorize(self.client.get(url), key.as_ref()),
             task.trace_id.as_deref(),
-        )
-        .send()
-        .await
-        .map_err(|_| FetchError::Unavailable)?;
+        );
+        let ask_for_image_usage = slot == 0 && matches!(spec, ArtifactSpec::Png | ArtifactSpec::Jpeg | ArtifactSpec::Webp | ArtifactSpec::Gif);
+        if ask_for_image_usage {
+            request = request.header(HEADER, "1");
+        }
+        let ask_for_video_seed = slot == 0 && matches!(spec, ArtifactSpec::Mp4)
+            && self.accepts_video_seed && task.upstream_model == video::WAN_SEED_MODEL;
+        if ask_for_video_seed {
+            request = request.header(video::SEED_HEADER, "1");
+        }
+        if task.workload.as_ref().and_then(|value| value.get("operation"))
+            .and_then(serde_json::Value::as_str) == Some("chat_batch")
+        {
+            request = request.timeout(Duration::from_secs(10));
+        }
+        let response = request.send().await.map_err(|_| FetchError::Unavailable)?;
         let (media_type, limit) = spec.contents();
         if response.status() == StatusCode::GONE && has_media_type(&response, "application/json") {
             let expired = read_body(response, 1024).await.ok()
@@ -880,11 +1090,29 @@ impl Connector {
         if !has_media_type(&response, media_type) {
             return Err(FetchError::InvalidArtifact);
         }
-        read_body(response, limit).await.map_err(|error| match error {
+        let image_usage = if ask_for_image_usage {
+            let mut values = response.headers().get_all(HEADER).into_iter();
+            let first = values.next();
+            if values.next().is_none() {
+                first.and_then(|value| ImageTokenUsage::from_header(value.as_bytes()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let video_seed = ask_for_video_seed.then(|| video::reported_seed(response.headers())).flatten();
+        let bytes = read_body(response, limit).await.map_err(|error| match error {
             ResponseError::Invalid => FetchError::InvalidArtifact,
             ResponseError::Transport => FetchError::Unavailable,
-        })
+        })?;
+        Ok((bytes, ArtifactEvidence { image_usage, video_seed }))
     }
+}
+
+struct ArtifactEvidence {
+    image_usage: Option<super::super::image_usage::ImageTokenUsage>,
+    video_seed: Option<u32>,
 }
 
 pub(super) enum FetchError {
@@ -896,8 +1124,13 @@ pub(super) enum FetchError {
     Database(sqlx::Error),
 }
 
+#[derive(Clone, Copy)]
 enum ArtifactSpec {
     Png,
+    Svg,
+    Jpeg,
+    Webp,
+    Gif,
     Mp4,
     Wav,
     Glb,
@@ -908,6 +1141,10 @@ impl ArtifactSpec {
     fn contents(self) -> (&'static str, usize) {
         match self {
             Self::Png => (artifacts::PNG, artifacts::MAX_BYTES),
+            Self::Svg => (artifacts::SVG, artifacts::MAX_BYTES),
+            Self::Jpeg => (artifacts::JPEG, artifacts::MAX_BYTES),
+            Self::Webp => (artifacts::WEBP, artifacts::MAX_BYTES),
+            Self::Gif => (artifacts::GIF, artifacts::MAX_BYTES),
             Self::Mp4 => (artifacts::MP4, artifacts::MAX_VIDEO_BYTES),
             Self::Wav => (artifacts::WAV, artifacts::MAX_AUDIO_BYTES),
             Self::Glb => (artifacts::GLB, artifacts::MAX_MESH_BYTES),
@@ -980,24 +1217,25 @@ fn video_size((width, height): (u32, u32), label: &str) -> Option<(u32, u32)> {
     })
 }
 
-fn png(bytes: Vec<u8>, slot: i16, (ratio_width, ratio_height): (u32, u32)) -> Option<FetchedImage> {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
-    limits.max_alloc = Some(32 * 1024 * 1024);
-    let decoder = PngDecoder::with_limits(Cursor::new(&bytes), limits).ok()?;
-    let (width, height) = decoder.dimensions();
-    if width.checked_mul(ratio_height)? != height.checked_mul(ratio_width)? {
-        return None;
-    }
-    let mut pixels = vec![0; usize::try_from(decoder.total_bytes()).ok()?];
-    decoder.read_image(&mut pixels).ok()?;
+fn png(bytes: Vec<u8>, slot: i16, ratio: (u32, u32), background: Option<ImageBackground>) -> Option<FetchedImage> {
+    let decoder = PngDecoder::with_limits(Cursor::new(&bytes), super::raster_image::limits()).ok()?;
+    let (width, height) = super::raster_image::decoded_dimensions(decoder, ratio, background)?;
     Some(FetchedImage {
         slot,
+        content_type: artifacts::PNG,
+        animation: None,
         width,
         height,
         bytes,
     })
+}
+
+fn svg(bytes: Vec<u8>, slot: i16, (ratio_width, ratio_height): (u32, u32)) -> Option<FetchedImage> {
+    let (width, height) = super::static_svg::dimensions(&bytes)?;
+    if width.checked_mul(ratio_height)? != height.checked_mul(ratio_width)? {
+        return None;
+    }
+    Some(FetchedImage { slot, content_type: artifacts::SVG, width, height, bytes, animation: None })
 }
 
 #[cfg(test)]

@@ -44,8 +44,10 @@ pub async fn attach_principal(
              JOIN gateway_project_keys key
                ON (key.account_id, key.project_id, key.principal_id) =
                   (principal.account_id, principal.project_id, principal.id)
+             JOIN accounts a ON a.id = key.account_id
              WHERE (principal.account_id, principal.project_id, principal.id) = ($1, $2, $3)
                AND principal.revoked_at IS NULL AND key.revoked_at IS NULL AND key.expires_at > statement_timestamp()
+               AND public.gateway_key_lifetime_permits(a.gateway_key_lifetime_days, key.created_at, key.expires_at)
            )",
     )
     .bind(account.as_str())

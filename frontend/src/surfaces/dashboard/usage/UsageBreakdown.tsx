@@ -5,15 +5,19 @@ import { formatNanoUsd, formatProviderCharge, providerLabel, type UsageGroupBy, 
 import { groupLabels, shortDay, usageModelName } from "./usageData";
 import type { UsageResult } from "./useUsageReport";
 
-export function UsageBreakdown({ result, groupBy, page, keyAttribution, onGroup, onPrevious, onNext, onRetry, onKeyFilter, onDownload, requestLink }: {
-  result?: UsageResult; groupBy: UsageGroupBy; page: number;
+export function UsageBreakdown({ result, groupBy, secondaryGroupBy, page, keyAttribution, onGroup, onSecondaryGroup,
+  onPrevious, onNext, onRetry, onKeyFilter, onDownload, csvDownload, requestLink }: {
+  result?: UsageResult; groupBy: UsageGroupBy; secondaryGroupBy?: UsageGroupBy; page: number;
   keyAttribution: boolean;
   onKeyFilter: (key: string) => void;
   onDownload: (report: UsageReport) => void;
+  csvDownload: { download: () => Promise<void>; pending: boolean; error?: string };
+  onSecondaryGroup: (group: UsageGroupBy | undefined) => void;
   onGroup: (group: UsageGroupBy) => void; onPrevious: () => void; onNext: (cursor: string) => void; onRetry: () => void;
   requestLink?: (report: UsageReport, group: UsageReport["groups"][number]) => string;
 }) {
   const report = result?.report;
+  const choices = Object.entries(groupLabels).filter(([key]) => key !== "api_key" || keyAttribution);
   return (
     <Card className="min-w-0 overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-5">
@@ -21,15 +25,27 @@ export function UsageBreakdown({ result, groupBy, page, keyAttribution, onGroup,
         <div className="flex flex-wrap items-center gap-2 sm:gap-3">
           <label className="flex items-center gap-2 whitespace-nowrap text-sm text-muted">Group by
             <Select className="min-h-8" value={groupBy} onValueChange={(value) => onGroup(value as UsageGroupBy)}>
-              {Object.entries(groupLabels).filter(([key]) => key !== "api_key" || keyAttribution)
-                .map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+              {choices.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </Select>
+          </label>
+          <label className="flex items-center gap-2 whitespace-nowrap text-sm text-muted">Then by
+            <Select className="min-h-8" value={secondaryGroupBy ?? ""}
+              onValueChange={(value) => onSecondaryGroup(value ? value as UsageGroupBy : undefined)}>
+              <option value="">None</option>
+              {choices.filter(([key]) => key !== groupBy).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </Select>
           </label>
           <Button type="button" variant="outline" disabled={!report} onClick={() => { if (report) onDownload(report); }}>
             <Download className="size-4" aria-hidden /> Download JSON page
           </Button>
+          <Button type="button" variant="outline" disabled={!report || csvDownload.pending} onClick={() => { void csvDownload.download(); }}>
+            <Download className="size-4" aria-hidden /> {csvDownload.pending ? "Preparing CSV…" : "Download CSV"}
+          </Button>
         </div>
       </div>
+      {csvDownload.error && <p className="border-t border-border px-5 py-3 text-sm text-rose-700 dark:text-rose-300" role="alert">
+        {csvDownload.error}
+      </p>}
       {!result && <p className="border-t border-border px-5 py-6 text-sm text-muted" role="status">Loading breakdown…</p>}
       {result?.error && <div className="flex flex-wrap items-center gap-3 border-t border-border px-5 py-4" role="alert">
         <p className="text-sm text-rose-700 dark:text-rose-300">{result.error}</p>
@@ -58,8 +74,9 @@ function GroupTable({ report, requestLink, onKeyFilter }: {
   onKeyFilter: (key: string) => void;
   report: UsageReport; requestLink?: (report: UsageReport, group: UsageReport["groups"][number]) => string;
 }) {
-  const { totals, group_by: groupBy } = report;
+  const { totals, group_by: groupBy, secondary_group_by: secondaryGroupBy } = report;
   const label = groupLabels[groupBy];
+  const secondaryLabel = secondaryGroupBy && groupLabels[secondaryGroupBy];
   const fixture = report.source !== "provider";
   const provider = report.source !== "mock_provider";
   const charges = Boolean(totals.provider_charges?.length);
@@ -68,11 +85,13 @@ function GroupTable({ report, requestLink, onKeyFilter }: {
     ...(charges ? ["Provider charges"] : []), ...(settlements ? ["Settled USD"] : []), "In-progress estimate"];
 
   return (
-    <div className="overflow-x-auto border-t border-border focus-visible:outline-brand" role="region" aria-label={`Usage by ${label.toLowerCase()}`} tabIndex={0}>
+    <div className="overflow-x-auto border-t border-border focus-visible:outline-brand" role="region"
+      aria-label={`Usage by ${label.toLowerCase()}${secondaryLabel ? ` and ${secondaryLabel.toLowerCase()}` : ""}`} tabIndex={0}>
       <table className="w-full text-left text-sm">
         <thead className="border-b border-border bg-surface2/70 text-xs text-muted">
           <tr>
             <th scope="col" className="sticky left-0 z-10 whitespace-nowrap bg-surface2 px-4 py-3 font-semibold sm:pl-5">{label}</th>
+            {secondaryLabel && <th scope="col" className="whitespace-nowrap px-4 py-3 font-semibold">{secondaryLabel}</th>}
             {columns.map((column) => <th key={column} scope="col" className="whitespace-nowrap px-4 py-3 text-right font-semibold">{column}</th>)}
           </tr>
         </thead>
@@ -80,24 +99,28 @@ function GroupTable({ report, requestLink, onKeyFilter }: {
           {report.groups.map((group) => {
             const { key } = group;
             const name = group.key_label ?? groupLabel(groupBy, key);
+            const secondaryKey = group.secondary_key ?? null;
+            const secondaryName = secondaryGroupBy && (group.secondary_key_label ?? groupLabel(secondaryGroupBy, secondaryKey));
+            const requestName = secondaryName ? `${name}, ${secondaryName}` : name;
             const groupCharges = group.provider_charges ?? [];
-            return <tr key={group.key === null ? "unattributed" : `group:${group.key}`} className="hover:bg-surface2/30">
+            return <tr key={JSON.stringify([key, secondaryKey])} className="hover:bg-surface2/30">
               <th scope="row" className="sticky left-0 z-10 min-w-40 max-w-56 wrap-break-word bg-surface px-4 py-3 font-medium sm:pl-5">
                 {requestLink ? <Link className="underline decoration-border underline-offset-4 hover:decoration-brand focus-visible:outline-brand"
-                  to={requestLink(report, group)} aria-label={`View requests for ${name}`}>{name}</Link> : name}
-                {(groupBy === "model" || groupBy === "api_key") && key && key !== name && <span className="mt-0.5 block font-mono text-xs text-muted">{group.key}</span>}
-                {groupBy === "api_key" && key && key !== report.api_key_ref &&
-                  <button type="button" className="mt-1 block text-xs text-brand hover:underline" onClick={() => onKeyFilter(key)}>
-                    Filter to this key
-                  </button>}
+                  to={requestLink(report, group)} aria-label={`View requests for ${requestName}`}>{name}</Link> : name}
+                <DimensionDetails dimension={groupBy} value={key} name={name} activeKey={report.api_key_ref} onKeyFilter={onKeyFilter} />
               </th>
+              {secondaryGroupBy && <td className="min-w-36 max-w-56 wrap-break-word px-4 py-3">
+                {secondaryName}
+                <DimensionDetails dimension={secondaryGroupBy} value={secondaryKey} name={secondaryName}
+                  activeKey={report.api_key_ref} onKeyFilter={onKeyFilter} />
+              </td>}
               <td className={numberCell}>{group.requests.toLocaleString()}</td>
               <td className={numberCell}>{group.completed_outputs.toLocaleString()}</td>
               {provider && <td className={numberCell}>{formatNanoUsd(group.provider_reported_usd_nanos)}</td>}
               {fixture && <td className={numberCell}>{formatNanoUsd(group.mock_reported_usd_nanos)}</td>}
               {charges && <td className={numberCell}>
                 {groupCharges.length === 0 ? "—" : groupCharges.map((charge) => <div key={`${charge.provider}:${charge.unit}`}>
-                  {groupBy !== "provider" && <span className="block text-xs text-muted">{providerLabel(charge.provider)}</span>}
+                  {groupBy !== "provider" && secondaryGroupBy !== "provider" && <span className="block text-xs text-muted">{providerLabel(charge.provider)}</span>}
                   {formatProviderCharge(charge)}
                 </div>)}
               </td>}
@@ -109,6 +132,19 @@ function GroupTable({ report, requestLink, onKeyFilter }: {
       </table>
     </div>
   );
+}
+
+function DimensionDetails({ dimension, value, name, activeKey, onKeyFilter }: {
+  dimension: UsageGroupBy; value: string | null; name?: string; activeKey?: string; onKeyFilter: (key: string) => void;
+}) {
+  return <>
+    {(dimension === "model" || dimension === "api_key") && value && value !== name &&
+      <span className="mt-0.5 block font-mono text-xs text-muted">{value}</span>}
+    {dimension === "api_key" && value && value !== activeKey &&
+      <button type="button" className="mt-1 block text-xs text-brand hover:underline" onClick={() => onKeyFilter(value)}>
+        Filter to this key
+      </button>}
+  </>;
 }
 
 function groupLabel(groupBy: UsageGroupBy, key: string | null) {

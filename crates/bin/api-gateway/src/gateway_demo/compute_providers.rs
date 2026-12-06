@@ -109,7 +109,7 @@ pub(super) async fn update(
         }
         prior.revision = prior.revision.checked_add(1)
             .ok_or_else(|| ApiError::Internal("routing revision is out of range".into()))?;
-        save_revision(&mut tx, &auth, &account, Some(&project), &prior).await?;
+        save_revision(&mut tx, &auth, &account, Some(&project), &prior, None).await?;
     }
     access::lock_browser_account_admin(&mut tx, &auth, &account).await?;
     tx.commit().await?;

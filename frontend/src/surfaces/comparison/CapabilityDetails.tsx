@@ -40,6 +40,7 @@ export function CapabilityDetails({ capability, compact = false }: {
     ["Output dimensions", output.dimensions?.map(size)],
     ["Output quality", output.qualities],
     ["Output styles", output.styles],
+    ["Image backgrounds", output.backgrounds],
     ["Features", capability.features?.map((feature) => feature.replaceAll("_", " "))],
   ];
   const listedOutputs = outputDetails.filter(([, values]) => values?.length);

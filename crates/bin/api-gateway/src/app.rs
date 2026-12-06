@@ -19,11 +19,13 @@ use crate::handlers::{
   sessions, support::forwarded_client_ip,
 };
 use crate::middleware::trace_context::{self, TraceContext, TRACE_ID_HEADER};
+use crate::middleware::key_network::{self, TrustedProxyIps};
 use crate::state::AppState;
 
 /// Connect the DB, build state + router, and serve until shutdown.
 pub async fn run(mut cfg: config::Config) -> anyhow::Result<()> {
   let role = gateway_demo::ProcessRole::load()?;
+  let trusted_key_proxies = TrustedProxyIps::load()?;
   let scoped = std::env::var_os("TOKENCRAFT_CORE_CATALOG").is_some();
   let is_hosted = scoped && cfg.environment.is_hosted();
   let listen_ip = if is_hosted {
@@ -138,7 +140,10 @@ pub async fn run(mut cfg: config::Config) -> anyhow::Result<()> {
     );
   }
 
-  let app = build_router_inner(state, demo);
+  if let Some(demo) = &demo {
+    demo.observe_catalog_releases(state.pool.clone());
+  }
+  let app = build_router_inner(state, demo, trusted_key_proxies);
   serve(listener, app, role, shutdown).await
 }
 
@@ -202,11 +207,11 @@ async fn shutdown_signal() {
 /// The product router group (auth.md §5). Split-seam kept clean so console/admin/webhooks-in
 /// groups can mount here later.
 pub fn build_router(state: AppState) -> Router {
-  build_router_inner(state, None)
+  build_router_inner(state, None, TrustedProxyIps::default())
 }
 
 fn build_router_inner(
-  state: AppState, demo: Option<gateway_demo::DemoConfig>,
+  state: AppState, demo: Option<gateway_demo::DemoConfig>, trusted_key_proxies: TrustedProxyIps,
 ) -> Router {
   // Browser calls come from the frontend origin (credentials/cookies included), so CORS must name
   // origins explicitly — wildcard + credentials is forbidden by the spec. We allow the configured
@@ -231,8 +236,11 @@ fn build_router_inner(
       HeaderName::from_static(gateway_demo::CLIENT_REF),
       HeaderName::from_static(gateway_demo::APP_REF),
       HeaderName::from_static(gateway_demo::MAX_COST_NANOS),
+      HeaderName::from_static(gateway_demo::CACHE_OPT_IN),
+      HeaderName::from_static(gateway_demo::CACHE_TTL_OPT_IN),
       HeaderName::from_static(gateway_demo::PROVIDER_HEADER),
       HeaderName::from_static(gateway_demo::PROVIDER_PREFERENCE_HEADER),
+      HeaderName::from_static(gateway_demo::ROUTING_METADATA_HEADER),
       HeaderName::from_static(gateway_demo::WEBHOOK_SUBSCRIPTION_ID),
     ]);
   }
@@ -252,9 +260,16 @@ fn build_router_inner(
       HeaderName::from_static(TRACE_ID_HEADER),
       HeaderName::from_static(gateway_demo::X_REQUEST_ID),
       HeaderName::from_static(gateway_demo::X_SHOULD_RETRY),
+      HeaderName::from_static(gateway_demo::RESOLVED_PRESET),
+      HeaderName::from_static(gateway_demo::CACHE_STATUS),
+      HeaderName::from_static(gateway_demo::RESPONSE_HEALING_HEADER),
+      HeaderName::from_static(gateway_demo::CONTEXT_MESSAGES_DROPPED_HEADER),
+      HeaderName::from_static(gateway_demo::TOOL_RESULTS_TRUNCATED_HEADER),
+      HeaderName::from_static(gateway_demo::SERVICE_TIER_HEADER),
       HeaderName::from_static(gateway_demo::NEXT_AFTER_HEADER),
       HeaderName::from_static(gateway_demo::HAS_MORE_HEADER),
       HeaderName::from_static(gateway_demo::SHA256_HEADER),
+      HeaderName::from_static("x-tokencraft-preview-sequence"),
       HeaderName::from_static(gateway_demo::FEED_AS_OF_HEADER),
       HeaderName::from_static(gateway_demo::PUBLICATION_PENDING_HEADER),
       HeaderName::from_static(gateway_demo::EXPORT_PROJECT_HEADER),
@@ -384,6 +399,7 @@ fn build_router_inner(
     .layer(cors)
     .layer(trace)
     .layer(axum::middleware::from_fn(trace_context::scope))
+    .layer(axum::middleware::from_fn_with_state(trusted_key_proxies, key_network::scope))
     .layer(axum::middleware::map_response(crate::middleware::cache_control::apply))
     .with_state(state)
 }

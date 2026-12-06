@@ -11,7 +11,8 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    access::{lock_browser_account_admin, lock_browser_subject, parse_id, recheck_browser_account_admin, Permission},
+    access::{lock_browser_account_admin, lock_browser_account_write, lock_browser_subject, parse_id, recheck_browser_account_admin, Permission},
+    credential_budgets::{self, InitialBudget},
     projects::{audit, managed_project, validate_name, OrganizationQuery},
     requests::validate_client_ref,
 };
@@ -38,6 +39,9 @@ struct KeyMetadata {
     key_prefix: String,
     expires_at: DateTime<Utc>,
     revoked_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workload_binding: Option<String>,
+    lifetime_policy_blocked: bool,
 }
 
 #[derive(Serialize)]
@@ -82,6 +86,8 @@ pub async fn list(
                 key_prefix: row.key_prefix,
                 expires_at: row.expires_at,
                 revoked_at: row.revoked_at,
+                workload_binding: row.workload_binding,
+                lifetime_policy_blocked: row.lifetime_policy_blocked,
             })
             .collect(),
     }))
@@ -98,21 +104,24 @@ pub struct PrincipalInput {
     attach: Option<bool>,
     #[serde(default)]
     bootstrap_default: bool,
+    budget: Option<InitialBudget>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewKeyInput {
     expires_in_days: Option<u16>,
+    /// Copy this project token's configured policy to the newly issued credential.
+    source_key_id: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct IssuedKey {
-    id: GatewayProjectKeyId,
+    pub(super) id: GatewayProjectKeyId,
     principal_id: GatewayPrincipalId,
     key_prefix: String,
-    expires_at: DateTime<Utc>,
-    token: String,
+    pub(super) expires_at: DateTime<Utc>,
+    pub(super) token: String,
 }
 
 pub async fn create_principal(
@@ -125,6 +134,9 @@ pub async fn create_principal(
     let (account, project) = managed_project(&state, &auth, &query, &raw).await?;
     let name = validate_name(&input.name)?;
     validate_client_ref(input.client_ref.as_deref())?;
+    if let Some(budget) = &input.budget {
+        budget.validate()?;
+    }
     let mut scopes: Vec<_> = input
         .scopes
         .into_iter()
@@ -164,6 +176,9 @@ pub async fn create_principal(
         input.expires_in_days,
     )
     .await?;
+    if let Some(budget) = input.budget {
+        credential_budgets::configure_new(&mut tx, &account, &project.id, &issued.id, budget).await?;
+    }
     audit(
         &mut tx,
         &account,
@@ -230,8 +245,14 @@ pub async fn rotate_key(
 ) -> ApiResult<(StatusCode, Json<IssuedKey>)> {
     let (account, project) = managed_project(&state, &auth, &query, &raw).await?;
     let principal = parse_id(&principal, "principal_id")?;
+    let source = input.source_key_id.as_deref().map(|key| parse_id(key, "source_key_id")).transpose()?;
     let mut tx = state.pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-    lock_browser_subject(&mut tx, &auth, &account).await?;
+    if source.is_some() {
+        lock_browser_account_write(&mut tx, &auth, &account).await?;
+        gateway_projects::lock_project_key(&mut *tx, &account, &project.id).await?;
+    } else {
+        lock_browser_subject(&mut tx, &auth, &account).await?;
+    }
     let issued = issue_key(
         &mut tx,
         &account,
@@ -240,6 +261,12 @@ pub async fn rotate_key(
         input.expires_in_days,
     )
     .await?;
+    if let Some(source) = source {
+        if !gateway_projects::credential_budget::inherit_project(&mut *tx, &account, &project.id, &source, &issued.id).await? {
+            return Err(ApiError::NotFound("source project credential not found".into()));
+        }
+        super::project_guardrails::inherit_key_assignment(&mut tx, &auth, &account, &project.id, &source, &issued.id).await?;
+    }
     audit(
         &mut tx,
         &account,
@@ -318,19 +345,30 @@ async fn issue_key(
     principal: GatewayPrincipalId,
     expires_in_days: Option<u16>,
 ) -> ApiResult<IssuedKey> {
+    let days = key_lifetime_days(expires_in_days)?;
+    issue_until(tx, account, project, principal, Utc::now() + Duration::days(i64::from(days))).await
+}
+
+pub(super) fn key_lifetime_days(expires_in_days: Option<u16>) -> ApiResult<u16> {
     let days = expires_in_days.unwrap_or(90);
     if !(1..=365).contains(&days) {
         return Err(ApiError::BadRequest(
             "expires_in_days must be between 1 and 365".into(),
         ));
     }
+    Ok(days)
+}
+
+pub(super) async fn issue_until(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, account: &AccountId, project: &GatewayProjectId,
+    principal: GatewayPrincipalId, expires_at: DateTime<Utc>,
+) -> ApiResult<IssuedKey> {
     let mut random = [0; 32];
     OsRng.fill_bytes(&mut random);
     let token = format!("{PROJECT_KEY_PREFIX}{}", hex::encode(random));
     let key_prefix = token[..PROJECT_KEY_PREFIX.len() + 8].to_owned();
     let id = GatewayProjectKeyId::generate();
-    let expires_at = Utc::now() + Duration::days(i64::from(days));
-    if !gateway_projects::insert_key(
+    let expires_at = gateway_projects::insert_key(
         &mut **tx,
         NewProjectKey {
             id: &id,
@@ -343,9 +381,7 @@ async fn issue_key(
         },
     )
     .await?
-    {
-        return Err(ApiError::NotFound("service principal not found".into()));
-    }
+    .ok_or_else(|| ApiError::NotFound("service principal not found".into()))?;
     Ok(IssuedKey {
         id,
         principal_id: principal,

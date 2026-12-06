@@ -290,6 +290,15 @@ impl CreateMessage {
         });
         Ok((ChatRequest {
             model: self.model,
+            models: None,
+            provider: None,
+            service_tier: None,
+            reasoning: None,
+            reasoning_effort: None,
+            coding_benchmark: None,
+            session_id: None,
+            metadata: None,
+            response_healing: None,
             messages,
             stream: self.stream,
             stream_options: None,
@@ -298,6 +307,11 @@ impl CreateMessage {
             max_completion_tokens: None,
             temperature: self.temperature,
             top_p: self.top_p,
+            frequency_penalty: None,
+            presence_penalty: None,
+            seed: None,
+            logprobs: false,
+            top_logprobs: None,
             tools: self.tools.into_iter().map(|tool| Tool {
                 kind: ToolType::Function,
                 function: FunctionDefinition {
@@ -308,6 +322,9 @@ impl CreateMessage {
             tool_choice,
             parallel_tool_calls: disable_parallel.map(|disabled| !disabled),
             response_format,
+            context_compression: None,
+            tool_result_max_bytes: None,
+            prompt_cache_key: None,
             modalities: Vec::new(),
             audio: None,
             unsupported: BTreeMap::new(),
@@ -346,8 +363,10 @@ impl FromRequestParts<super::AppState> for MessageAccess {
             content((Envelope = "application/json"), (String = "text/event-stream")),
             headers(
                 ("Location" = String, description = "Native request status URL."),
-                ("TokenCraft-Request-Id" = String, description = "Canonical request identifier.")
+                ("TokenCraft-Request-Id" = String, description = "Canonical request identifier."),
+                ("TokenCraft-Chat-Preset" = String, description = "Exact preset revision applied to this message, when selected by model alias.")
             )),
+        (status = 403, description = "Permission error from authorization or project policy, including outbound user text rules.", body = Object),
         (status = 503, description = "Input asset storage is busy or the gateway is temporarily unavailable.", body = Object,
             headers(("Retry-After" = u32, description = "Wait before retrying the same intent and idempotency key, in seconds."))),
         (status = "default", description = "Message request error.", body = Object)

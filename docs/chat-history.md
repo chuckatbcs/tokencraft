@@ -48,6 +48,8 @@ The gateway defaults to `TOKENCRAFT_DEMO_PAYLOAD_KEY` for request content encryp
 
 Archived bundles can contain entries encrypted under different generations. The worker copies their verified ciphertext when sealing. TokenCraft rotates [event archive encryption](event-archives.md#rotate-the-event-archive-key) through its own settings.
 
+[Saved evaluation suite revisions](api-schema.md#save-private-evaluation-suites) also use these content keys. Confirm an older suite revision opens after rotating. Keep its write key in the read list as long as you need that revision. Request-result expiry leaves saved suites intact.
+
 ## Restore from Requests
 
 With gateway restores enabled, open archived content in Requests and select **Restore from cold storage**. Project administrators can also send an empty JSON object to `POST /v1/requests/{id}/content/restore`, using the same account and project query parameters as a history read. The gateway records an audit event and returns HTTP `202` with object counts and restore status. Metadata reads expose the status to authorized request readers. The console updates progress while the restore is pending and keeps the last verified object count through temporary read failures. If the submission response times out, the console checks whether the restore was queued.
@@ -71,6 +73,10 @@ Requests verifies the saved artifact size and SHA-256 before saving the file. Wh
 Use a project key with `requests:read` or an authorized session for reads and retrieval. Client-bound keys stay within their client. For session downloads, pass the same account and project query parameters used for the request. Responses use `Cache-Control: no-store`.
 
 The phase starts at `processing` and moves to `available` at the recorded outcome. At day 30, warm reads stop and the state becomes `archiving`. The worker verifies the encrypted files before removing PostgreSQL payloads and hot artifact references. It retries unsuccessful seals. In the `archived` phase, explicit retrieval serves the saved content from cold storage. It uses the existing request scope and does not restart the provider job. Final chat output is retained as a single result. Stream replay, including its original chunks, is available during the warm window.
+
+After you reveal a retained chat in **Requests**, the input breakdown shows each role's share of the UTF-8 text bytes. Select a role to read its messages in their original request order. The byte counts cover message text. Attachments and tool calls are indicated separately, and provider-reported token counts appear in the request trace.
+
+Project developers and administrators can select **Open in Playground** after revealing supported retained input. The draft uses the original concrete model and client scope. It carries a single image-generation prompt with supported output settings, or a single plain-text user message with supported sampling settings. Review the current settings and estimate before submitting a new request. Drafts stay in this tab's memory and clear on submission, discard, navigation away, a scope change, or expiry. Revealing or opening a draft never runs the model.
 
 At day 395, the API reports `expired` and blocks reads before cleanup. An administrator can remove the content earlier, producing the `removed` phase. Cleanup deletes the archived objects and the gateway publishes a scoped removal signal for [customer data consumers](customer-data.md). Request status, usage, and trace metadata stay available.
 

@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
 import { ArtifactButton } from "@/components/ArtifactButton";
+import { ArtifactImagePreview } from "@/components/ArtifactImagePreview";
 import { Button } from "@/components/ui";
 import { ApiError, isDefiniteClientRejection } from "@/lib/api";
 import { parseRetentionDeadline, scheduleDeadline } from "@/lib/deadline";
 import { errorMessage, gatewayRequest, readGatewayWithBackoff, withProject, type ProjectScope } from "@/lib/gateway";
-import type { ProviderResult } from "@/surfaces/comparison/api";
+import type { ProviderResult, Trace } from "@/surfaces/comparison/api";
+import { retainedDraft, stageRetainedDraft } from "@/surfaces/playground/retainedDraft";
+import { ChatText, RetainedChatMessages, type RetainedChatMessage } from "./RetainedChatMessages";
+import { ResultSources } from "./ResultSources";
+import { TranscriptOutput } from "./TranscriptOutput";
 
 type Phase = "processing" | "available" | "archiving" | "archived" | "expired" | "removed";
 type RestoreProgress = {
@@ -22,7 +28,7 @@ type Metadata = {
   restore?: RestoreProgress;
 };
 type SavedContent = Metadata & {
-  input?: { prompt?: string; messages?: { role: string; content: string }[] };
+  input?: { prompt?: string; messages?: RetainedChatMessage[] };
   result?: ProviderResult["result"];
 };
 
@@ -64,9 +70,11 @@ function accessChanged(error: unknown) {
   return error instanceof ApiError && [401, 403, 404].includes(error.status);
 }
 
-export function ChatHistoryPanel({ scope, id, status, fallback, outputOnly = false }: {
-  scope: ProjectScope; id: string; status: string; fallback: ReactNode; outputOnly?: boolean;
+export function ChatHistoryPanel({ scope, id, status, fallback, outputOnly = false, previewImages = false, reuse }: {
+  scope: ProjectScope; id: string; status: string; fallback: ReactNode; outputOnly?: boolean; previewImages?: boolean;
+  reuse?: { owner: string; trace: Trace };
 }) {
+  const navigate = useNavigate();
   const heading = useId();
   const revealed = useId();
   const { account_id, project_id } = scope;
@@ -280,6 +288,8 @@ export function ChatHistoryPanel({ scope, id, status, fallback, outputOnly = fal
   );
   if (!metadata) return outputOnly ? <p role="status" className="text-sm text-muted">Checking retained output…</p> : null;
   const canRead = readable && cutoff > Date.now();
+  const draft = reuse && !outputOnly && content?.input && canRead && (phase === "available" || phase === "archived")
+    ? retainedDraft(content.input, reuse.trace, phase, cutoff) : undefined;
   const observedDeadline = Number.isFinite(cutoff) && cutoff !== 0 ? new Date(cutoff).toISOString() : null;
   const archiveAt = (phase === "available" && observedDeadline) || metadata.archive_at;
   const expiresAt = (phase === "archived" && observedDeadline) || metadata.expires_at;
@@ -310,13 +320,20 @@ export function ChatHistoryPanel({ scope, id, status, fallback, outputOnly = fal
       </Button>}
       {revealError && <p role="alert" className="text-sm text-rose-600 dark:text-rose-300">{revealError}</p>}
       <div id={revealed} hidden={!canRead || !content} className="space-y-3">
-        {!outputOnly && canRead && content?.input?.messages?.map((message, index) => (
-          <ChatText key={index} label={message.role} text={message.content} />
-        ))}
+        {!outputOnly && canRead && !!content?.input?.messages?.length && <RetainedChatMessages messages={content.input.messages} />}
         {!outputOnly && canRead && content?.input?.prompt && <ChatText label="Prompt" text={content.input.prompt} />}
+        {draft && reuse && <Button type="button" variant="outline" size="sm" onClick={() => {
+          if (stageRetainedDraft(reuse.owner, scope, draft)) {
+            navigate(withProject("/playground", project_id, account_id));
+          }
+        }}>Open in Playground</Button>}
         {canRead && content?.result && ("text" in content.result
-          ? <ChatText label="Result" text={content.result.text} />
-          : <MediaDownloads result={content.result} scope={scope} id={id} archived={phase === "archived"} />)}
+          ? <>
+            <ChatText label="Result" text={content.result.text} />
+            <ResultSources text={content.result.text} citations={content.result.citations} />
+          </>
+          : "inference" in content.result ? <TranscriptOutput inference={content.result.inference} />
+            : <MediaDownloads result={content.result} scope={scope} id={id} archived={phase === "archived"} previewImages={previewImages} />)}
         {outputOnly && canRead && content && !content.result && fallback}
       </div>
     </section>
@@ -365,16 +382,9 @@ function HistoryDate({ label, value }: { label: string; value: string }) {
   </div>;
 }
 
-function ChatText({ label, text }: { label: string; text: string }) {
-  return <div>
-    <h4 className="mb-1 text-xs font-medium capitalize">{label}</h4>
-    <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-surface2/60 p-3 font-mono text-xs leading-5 wrap-anywhere">{text}</pre>
-  </div>;
-}
-
-function MediaDownloads({ result, scope, id, archived }: {
-  result: Exclude<ProviderResult["result"], { text: string }>;
-  scope: ProjectScope; id: string; archived: boolean;
+function MediaDownloads({ result, scope, id, archived, previewImages }: {
+  result: Exclude<ProviderResult["result"], { text: string } | { inference: unknown }>;
+  scope: ProjectScope; id: string; archived: boolean; previewImages: boolean;
 }) {
   const files = "images" in result ? result.images.map((image, index) => (
     { file: image, label: `Image ${index + 1}`, filename: "tokencraft-image" }
@@ -383,14 +393,21 @@ function MediaDownloads({ result, scope, id, archived }: {
     : "audio" in result ? [{ file: result.audio, label: "Audio", filename: "tokencraft-audio" }]
     : [{ file: result.mesh, label: "3D model", filename: "tokencraft-mesh" }];
   const endpoint = `/v1/requests/${encodeURIComponent(id)}${archived ? "/content" : ""}/artifacts`;
+  const preview = previewImages && "images" in result;
   return (
-    <ul className="space-y-1 text-sm" aria-label="Stored outputs">
+    <ul className={preview ? "grid gap-3 text-sm sm:grid-cols-2" : "space-y-1 text-sm"} aria-label="Stored outputs">
       {files.map(({ file, label, filename }) => {
         if (!file.artifact) return null;
         const path = withProject(`${endpoint}/${file.artifact.slot}`, scope.project_id, scope.account_id);
-        return <li key={path}>
-          <ArtifactButton path={path} label={`Download ${label}`} filename={filename}
-            reference={file.artifact} contentType={file.content_type} />
+        const image = preview && "width" in file && !("duration_ms" in file) ? file : null;
+        return <li key={path} className={image ? "min-w-0 overflow-hidden rounded-lg border border-border bg-surface2/50" : undefined}>
+          {image && <ArtifactImagePreview key={file.artifact.sha256} path={path} reference={file.artifact}
+            contentType={file.content_type} alt={`Generated ${label.toLowerCase()}`} />}
+          <div className={image ? "flex flex-wrap items-center justify-between gap-2 p-3 text-xs" : undefined}>
+            <ArtifactButton path={path} label={`Download ${label}`} filename={filename}
+              reference={file.artifact} contentType={file.content_type} />
+            {image && <span className="text-muted">{image.width} × {image.height} · {file.content_type}</span>}
+          </div>
         </li>;
       })}
     </ul>

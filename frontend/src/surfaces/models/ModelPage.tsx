@@ -18,6 +18,7 @@ import { cn } from "@/lib/cn";
 import { apiReferencePath } from "@/surfaces/marketing/api-reference-path";
 import { comparisonApi, type ModelCatalog, type OperationProfile } from "@/surfaces/comparison/api";
 import { CapabilityDetails } from "@/surfaces/comparison/CapabilityDetails";
+import { ModelBenchmarks } from "./ModelBenchmarks";
 import { operationLabels, type OperationCapability, type OperationKind } from "@/lib/operation";
 
 const TABS = ["Overview", "Examples", "Playground", "API", "Changelog"] as const;
@@ -137,6 +138,7 @@ export default function ModelPage() {
               </Card>
             </div>
             <GatewayCapabilities key={model.slug} slug={model.slug} />
+            <ModelBenchmarks models={[model.slug]} modelName={() => model.name} quiet />
           </div>
         )}
 
@@ -290,6 +292,16 @@ function ApiTab({ model }: { model: Model }) {
         <Link className="mt-3 inline-flex items-center gap-2 font-semibold text-brand hover:underline" to={reference}>
           <FileText size={16} aria-hidden /> Read the model API schema
         </Link>
+        {primitive === "video" && (
+          <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2 text-sm">
+            <Link className="font-semibold text-brand hover:underline" to={apiReferencePath("POST", "/v1/videos")}>
+              Queue and download video
+            </Link>
+            <Link className="font-semibold text-brand hover:underline" to={apiReferencePath("GET", "/v1/videos/models/{model}/endpoints")}>
+              Discover project video offers
+            </Link>
+          </div>
+        )}
         {endpoint && example && (
           <>
             <p className="mt-5 text-sm">

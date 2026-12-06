@@ -4,6 +4,7 @@ use ids::{GatewayRequestId, WorkflowRunId, WorkflowUploadId};
 use serde::{Deserialize, Serialize};
 
 use super::super::capabilities::OutputOptions;
+use super::super::decisions::AnswerSpec;
 use super::logic::{self, ConditionOperator, Gate};
 use super::parameters::Constraint;
 
@@ -22,7 +23,13 @@ pub(super) enum Kind {
     Transcription,
     Tool,
     Condition,
+    Approval,
     Select,
+    DateTime,
+    WebSearch,
+    WebFetch,
+    Decision,
+    Rerank,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -150,6 +157,10 @@ pub(super) struct Node {
     pub condition: Option<ConditionOperator>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub select_type: Option<ValueType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_offer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_answer: Option<AnswerSpec>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -190,18 +201,48 @@ pub(super) struct Graph {
 pub(super) enum Output {
     Text { text: String },
     Boolean { value: bool },
+    Integer { value: i64 },
     Image { request_id: ids::GatewayRequestId },
     Video { request_id: ids::GatewayRequestId },
     Audio { request_id: ids::GatewayRequestId },
     Fixture { kind: ValueType },
     Tool { node: String, kind: ValueType },
+    WebSearch {
+        request_id: GatewayRequestId,
+        #[serde(skip)]
+        text: Option<String>,
+    },
+    WebFetch {
+        request_id: GatewayRequestId,
+        #[serde(skip)]
+        text: Option<String>,
+    },
+    Decision {
+        request_id: GatewayRequestId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<AnswerSpec>,
+        #[serde(skip)]
+        value: Option<Value>,
+    },
+    Rerank {
+        request_id: GatewayRequestId,
+        source_step: String,
+        document_count: u16,
+        top_n: u16,
+        #[serde(skip)]
+        text: Option<String>,
+    },
 }
 
 impl Output {
     pub fn value(&self) -> Option<Value> {
         match self {
             Self::Text { text } => Some(Value::Text(text.clone())),
+            Self::WebSearch { text, .. } | Self::WebFetch { text, .. } | Self::Rerank { text, .. } =>
+                text.clone().map(Value::Text),
             Self::Boolean { value } => Some(Value::Boolean(*value)),
+            Self::Integer { value } => Some(Value::Integer(*value)),
+            Self::Decision { value, .. } => value.clone(),
             Self::Image { .. } | Self::Video { .. } | Self::Audio { .. } | Self::Fixture { .. } | Self::Tool { .. } => None,
         }
     }
@@ -221,6 +262,11 @@ const PROMPT: Setting = Setting {
     kind: ValueType::Text,
     required: true,
 };
+const SEARCH_QUERY: Setting = Setting { name: "query", label: "Search query", kind: ValueType::Text, required: true };
+const SEARCH_RESULTS: Setting = Setting { name: "max_results", label: "Maximum search results", kind: ValueType::Integer, required: false };
+const FETCH_URL: Setting = Setting { name: "url", label: "Page URL", kind: ValueType::Text, required: true };
+const DECISION_INPUT: Setting = Setting { name: "input", label: "Decision input", kind: ValueType::Text, required: true };
+const DECISION_QUESTION: Setting = Setting { name: "question", label: "Decision question", kind: ValueType::Text, required: true };
 const ASPECT: Setting = Setting {
     name: "aspect_ratio",
     label: "Aspect ratio",
@@ -322,8 +368,16 @@ const LANGUAGE: Setting = Setting {
 };
 
 impl Kind {
+    pub fn retained_typed_output(self) -> bool {
+        self.is_web_retrieval() || matches!(self, Self::Decision | Self::Rerank)
+    }
+
+    pub fn is_web_retrieval(self) -> bool {
+        matches!(self, Self::WebSearch | Self::WebFetch)
+    }
+
     pub fn is_logic(self) -> bool {
-        matches!(self, Self::Condition | Self::Select)
+        matches!(self, Self::Condition | Self::Select | Self::Approval)
     }
 
     pub fn settings(self) -> &'static [Setting] {
@@ -335,17 +389,21 @@ impl Kind {
             Self::Video => &[PROMPT, ASPECT, DURATION, RESOLUTION, FRAME, LAST_FRAME],
             Self::SpeechSynthesis => &[PROMPT, VOICE],
             Self::Transcription => &[SPEECH_AUDIO, LANGUAGE],
-            Self::Tool | Self::Condition | Self::Select => &[],
+            Self::WebSearch => &[SEARCH_QUERY, SEARCH_RESULTS],
+            Self::WebFetch => &[FETCH_URL],
+            Self::Decision => &[DECISION_INPUT, DECISION_QUESTION],
+            Self::Rerank => &super::rerank::SETTINGS,
+            Self::Tool | Self::Condition | Self::Select | Self::Approval | Self::DateTime => &[],
         }
     }
 
     pub fn output(self) -> ValueType {
         match self {
-            Self::Text | Self::Transcription => ValueType::Text,
+            Self::Text | Self::Transcription | Self::DateTime | Self::WebSearch | Self::WebFetch | Self::Rerank => ValueType::Text,
             Self::SpeechSynthesis => ValueType::Audio,
             Self::Image => ValueType::Image,
             Self::Video => ValueType::Video,
-            Self::Condition => ValueType::Boolean,
+            Self::Condition | Self::Decision | Self::Approval => ValueType::Boolean,
             Self::Tool | Self::Select => ValueType::Media,
         }
     }
@@ -400,6 +458,21 @@ impl Graph {
                 }
                 output.validate().map_err(|_| format!("{} has invalid output settings.", node.title))?;
             }
+            if node.kind == Kind::WebSearch {
+                super::web_search::validate_settings(node)?;
+            }
+            if node.kind == Kind::WebFetch {
+                super::web_fetch::input(node)
+                    .map_err(|_| format!("{} needs a fixed public HTTPS page URL without credentials, a port, query, or fragment.", node.title))?;
+            }
+            if node.kind == Kind::Decision {
+                super::decision::preview(node)?;
+            } else if node.decision_answer.is_some() {
+                return Err(format!("{} cannot set a decision answer format.", node.title));
+            }
+            if node.kind == Kind::Rerank {
+                super::rerank::validate_settings(node)?;
+            }
             if (node.kind == Kind::Condition) != node.condition.is_some()
                 || (node.kind == Kind::Select) != node.select_type.is_some()
                 || node.select_type.is_some_and(|kind| !logic::selectable(kind))
@@ -415,6 +488,9 @@ impl Graph {
             if !identifier(name) || !nodes.contains_key(source.as_str()) {
                 return Err(format!("Output {name} needs a valid source step."));
             }
+            if nodes[source.as_str()].kind == Kind::Select && super::rerank::aliases_ranking(&nodes, source) {
+                return Err(format!("Output {name} needs a direct Rerank output or a text generation step after Select."));
+            }
         }
 
         let mut dependencies = BTreeMap::new();
@@ -426,6 +502,11 @@ impl Graph {
             }
             if node.kind.is_logic() {
                 self.validate_logic(node, &nodes, &mut required)?;
+                dependencies.insert(node.id.as_str(), required);
+                continue;
+            }
+            if node.kind == Kind::DateTime {
+                super::date_time::Clock::from_node(node).map_err(|error| format!("{}: {error}", node.title))?;
                 dependencies.insert(node.id.as_str(), required);
                 continue;
             }
@@ -529,6 +610,8 @@ impl Graph {
             let condition = node.select_condition().ok_or_else(|| format!("{} needs a Condition step.", node.title))?;
             logic::require_condition(condition, nodes).map_err(|error| format!("{}: {error}", node.title))?;
             vec![("condition", ValueType::Boolean), ("on_true", kind), ("on_false", kind)]
+        } else if node.kind == Kind::Approval {
+            Vec::new()
         } else {
             return Err(format!("{} needs valid logic settings.", node.title));
         };
@@ -536,10 +619,16 @@ impl Graph {
         for (name, kind) in inputs {
             let binding = node.settings.get(name)
                 .ok_or_else(|| format!("{} requires {name}.", node.title))?;
-            if node.kind == Kind::Select && kind != ValueType::Text && kind != ValueType::Boolean
+            if node.kind == Kind::Select && !matches!(kind, ValueType::Text | ValueType::Boolean | ValueType::Integer)
                 && !matches!(binding, Binding::Step { .. })
             {
                 return Err(format!("{} requires a connected step for {name}.", node.title));
+            }
+            if let (ValueType::Integer, Binding::Fixed { value: Value::Integer(value) }) = (kind, binding) {
+                if !(-32_000..=32_000).contains(value) {
+                    return Err(format!("{} · {name} needs an integer between -32000 and 32000.", node.title));
+                }
+                continue;
             }
             self.validate_binding(binding, kind, nodes, dependencies)
                 .map_err(|error| format!("{} · {name}. {error}", node.title))?;
@@ -625,7 +714,8 @@ impl Graph {
                 previous
                     .outputs
                     .get(name)
-                    .is_some_and(|old| self.output_kind(step) == previous.output_kind(old))
+                    .is_some_and(|old| self.output_kind(step) == previous.output_kind(old)
+                        && self.retained_output_kind(step) == previous.retained_output_kind(old))
             })
     }
 
@@ -634,6 +724,10 @@ impl Graph {
             .iter()
             .find(|node| node.id == step)
             .map(Node::output)
+    }
+
+    pub fn retained_output_kind(&self, step: &str) -> Option<Kind> {
+        self.nodes.iter().find(|node| node.id == step && node.kind.retained_typed_output()).map(|node| node.kind)
     }
 }
 
@@ -713,6 +807,9 @@ impl Binding {
 impl Node {
     fn valid_model(&self) -> bool {
         let identifier = super::super::catalog::valid_identifier;
+        if !self.kind.retained_typed_output() && self.pinned_offer_id.is_some() {
+            return false;
+        }
         match (&self.tool, self.kind) {
             (Some(tool), Kind::Tool) => {
                 self.max_usd_nanos == 0 && self.model.len() <= 96
@@ -726,14 +823,27 @@ impl Node {
                     && (tool.output.file() || matches!(tool.output, ValueType::Metadata | ValueType::Archive))
             }
             (None, Kind::Tool) | (Some(_), _) => false,
-            (None, kind) if kind.is_logic() => self.max_usd_nanos == 0 && self.model.is_empty(),
+            (None, kind) if kind.is_logic() || kind == Kind::DateTime => self.max_usd_nanos == 0 && self.model.is_empty(),
+            (None, kind) if kind.retained_typed_output() => identifier(&self.model) && self.model != "auto"
+                && self.pinned_offer_id.as_deref().is_some_and(identifier),
             (None, _) => identifier(&self.model) && self.model != "auto",
         }
     }
 
     pub(super) fn output(&self) -> ValueType {
+        if self.kind == Kind::Decision {
+            return match self.decision_spec() {
+                AnswerSpec::Boolean => ValueType::Boolean,
+                AnswerSpec::Choice { .. } => ValueType::Text,
+                AnswerSpec::Score { .. } => ValueType::Integer,
+            };
+        }
         self.select_type.or_else(|| self.tool.as_ref().map(|tool| tool.output))
             .unwrap_or_else(|| self.kind.output())
+    }
+
+    pub(super) fn decision_spec(&self) -> &AnswerSpec {
+        self.decision_answer.as_ref().unwrap_or(&AnswerSpec::Boolean)
     }
 
     pub(super) fn dependencies(&self) -> Vec<String> {
@@ -808,6 +918,24 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_search_cannot_replace_a_published_text_output() {
+        let mut graph: Graph = serde_json::from_value(serde_json::json!({
+            "schema": 1, "title": "Search", "inputs": {}, "max_usd_nanos": 1000,
+            "nodes": [{ "id": "find", "title": "Find sources", "kind": "web_search", "model": "reviewed-search",
+                "pinned_offer_id": "reviewed-offer", "max_usd_nanos": 1000,
+                "settings": { "query": { "source": "fixed", "value": "Review synthetic evidence" } } }],
+            "outputs": { "sources": "find" }
+        })).unwrap();
+        graph.compile().unwrap();
+        let search = graph.clone();
+        graph.nodes[0].kind = Kind::Text;
+        assert_eq!(graph.output_kind("find"), search.output_kind("find"));
+        assert!(search.contract_matches(&search));
+        assert!(!search.contract_matches(&graph));
+        assert!(!graph.contract_matches(&search));
+    }
 
     #[test]
     fn templates_resolve_only_named_values() {

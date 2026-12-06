@@ -4,12 +4,14 @@ import { formatNanoUsd, usd, type Trace } from "@/surfaces/comparison/api";
 import { modalityNames, type Modality } from "@/surfaces/requests/modelOptions";
 import { RequestResult } from "@/surfaces/requests/RequestResult";
 import { fundingLabel, useConsumerCredits } from "@/surfaces/providers/consumerApi";
+import { TokenProbabilityInspector } from "./TokenProbabilityInspector";
+import { LiveImagePreview } from "./LiveImagePreview";
 
 const modalityIcons = { text: FileText, image: FileImage, video: Film, audio: FileAudio, mesh: Box };
 
 type OutputProps = {
   scope: ProjectScope; trace?: Trace; requestId: string | null;
-  submitting: boolean; selectedKind?: Modality; statusError?: string;
+  submitting: boolean; selectedKind?: Modality; statusError?: string; visible?: boolean;
 };
 
 export function PlaygroundOutput(props: OutputProps) {
@@ -17,19 +19,36 @@ export function PlaygroundOutput(props: OutputProps) {
   const managed = trace?.funding?.mode === "managed_credits";
   const wallet = useConsumerCredits(managed ? scope : undefined, trace?.id, trace?.status);
   const charge = wallet?.credits?.request;
-  if (!managed) return <OutputContent {...props} />;
+  const imageUsage = props.submitting ? undefined : trace?.upstream?.image_usage;
+  if (!managed && !imageUsage) return <OutputContent {...props} />;
   return <div className="flex flex-1 flex-col gap-3">
-    <p className="text-xs text-muted" role="status">
+    {managed && <p className="text-xs text-muted" role="status">
       {charge?.status === "captured" ? `TokenCraft charged ${formatNanoUsd(charge.charged_usd_nanos)}`
         : charge?.status === "held" ? `TokenCraft reserved ${formatNanoUsd(charge.amount_usd_nanos)}`
         : charge?.status === "released" ? "TokenCraft released the reservation"
         : wallet ? "Request charge unavailable" : "Checking request charge…"}
-    </p>
+    </p>}
+    {imageUsage && <section aria-label="Provider-reported image token usage" className="space-y-2 rounded-lg border border-border px-3 py-2 text-xs">
+      <h3 className="font-medium">Provider-reported image token usage</h3>
+      <dl className="flex flex-wrap gap-x-5 gap-y-2">
+        <div><dt className="text-muted">Input</dt><dd className="font-mono">{imageUsage.input_tokens.toLocaleString()}</dd></div>
+        <div><dt className="text-muted">Output</dt><dd className="font-mono">{imageUsage.output_tokens.toLocaleString()}</dd></div>
+        <div><dt className="text-muted">Total</dt><dd className="font-mono">{imageUsage.total_tokens.toLocaleString()}</dd></div>
+      </dl>
+      {imageUsage.input_tokens_details && <p className="text-muted">
+        {[
+          imageUsage.input_tokens_details.image_tokens === undefined ? undefined
+            : `${imageUsage.input_tokens_details.image_tokens.toLocaleString()} image input tokens`,
+          imageUsage.input_tokens_details.text_tokens === undefined ? undefined
+            : `${imageUsage.input_tokens_details.text_tokens.toLocaleString()} text input tokens`,
+        ].filter(Boolean).join(" · ")}
+      </p>}
+    </section>}
     <OutputContent {...props} />
   </div>;
 }
 
-function OutputContent({ scope, trace, requestId, submitting, selectedKind, statusError }: OutputProps) {
+function OutputContent({ scope, trace, requestId, submitting, selectedKind, statusError, visible }: OutputProps) {
   if (submitting) return <OutputState pending title="Submitting request" />;
   if (!trace) {
     if (statusError) return <OutputState title="Request status unavailable" />;
@@ -41,6 +60,9 @@ function OutputContent({ scope, trace, requestId, submitting, selectedKind, stat
     case "queued":
       return <OutputState pending title="Queued for execution" details="The waterfall updates as work is dispatched." />;
     case "running":
+      if (trace.image_previews && visible !== false && !statusError) {
+        return <LiveImagePreview scope={scope} id={trace.id} clientRef={trace.client_ref} />;
+      }
       return <OutputState pending title="Generating output" details="Follow the waterfall for recorded steps." />;
     case "failed":
       return <OutputState title="Request failed" details={trace.funding?.mode === "provider_account"
@@ -69,7 +91,9 @@ function OutputContent({ scope, trace, requestId, submitting, selectedKind, stat
       </dl>
       {trace.upstream?.result_expires_at ? (
         <RequestResult key={JSON.stringify([scope.account_id, scope.project_id, trace.id, trace.upstream.result_expires_at])}
-          scope={scope} id={trace.id} expiresAt={trace.upstream.result_expires_at} autoLoad />
+          scope={scope} id={trace.id} expiresAt={trace.upstream.result_expires_at} autoLoad
+          transparentImages={trace.applied_output?.background === "transparent"}
+          renderTextDetails={(result) => <TokenProbabilityInspector evidence={result.logprobs} />} />
       ) : fixture ? <FixtureResult result={fixture} /> : <p className="text-sm text-muted">No stored output is available for this request.</p>}
     </div>
   );

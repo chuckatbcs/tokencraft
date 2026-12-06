@@ -63,7 +63,7 @@ function credentialError(error: unknown, operation: "read" | "write") {
   if (error instanceof ApiError) {
     if (error.status === 0) return "The gateway is unreachable. Try again when it reconnects.";
     if ([401, 403, 404].includes(error.status)) return "Credential settings are unavailable for this account or project.";
-    if (error.status === 400 && operation === "write") return "Check the key format and try again.";
+    if (error.status === 400 && operation === "write") return "Check the key format and the selected models for this binding.";
     if (error.status === 409) {
       return error.code === "provider_credential_unavailable"
         ? "This binding is unavailable. Refresh the provider inventory."
@@ -85,6 +85,8 @@ function ProviderKeyPanel({ scope, refresh = 0, onChange }: Omit<ProviderKeysPro
   const [loadError, setLoadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
+  const [modelAccess, setModelAccess] = useState("preserve");
+  const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const saving = useRef(false);
 
   useEffect(() => {
@@ -105,6 +107,8 @@ function ProviderKeyPanel({ scope, refresh = 0, onChange }: Omit<ProviderKeysPro
   const fixture = !connector && keys?.mode !== "live";
   const fallback = keys?.organization_default;
   const inherits = !latest || latest.status === "inheriting";
+  const currentModels = inherits ? fallback?.allowed_models : latest?.allowed_models;
+  const availableModels = connector ? keys?.available_models : undefined;
   const disabled = pending || loading || !!loadError;
 
   async function change(action: () => Promise<void>, confirmation: string) {
@@ -131,9 +135,10 @@ function ProviderKeyPanel({ scope, refresh = 0, onChange }: Omit<ProviderKeysPro
     event.preventDefault();
     const form = event.currentTarget;
     const key = new FormData(form).get("provider_key");
-    if (typeof key !== "string" || disabled || saving.current) return;
+    if (typeof key !== "string" || disabled || saving.current || (modelAccess === "restrict" && !selectedModels.length)) return;
+    const allowedModels = modelAccess === "restrict" ? selectedModels : modelAccess === "all" ? null : undefined;
     form.reset();
-    await change(() => projectsApi.saveProviderKey(scope, latest?.version ?? 0, key),
+    await change(() => projectsApi.saveProviderKey(scope, latest?.version ?? 0, key, allowedModels),
       latest?.status === "active" ? "Key rotated." : "Key saved.");
   }
 
@@ -148,7 +153,8 @@ function ProviderKeyPanel({ scope, refresh = 0, onChange }: Omit<ProviderKeysPro
           </h3>
           <p className="mt-1 text-sm text-muted">
             {organization ? "Applies to projects that inherit this key." : "Choose a key for this project’s requests."}
-            {latest?.status === "active" && " Queued requests keep their saved version after rotation."}
+            {latest?.status === "active" && " Existing requests keep their saved key version after rotation."}
+            {connector && availableModels && " Tighter model restrictions apply before any new send."}
           </p>
         </div>
         {!organization && inherits && keys && (
@@ -168,7 +174,35 @@ function ProviderKeyPanel({ scope, refresh = 0, onChange }: Omit<ProviderKeysPro
               minLength={connector ? 16 : fixture ? 9 : 25} maxLength={fixture ? 64 : 128}
               required disabled={disabled} />
           </label>
-          <Button className="rounded-md" type="submit" disabled={disabled}>
+          {availableModels && <fieldset className="basis-full space-y-2" disabled={disabled}>
+            <legend className="text-sm font-medium">Credential model access</legend>
+            {currentModels && <p className="wrap-anywhere text-sm text-muted">Current allowlist · {currentModels.join(", ")}</p>}
+            <label className="block max-w-md space-y-1 text-sm">
+              Model access on save
+              <Select value={modelAccess} onValueChange={(value) => {
+                setModelAccess(value);
+                if (value === "restrict" && modelAccess !== "restrict") {
+                  setSelectedModels((currentModels ?? []).filter((model) => availableModels.includes(model)));
+                }
+              }}>
+                <option value="preserve">Preserve current access</option>
+                <option value="restrict">Allow selected models</option>
+                <option value="all">Allow all binding models</option>
+              </Select>
+            </label>
+            {modelAccess === "restrict" && <div className="max-h-48 space-y-1 overflow-y-auto rounded-md border border-border p-2">
+              {availableModels.map((model) => <label key={model} className="flex min-w-0 items-start gap-2 text-sm">
+                <input type="checkbox" className="mt-1 accent-brand" checked={selectedModels.includes(model)}
+                  onChange={(event) => {
+                    const checked = event.currentTarget.checked;
+                    setSelectedModels((previous) => checked
+                      ? [...previous, model] : previous.filter((item) => item !== model));
+                  }} />
+                <span className="wrap-anywhere">{model}</span>
+              </label>)}
+            </div>}
+          </fieldset>}
+          <Button className="rounded-md" type="submit" disabled={disabled || (modelAccess === "restrict" && !selectedModels.length)}>
             {pending ? "Updating…" : latest?.status === "active" ? "Rotate key" : "Save key"}
           </Button>
         </form>}
@@ -182,6 +216,9 @@ function ProviderKeyPanel({ scope, refresh = 0, onChange }: Omit<ProviderKeysPro
         {keys && keys.versions.length > 0 && <ul className="divide-y divide-border" aria-label="Provider key versions">
           {keys.versions.map((key) => <li key={key.version} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
             <span>Version {key.version} <time className="ml-2 text-xs text-muted" dateTime={key.created_at}>{new Date(key.created_at).toLocaleDateString()}</time></span>
+            {key.status !== "inheriting" && key.allowed_models !== undefined && <span className="basis-full wrap-anywhere text-xs text-muted">
+              {key.allowed_models ? `Allowed models · ${key.allowed_models.join(", ")}` : "All binding models"}
+            </span>}
             <div className="flex flex-wrap items-center gap-2">
               <Badge tone={key.status === "active" ? "green" : "muted"} className="capitalize">{key.status}</Badge>
               {(key.status === "active" || key.status === "retiring" || key.status === "unavailable") &&
