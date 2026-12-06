@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use ids::{GatewayBatchId, GatewayRequestId};
 
 mod begin_batch;
+pub mod chat;
 mod claim_batch;
 mod finish_batch_attempt;
 mod get_batch;

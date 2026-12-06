@@ -34,7 +34,8 @@ pub async fn find_admission<'e, E: PgExecutor<'e>>(
 ) -> sqlx::Result<Option<Admission>> {
     sqlx::query_as!(
         Admission,
-        r#"SELECT id AS "id: GatewayRequestId", intent_digest, trace_id
+        r#"SELECT id AS "id: GatewayRequestId", intent_digest, trace_id, quote->>'resolved_model' AS resolved_model,
+                  quote->'context_compression' AS "context_compression?", quote->'tool_result_clipping' AS "tool_result_clipping?"
            FROM gateway_requests WHERE account_id = $1 AND project_id = $2 AND actor_id = $3 AND idempotency_digest = $4
              AND ($5::text IS NULL OR client_ref = $5)"#,
         key.scope.account.as_str(), key.scope.project.as_str(), key.actor_id, key.idempotency_digest, key.scope.client_ref,

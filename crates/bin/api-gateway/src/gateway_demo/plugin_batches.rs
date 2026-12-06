@@ -183,6 +183,10 @@ async fn enqueue_items(
             Err(ApiError::Conflict(_)) => (None, Some("conflict")),
             Err(ApiError::QuoteStale) => (None, Some("quote_stale")),
             Err(ApiError::BudgetExceeded) => (None, Some("monthly_budget_exceeded")),
+            Err(ApiError::ScopeBudgetExceeded) => (None, Some("scope_budget_exceeded")),
+            Err(ApiError::ClientBudgetExceeded) => (None, Some("client_budget_exceeded")),
+            Err(ApiError::CredentialBudgetExceeded) => (None, Some("credential_budget_exceeded")),
+            Err(ApiError::PrincipalBudgetExceeded) => (None, Some("principal_budget_exceeded")),
             Err(ApiError::ProviderCredentialUnavailable) => {
                 (None, Some("provider_credential_unavailable"))
             }

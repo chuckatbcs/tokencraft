@@ -11,10 +11,11 @@ use db_queries::{
         monthly_budget::{self, MonthlyBudget},
         RequestScope,
     },
+    gateway_projects::principal_budget::BudgetPeriod,
     gateway_routing_policies as storage,
 };
 use enums::{AuditEvent, MemberRole};
-use ids::{AccountId, GatewayProjectId};
+use ids::{AccountId, GatewayPrincipalId, GatewayProjectId, GatewayProjectKeyId};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -95,8 +96,8 @@ pub async fn scoped_quote(
     let target = query.pinned_offer_id.as_deref().map_or(QuoteTarget::Any, QuoteTarget::Offer);
     let mut quote = reads.routing(&state.pool, async |connection| {
         super::operation_assets::verify_in(&mut *connection, scope, &access, input.operation.as_mut()).await?;
-        super::chat_input::validate_scoped_asset_quote(&input)?;
-        let policies = Policies::load(&mut *connection, scope).await?;
+        super::chat_input::validate_scoped_asset_quote(&input, providers.as_deref())?;
+        let policies = Policies::load_for(&mut *connection, scope, &access).await?;
         let availability = RouteAvailability::load(&mut *connection, AvailabilityInput {
             scope, catalog: &catalog, providers: providers.as_deref(), quote: &input, policies: &policies,
         }).await?;
@@ -135,26 +136,47 @@ pub struct PolicyView {
     revision: Revision,
     #[serde(skip_serializing_if = "Option::is_none")]
     monthly_budget: Option<MonthlyBudget>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    budget_windows: Vec<BudgetWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     active_requests: Option<ActiveRequests>,
+}
+
+#[derive(Serialize)]
+struct BudgetWindow {
+    period: BudgetPeriod,
+    limit_usd_nanos: i64,
+    reserved_usd_nanos: String,
+    resets_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 async fn view(
     conn: &mut sqlx::PgConnection,
     account: &AccountId,
     project: Option<&GatewayProjectId>,
-    revision: Revision,
+    mut revision: Revision,
 ) -> ApiResult<PolicyView> {
-    let monthly_budget = match revision.policy.monthly_estimated_budget_usd_nanos {
+    let limits = revision.policy.scope_budgets();
+    let monthly_budget = match limits.monthly {
         Some(limit) => Some(monthly_budget::usage(&mut *conn, account, project, None, Some(limit)).await?),
         None => None,
     };
+    let mut budget_windows = Vec::new();
+    for (period, limit) in limits.periodic() {
+        let usage = monthly_budget::scope_usage(&mut *conn, account, project, limit, period).await?;
+        budget_windows.push(BudgetWindow {
+            period, limit_usd_nanos: limit, reserved_usd_nanos: usage.reserved_usd_nanos, resets_at: usage.resets_at,
+        });
+    }
     let active_requests = if revision.policy.active_request_limits.is_empty() {
         None
     } else {
         Some(active_requests::usage(&mut *conn, account, project).await?)
     };
-    Ok(PolicyView { revision, monthly_budget, active_requests })
+    // Service principal rules are edited and read through their scoped management route.
+    revision.policy.principal_guardrails.clear();
+    revision.policy.project_guardrails = Default::default();
+    Ok(PolicyView { revision, monthly_budget, budget_windows, active_requests })
 }
 
 #[utoipa::path(
@@ -201,8 +223,8 @@ pub(super) async fn scoped_model_quote(
     let catalog = catalog.current();
     let mut quote = reads.routing(&state.pool, async |connection| {
         super::operation_assets::verify_in(&mut *connection, scope, &access, input.operation.as_mut()).await?;
-        super::chat_input::validate_scoped_asset_quote(&input)?;
-        let policies = Policies::load(&mut *connection, scope).await?;
+        super::chat_input::validate_scoped_asset_quote(&input, providers.as_deref())?;
+        let policies = Policies::load_for(&mut *connection, scope, &access).await?;
         let availability = RouteAvailability::load(&mut *connection, AvailabilityInput {
             scope, catalog: &catalog, providers: providers.as_deref(), quote: &input, policies: &policies,
         }).await?;
@@ -236,6 +258,7 @@ pub async fn update(
     Json(mut update): Json<PolicyUpdate>,
 ) -> ApiResult<Json<PolicyView>> {
     let (account, project) = managed_target(&state, &auth, query).await?;
+    update.policy.validate_layer(project.is_some())?;
     update.policy.validate(&catalog.current())?;
     let mut tx = state.pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
     access::lock_browser_account_write(&mut tx, &auth, &account).await?;
@@ -245,15 +268,18 @@ pub async fn update(
             "routing policy changed; reload its current revision".into(),
         ));
     }
-    update.policy.connection_projects.clone_from(&prior.policy.connection_projects);
-    update.policy.excluded_connections.clone_from(&prior.policy.excluded_connections);
-    update.policy.compute_order.clone_from(&prior.policy.compute_order);
+    update.policy.keep_managed_fields(&prior.policy);
     let next = prior.next(update.policy)?;
-    save_revision(&mut tx, &auth, &account, project.as_ref(), &next).await?;
+    save_revision(&mut tx, &auth, &account, project.as_ref(), &next, None).await?;
     let report = view(&mut tx, &account, project.as_ref(), next).await?;
     access::lock_browser_account_admin(&mut tx, &auth, &account).await?;
     tx.commit().await?;
     Ok(Json(report))
+}
+
+pub(super) enum PolicyAuditTarget<'a> {
+    Principal(&'a GatewayPrincipalId),
+    Credential(&'a GatewayProjectKeyId),
 }
 
 /// Append the revision and its audit record under the account write lock.
@@ -263,6 +289,7 @@ pub(super) async fn save_revision(
     account: &AccountId,
     project: Option<&GatewayProjectId>,
     next: &Revision,
+    target: Option<PolicyAuditTarget<'_>>,
 ) -> ApiResult<()> {
     let encoded = serde_json::to_value(&next.policy)
         .map_err(|_| ApiError::Internal("could not encode routing policy".into()))?;
@@ -275,13 +302,18 @@ pub(super) async fn save_revision(
         &auth.user.id,
     )
     .await?;
+    let (target_type, target_id) = match target {
+        Some(PolicyAuditTarget::Principal(id)) => ("gateway_service_principal", id.as_str()),
+        Some(PolicyAuditTarget::Credential(id)) => ("gateway_project_key", id.as_str()),
+        None => ("gateway_routing_policy", project.map_or(account.as_str(), GatewayProjectId::as_str)),
+    };
     projects::audit(
         tx,
         account,
         &auth.user.id,
         AuditEvent::GatewayRoutingPolicyChanged,
-        "gateway_routing_policy",
-        project.map_or(account.as_str(), GatewayProjectId::as_str),
+        target_type,
+        target_id,
     )
     .await
 }
@@ -313,6 +345,7 @@ pub async fn preview(
     let (account, project) = managed_target(&state, &auth, query).await?;
     let project = project.ok_or_else(|| ApiError::BadRequest("project_id is required".into()))?;
     let catalog = catalog.current();
+    draft.policy.validate_layer(matches!(draft.layer, Layer::Project))?;
     draft.policy.validate(&catalog)?;
     let scope = RequestScope {
         account: &account,
@@ -325,9 +358,7 @@ pub async fn preview(
             Layer::Organization => &mut policies.organization,
             Layer::Project => &mut policies.project,
         };
-        draft.policy.connection_projects.clone_from(&proposed.policy.connection_projects);
-        draft.policy.excluded_connections.clone_from(&proposed.policy.excluded_connections);
-        draft.policy.compute_order.clone_from(&proposed.policy.compute_order);
+        draft.policy.keep_managed_fields(&proposed.policy);
         *proposed = proposed.next(draft.policy)?;
         let availability = RouteAvailability::load(&mut *connection, AvailabilityInput {
             scope, catalog: &catalog, providers: providers.as_deref(), quote: &draft.input, policies: &policies,

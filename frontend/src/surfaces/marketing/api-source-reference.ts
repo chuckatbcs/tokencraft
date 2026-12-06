@@ -271,21 +271,41 @@ const policy = object({
   defaults: bounds, limits: bounds, offer_overrides: map(object({ max_relative_error_bps: integer })),
   allowed_providers: nullable(array(string)), preferred_providers: nullable(array(string)),
   route_ranking: nullable(choice("price", "recent_reliability", "cost_per_completion")),
+  chat_provider_routing: nullable(object({
+    sort: ref("ChatProviderSort"), enforce: boolean,
+  }, ["enforce"])),
+  chat_content_rules: described(array(object({
+    id: { type: "string", minLength: 1, maxLength: 40, pattern: "^[a-z][a-z0-9_-]{0,39}$" },
+    pattern: { type: "string", minLength: 1, maxLength: 256 },
+    action: { ...choice("block", "redact"), default: "block" },
+  }, ["action"])), "Up to eight rules at each organization or project layer. A matching block takes precedence over redaction. Omit to preserve rules or send an empty array to clear the current layer."),
+  chat_sensitive_info: described(object({
+    email: choice("block", "redact"), ipv4: choice("block", "redact"), payment_card: choice("block", "redact"),
+    us_phone: choice("block", "redact"), us_ssn: choice("block", "redact"),
+  }, ["email", "ipv4", "payment_card", "us_phone", "us_ssn"]), "Locally block or redact detected sensitive user text. Applies at both the organization and project layers. Omit to preserve the configured detectors or use an empty object to clear the current layer."),
   min_quality: nullable(integer), advisor_enabled: nullable(boolean), min_usage_accounts: nullable(integer),
   monthly_estimated_budget_usd_nanos: nullable(int64),
+  periodic_estimated_budgets_usd_nanos: described(object({
+    daily: nullable(int64), weekly: nullable(int64), lifetime: nullable(int64),
+  }, ["daily", "weekly", "lifetime"]), "Estimated USD nanos. Omit to preserve existing windows. An empty object clears all additional limits."),
   active_request_limits: object({ total: nullable(integer), by_provider: map(integer) }, ["total", "by_provider"]),
   data_requirements: nullable(ref("DataRequirements")),
   excluded_connections: array(string), compute_order: map(array(string)), connection_projects: map(nullable(array(string))),
-}, ["defaults", "limits", "offer_overrides", "allowed_providers", "preferred_providers", "route_ranking", "min_quality",
-  "advisor_enabled", "min_usage_accounts", "monthly_estimated_budget_usd_nanos", "active_request_limits", "data_requirements",
+}, ["defaults", "limits", "offer_overrides", "allowed_providers", "preferred_providers", "route_ranking", "chat_provider_routing", "chat_content_rules", "chat_sensitive_info", "min_quality",
+  "advisor_enabled", "min_usage_accounts", "monthly_estimated_budget_usd_nanos", "periodic_estimated_budgets_usd_nanos",
+  "active_request_limits", "data_requirements",
   "excluded_connections", "compute_order", "connection_projects"]);
 const policyView = object({
   revision, policy,
   monthly_budget: described(object({ reserved_usd_nanos: usdNanos, limit_usd_nanos: nullable(int64), resets_at: timestamp }),
     "Present when the selected layer has a configured monthly estimated budget."),
+  budget_windows: described(array(object({
+    period: choice("daily", "weekly", "lifetime"), reserved_usd_nanos: usdNanos, limit_usd_nanos: int64,
+    resets_at: nullable(timestamp),
+  })), "Additional configured reservation windows. Lifetime has no reset."),
   active_requests: described(object({ total: int64, by_provider: map(int64) }),
     "Present when the selected layer has active-request limits."),
-}, ["monthly_budget", "active_requests"]);
+}, ["monthly_budget", "budget_windows", "active_requests"]);
 const accessChange = union(
   object({ kind: literal("share"), projects: described(nullable(array(string)), "Null shares with all projects.") }, ["projects"]),
   object({ kind: literal("exclude"), excluded: boolean }),
@@ -333,7 +353,7 @@ const policyOperations = [
   }),
   route("put", "/v1/routing-policy", gateway("routing_settings"), "Update routing policy", {
     auth: admin, params: routingScope, body: json(object({ expected_revision: revision, policy })),
-    description: "Updates the selected layer. Sharing, exclusions, and compute target order use their own endpoints.",
+    description: "Updates the selected layer. Default chat provider sorting is configured on the project layer. Sharing, exclusions, and compute target order use their own endpoints.",
     responses: { 200: reply("Saved policy and revision.", policyView), 400: invalid, 409: revisionConflict },
   }),
   route("post", "/v1/routing-policy/preview", gateway("routing_settings"), "Preview a routing policy change", {
@@ -396,14 +416,16 @@ const modelRequest = object({
   status: choice("queued", "running", "succeeded", "canceled", "failed", "awaiting_reconciliation"),
   can_cancel: boolean, dispatch_paused: boolean, recheck: ref("ProviderRecheck"), correlation: ref("TraceCorrelation"),
   client_budget: ref("AppliedClientBudget"), model: string, estimated_usd_nanos: nullable(int64),
-  routing: nullable(ref("Resolution")), chat_options: ref("ChatOptions"), mock_reported_usd_nanos: nullable(int64),
+  routing: nullable(ref("Resolution")), chat_options: ref("ChatOptions"), context_compression: ref("AppliedChatContextCompression"),
+  tool_result_clipping: ref("ChatToolResultClipping"),
+  mock_reported_usd_nanos: nullable(int64),
   mock_result: nullable(ref("MockRequestResult")), supplier_settlement: nullable(ref("SupplierSettlement")), content_removed_at: timestamp,
   upstream: nullable(object({
     result_expires_at: nullable(timestamp), reported_usd_nanos: nullable(usdNanos), provider_charge: ref("ProviderChargeView"),
     input_tokens: nullable(integer), output_tokens: nullable(integer), finish_reason: nullable(string),
     queue_state: nullable(string), result_observed_at: timestamp,
   }, ["provider_charge", "result_observed_at"])),
-}, ["app_ref", "dispatch_paused", "recheck", "correlation", "client_budget", "content_removed_at"]);
+}, ["app_ref", "dispatch_paused", "recheck", "correlation", "client_budget", "context_compression", "tool_result_clipping", "content_removed_at"]);
 
 const oauthError = object({ error: string });
 const oauthClient = {

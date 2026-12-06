@@ -28,6 +28,7 @@ The launcher starts a private PostgreSQL cluster, applies migrations, starts the
 - [Set up the gateway and submit an image](docs/setup.md)
 - [Start with your own catalog and provider bindings](docs/setup.md#start-with-a-reviewed-catalog)
 - [Build and run the browser console](docs/setup.md#browser-console)
+- [Use the Python SDK](sdk/python/README.md)
 - [Deploy your own gateway behind HTTPS](docs/deployment.md#run-behind-an-https-ingress)
 - [Configure optional prepaid credits and sandbox checkout](docs/commerce.md)
 - [Browse all documentation](docs/README.md)

@@ -7,11 +7,16 @@ use serde::{Deserialize, Serialize};
 use super::{
     access::Access,
     catalog::{digest, Catalog},
+    chat::provider_routing::{PerformanceTargets, ProviderRouting, Sort},
     providers::ProviderRuntime,
     quote::{Candidate, Quote, Reason, Workload},
     routing_policy::RouteRanking,
 };
 use crate::error::{ApiError, ApiResult};
+
+mod balanced;
+pub(super) mod effective_cost;
+mod tool_quality;
 
 const WINDOW_DAYS: i32 = 7;
 const MINIMUM_SAMPLES: i64 = 20;
@@ -34,6 +39,52 @@ pub(super) struct OfferPerformance {
     pub latency_basis: Option<LatencyBasis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<CostEvidence>,
+    /// Additional timing evidence available on authorized chat comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatPerformanceEvidence>,
+    /// Relative score recorded when balanced routing used comparable observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balanced: Option<balanced::BalancedRouteScore>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub(super) struct ChatPerformanceEvidence {
+    /// Time from the provider send boundary to successful completion.
+    completion: ChatLatencyDistribution,
+    /// Time from provider send to the first payload durably stored by the streaming gateway.
+    first_output: ChatLatencyDistribution,
+    /// Provider-reported completion tokens divided by send-to-completion seconds.
+    throughput: ChatThroughputDistribution,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub(super) struct ChatLatencyDistribution {
+    samples: i64,
+    p90_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub(super) struct ChatThroughputDistribution {
+    samples: i64,
+    p10_tokens_per_second: Option<f64>,
+    p50_tokens_per_second: Option<f64>,
+}
+
+fn chat_distributions(row: &route_performance::RouteOutcome) -> Option<ChatPerformanceEvidence> {
+    let completion_samples = row.completion_samples?;
+    let first_output_samples = row.first_output_samples?;
+    let throughput_samples = row.throughput_samples?;
+    let latency = |samples: i64, p90_ms: Option<i64>| ChatLatencyDistribution { samples,
+        p90_ms: p90_ms.filter(|_| samples >= MINIMUM_SAMPLES) };
+    Some(ChatPerformanceEvidence {
+        completion: latency(completion_samples, row.completion_p90_ms),
+        first_output: latency(first_output_samples, row.first_output_p90_ms),
+        throughput: ChatThroughputDistribution {
+            samples: throughput_samples,
+            p10_tokens_per_second: row.throughput_p10.filter(|_| throughput_samples >= MINIMUM_SAMPLES),
+            p50_tokens_per_second: row.throughput_p50.filter(|_| throughput_samples >= MINIMUM_SAMPLES),
+        },
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
@@ -122,6 +173,32 @@ pub(super) struct PerformanceWindow {
     pub minimum_samples: i64,
     pub maximum_samples: i64,
     pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets_outcome: Option<PerformanceTargetsOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_cost_fallback: Option<effective_cost::Fallback>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ChatPerformanceTargetsOutcome)]
+pub(super) enum PerformanceTargetsOutcome {
+    /// At least one eligible comparable offer met every requested target.
+    Met,
+    /// Every comparable offer missed a measured target. Keep ordinary routing order.
+    NoMatch,
+    /// No offer met every target and at least one offer had incomplete evidence.
+    InsufficientEvidence,
+}
+
+impl PerformanceTargetsOutcome {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Met => "Eligible route met the requested targets",
+            Self::NoMatch => "No comparable route met the targets",
+            Self::InsufficientEvidence => "Insufficient evidence to match the targets",
+        }
+    }
 }
 
 /// Attach recent outcomes and apply the configured ranking to the highest-priority eligible group.
@@ -133,6 +210,32 @@ pub(super) async fn rank<'e>(
     quote: Quote,
 ) -> ApiResult<Quote> {
     observe_and_rank(exec, scope, catalog, providers, quote, false).await
+}
+
+pub(super) async fn rank_with_tool_quality(
+    connection: &mut sqlx::PgConnection,
+    scope: RequestScope<'_>,
+    catalog: &Catalog,
+    providers: Option<&ProviderRuntime>,
+    mut quote: Quote,
+    cohort: Option<&str>,
+) -> ApiResult<Quote> {
+    let sort = quote.performance_sort();
+    let effective_cost_fallback = match sort {
+        Some(Sort::ToolQuality) => {
+            if let (Some(runtime), Some(cohort)) = (providers, cohort) {
+                tool_quality::attach(connection, scope, catalog, runtime, &mut quote, cohort).await?;
+            }
+            None
+        }
+        Some(Sort::EffectiveCost) => effective_cost::attach(connection, scope, catalog, providers, &mut quote).await?,
+        _ => None,
+    };
+    let mut quote = rank(connection, scope, catalog, providers, quote).await?;
+    if let Some(window) = quote.performance_window.as_mut().filter(|window| sort == Some(Sort::EffectiveCost) && !window.applied) {
+        window.effective_cost_fallback = effective_cost_fallback.or(Some(effective_cost::Fallback::InsufficientUsageEvidence));
+    }
+    Ok(quote)
 }
 
 pub(super) async fn for_comparison<'e>(
@@ -164,8 +267,17 @@ async fn observe_and_rank<'e>(
     let include_cost = !chat && strategy == RouteRanking::CostPerCompletion && quote.pinned_offer_id.is_none();
     let rank_outcomes = quote.pinned_offer_id.is_none()
         && (strategy == RouteRanking::RecentReliability || include_cost);
+    let provider_routing = quote.provider_routing.as_ref();
+    let performance_sort = quote.performance_sort();
+    let performance_targets = provider_routing.and_then(ProviderRouting::performance_targets);
+    let effective_sort = performance_sort == Some(Sort::EffectiveCost);
+    let measure_chat = performance_sort.is_some_and(|sort| !matches!(sort, Sort::ToolQuality | Sort::EffectiveCost)) || performance_targets.is_some();
+    let performance_primary = measure_chat.then(|| quote.selected_candidate()).flatten();
     let thresholds = quote.input.offer_thresholds;
-    if quote.selected_offer_id.is_none() || (!rank_outcomes && !compare_by_price && thresholds.is_none()) {
+    if quote.selected_offer_id.is_none()
+        || (!rank_outcomes && !compare_by_price && thresholds.is_none() && !measure_chat && !effective_sort
+            && performance_sort != Some(Sort::ToolQuality))
+    {
         return Ok(quote);
     }
     // A price comparison only needs the displayed rows. Hard thresholds need every eligible candidate.
@@ -175,7 +287,8 @@ async fn observe_and_rank<'e>(
         .candidates
         .iter()
         .filter(|candidate| candidate.reason == Reason::Eligible
-            && (rank_outcomes || thresholds.is_some() || comparison.contains(&candidate.offer_id.as_str())))
+            && (rank_outcomes || thresholds.is_some() || comparison.contains(&candidate.offer_id.as_str())
+                || performance_primary.is_some_and(|primary| candidate.same_applied_output(primary))))
         .filter_map(|candidate| {
             let offer = catalog
                 .offers
@@ -190,6 +303,9 @@ async fn observe_and_rank<'e>(
             Some(serde_json::json!({
                 "id": candidate.offer_id,
                 "provider": offer.provider,
+                "service_tier": offer.service_tier,
+                "reasoning_effort": quote.input.reasoning_effort,
+                "reasoning_max_tokens": quote.input.reasoning_max_tokens,
                 "binding_digest": binding,
                 "upstream_model": offer.upstream_model,
                 "applied_aspect_ratio": candidate.applied_aspect_ratio,
@@ -199,10 +315,13 @@ async fn observe_and_rank<'e>(
             }))
         })
         .collect();
-    if targets.is_empty() && thresholds.is_none() {
+    if targets.is_empty() && thresholds.is_none() && !measure_chat && !effective_sort {
         return Ok(quote);
     }
-    if !targets.is_empty() {
+    if !targets.is_empty() && (performance_sort.is_none() || targets.len() > 1 || compare_by_price || performance_targets.is_some())
+        && (!effective_sort || measure_chat || compare_by_price || thresholds.is_some())
+        && (performance_sort != Some(Sort::ToolQuality) || performance_targets.is_some() || compare_by_price || thresholds.is_some())
+    {
         let workload = serde_json::to_value(&quote.input.workload)
             .map_err(|_| ApiError::Internal("could not encode performance workload".into()))?;
         let operation = quote.input.operation.as_ref().map(|operation| {
@@ -220,6 +339,7 @@ async fn observe_and_rank<'e>(
         let observed = if chat {
             route_performance::recent_chat_outcomes(
                 exec, scope, &workload, operation.as_ref(), &targets, WINDOW_DAYS, MAXIMUM_SAMPLES,
+                compare_by_price || measure_chat,
             ).await?
         } else {
             route_performance::recent_outcomes(
@@ -239,6 +359,8 @@ async fn observe_and_rank<'e>(
                     unconfirmed: row.unconfirmed,
                     median_ms: if rank_outcomes || enough_samples { row.median_ms } else { None },
                     latency_basis: chat.then_some(LatencyBasis::ProviderSendToCompletion),
+                    chat: chat_distributions(&row),
+                    balanced: None,
                     cost: include_cost.then(|| CostEvidence {
                         settled: row.settled_samples,
                         settled_usd_nanos: row.settled_usd_nanos,
@@ -255,18 +377,22 @@ async fn observe_and_rank<'e>(
         .candidates
         .first()
         .and_then(|candidate| candidate.preference_rank);
+    let coding_primary = quote.input.is_auto_code().then(|| quote.selected_candidate()).flatten();
     let group = quote
         .candidates
         .iter()
         .take_while(|candidate| {
             candidate.reason == Reason::Eligible && candidate.preference_rank == priority
+                && coding_primary.is_none_or(|primary| candidate.model == primary.model
+                    && candidate.coding_priority == primary.coding_priority)
                 && (quote.input.fallback_offer_ids.is_empty()
                     || (!quote.input.fallback_offer_ids.contains(&candidate.offer_id)
                         && quote.selected_candidate().is_some_and(|primary| candidate.same_applied_output(primary))))
         })
         .count();
+    let ranked_chat = performance_sort.and_then(|sort| rank_chat_offers(&quote.candidates[..group], sort));
     let eligible_group = &mut quote.candidates[..group];
-    let applied = rank_outcomes && group > 1
+    let applied = ranked_chat.is_some() || performance_sort.is_none() && rank_outcomes && group > 1
         && if include_cost {
             ready_for_cost_ranking(eligible_group)
         } else {
@@ -277,19 +403,29 @@ async fn observe_and_rank<'e>(
                     .is_some_and(|evidence| evidence.samples >= MINIMUM_SAMPLES)
             })
         };
+    let prior = (applied || performance_targets.is_some())
+        .then(|| eligible_group.iter().map(|c| c.offer_id.clone()).collect::<Vec<_>>());
     if applied {
-        let prior: Vec<_> = eligible_group.iter().map(|c| c.offer_id.clone()).collect();
-        // Equal-success rows can only break a tie by latency when the whole group shares a clock.
-        let basis = |candidate: &Candidate| candidate.performance.as_ref().and_then(|evidence| evidence.latency_basis);
-        let compare_latency = eligible_group.iter().all(|candidate| basis(candidate) == basis(&eligible_group[0]));
-        // Stable sorting keeps estimated price and offer ID as the final tie breakers.
-        eligible_group.sort_by(|a, b| match (&a.performance, &b.performance) {
-            (Some(left), Some(right)) if include_cost => {
-                compare_cost(left, right).then_with(|| compare_performance(left, right, compare_latency))
+        if let Some(ranked) = ranked_chat {
+            for (index, candidate) in ranked {
+                eligible_group[index] = candidate;
             }
-            (Some(left), Some(right)) => compare_performance(left, right, compare_latency),
-            _ => Ordering::Equal,
-        });
+        } else {
+            // Equal-success rows can only break a tie by latency when the whole group shares a clock.
+            let basis = |candidate: &Candidate| candidate.performance.as_ref().and_then(|evidence| evidence.latency_basis);
+            let compare_latency = eligible_group.iter().all(|candidate| basis(candidate) == basis(&eligible_group[0]));
+            // Stable sorting keeps estimated price and offer ID as the final tie breakers.
+            eligible_group.sort_by(|a, b| match (&a.performance, &b.performance) {
+                (Some(left), Some(right)) if include_cost => {
+                    compare_cost(left, right).then_with(|| compare_performance(left, right, compare_latency))
+                }
+                (Some(left), Some(right)) => compare_performance(left, right, compare_latency),
+                _ => Ordering::Equal,
+            });
+        }
+    }
+    let targets_outcome = performance_targets.map(|targets| prefer_chat_targets(eligible_group, targets));
+    if let Some(prior) = prior {
         let ranked: Vec<_> = eligible_group.iter().map(|c| c.offer_id.as_str()).collect();
         if ranked != prior {
             // Bind changes to route order, while allowing fresh measurements of an unchanged order.
@@ -310,8 +446,84 @@ async fn observe_and_rank<'e>(
         minimum_samples: MINIMUM_SAMPLES,
         maximum_samples: MAXIMUM_SAMPLES,
         applied,
+        targets_outcome,
+        effective_cost_fallback: None,
     });
     Ok(quote)
+}
+
+fn prefer_chat_targets(candidates: &mut [Candidate], targets: PerformanceTargets) -> PerformanceTargetsOutcome {
+    use PerformanceTargetsOutcome::{InsufficientEvidence, Met, NoMatch};
+    let Some(primary) = candidates.first() else { return InsufficientEvidence };
+    let mut comparable = Vec::new();
+    let mut has_match = false;
+    let mut incomplete = false;
+    for (index, candidate) in candidates.iter().enumerate().filter(|(_, candidate)| candidate.same_applied_output(primary)) {
+        let result = matches_targets(candidate.performance.as_ref().and_then(|evidence| evidence.chat.as_ref()), targets);
+        has_match |= result == Some(true);
+        incomplete |= result.is_none();
+        comparable.push((index, result == Some(true)));
+    }
+    if !has_match {
+        return if incomplete { InsufficientEvidence } else { NoMatch };
+    }
+    // Stable grouping preserves the price, configured ranking, and fallback order inside each tier.
+    let ordered: Vec<_> = {
+        let candidates = &*candidates;
+        [true, false].into_iter().flat_map(|matched| {
+            comparable.iter().filter(move |(_, hit)| *hit == matched).map(move |(index, _)| candidates[*index].clone())
+        }).collect()
+    };
+    for ((index, _), candidate) in comparable.into_iter().zip(ordered) {
+        candidates[index] = candidate;
+    }
+    Met
+}
+
+fn matches_targets(evidence: Option<&ChatPerformanceEvidence>, targets: PerformanceTargets) -> Option<bool> {
+    let evidence = evidence?;
+    let latency = targets.max_first_output_p90_ms.map_or(Some(true), |cap| {
+        evidence.first_output.p90_ms.map(|ms| ms <= i64::from(cap))
+    });
+    let throughput = targets.min_throughput_p10_tokens_per_second.map_or(Some(true), |floor| {
+        evidence.throughput.p10_tokens_per_second.map(|tps| tps >= f64::from(floor))
+    });
+    match (latency, throughput) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+fn rank_chat_offers(candidates: &[Candidate], sort: Sort) -> Option<Vec<(usize, Candidate)>> {
+    if sort == Sort::Balanced {
+        return balanced::rank(candidates);
+    }
+    if sort == Sort::ToolQuality {
+        return tool_quality::rank(candidates);
+    }
+    if sort == Sort::EffectiveCost {
+        return effective_cost::rank(candidates);
+    }
+    let primary = candidates.first()?;
+    let comparable = candidates.iter().enumerate()
+        .filter(|(_, candidate)| candidate.same_applied_output(primary));
+    let mut ranked: Vec<_> = comparable.clone().map(|(_, candidate)| {
+        let evidence = candidate.performance.as_ref()?.chat.as_ref()?;
+        // Both scores sort ascending so the higher tokens-per-second observation comes first.
+        let score = match sort {
+            Sort::Latency => evidence.first_output.p90_ms.map(|value| value as f64),
+            Sort::Throughput => evidence.throughput.p10_tokens_per_second.map(|value| -value),
+            Sort::Price | Sort::Balanced | Sort::ToolQuality | Sort::EffectiveCost => None,
+        }?;
+        Some((score, candidate))
+    }).collect::<Option<_>>()?;
+    if ranked.len() < 2 {
+        return None;
+    }
+    // Preserve price order for ties and keep incomparable output shapes in their original slots.
+    ranked.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    Some(comparable.zip(ranked).map(|((index, _), (_, candidate))| (index, candidate.clone())).collect())
 }
 
 fn apply_thresholds(quote: &mut Quote, scope: RequestScope<'_>, thresholds: OfferThresholds) -> ApiResult<()> {
@@ -332,6 +544,9 @@ fn apply_thresholds(quote: &mut Quote, scope: RequestScope<'_>, thresholds: Offe
         quote.pinned_offer_id.as_ref().is_some_and(|id| id != &candidate.offer_id),
         candidate.reason != Reason::Eligible,
     ));
+    if quote.input.is_auto_code() {
+        super::chat::auto_code::group_selected_model(&mut quote.candidates);
+    }
     quote.selected_offer_id = quote.candidates.first()
         .filter(|candidate| candidate.reason == Reason::Eligible
             && !quote.input.fallback_offer_ids.contains(&candidate.offer_id))
@@ -344,6 +559,8 @@ pub(super) fn apply_visibility(access: &Access, quote: &mut Quote) {
     if !access.can_read_requests {
         for candidate in &mut quote.candidates {
             candidate.performance = None;
+            candidate.tool_quality = None;
+            candidate.effective_cost = None;
         }
         quote.performance_window = None;
     }
@@ -403,7 +620,8 @@ mod tests {
             max_median_latency_ms: Some(500),
         };
         let evidence = OfferPerformance {
-            samples: 20, succeeded: 19, unconfirmed: 1, median_ms: Some(500), latency_basis: None, cost: None,
+            samples: 20, succeeded: 19, unconfirmed: 1, median_ms: Some(500), latency_basis: None, cost: None, chat: None,
+            balanced: None,
         };
         assert_eq!(thresholds.exclusion(None), Some(Reason::InsufficientOfferEvidence));
         assert_eq!(thresholds.exclusion(Some(&evidence)), None);
@@ -426,6 +644,8 @@ mod tests {
             median_ms: Some(1500),
             latency_basis: None,
             cost: None,
+            chat: None,
+            balanced: None,
         };
         let fast = OfferPerformance {
             samples: 20,
@@ -434,6 +654,8 @@ mod tests {
             median_ms: Some(750),
             latency_basis: None,
             cost: None,
+            chat: None,
+            balanced: None,
         };
         let less_reliable = OfferPerformance {
             succeeded: 14,
@@ -456,6 +678,8 @@ mod tests {
             unconfirmed: 0,
             median_ms: None,
             latency_basis: None,
+            chat: None,
+            balanced: None,
             cost: Some(CostEvidence {
                 settled: 20,
                 settled_usd_nanos: Some(total.into()),

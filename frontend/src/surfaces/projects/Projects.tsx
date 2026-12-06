@@ -9,16 +9,26 @@ import { projectsApi, type Project } from "./api";
 import { ProjectStatus, useProject } from "./ProjectScope";
 import { ProjectGrants } from "./ProjectGrants";
 import { ProjectCredentials } from "./ProjectCredentials";
+import { ProjectManagementKeys } from "./ProjectManagementKeys";
+import { ProjectInferenceApps } from "./ProjectInferenceApps";
 import { ProjectWebhooks } from "./ProjectWebhooks";
 import { ProjectRouting } from "./ProjectRouting";
+import { ProjectRoutingGuardrails } from "./ProjectRoutingGuardrails";
+import { ProjectPolicyPromotion } from "./ProjectPolicyPromotion";
+import { ProjectPresets } from "./ProjectPresets";
+import { ProjectClassifiers } from "./ProjectClassifiers";
 import { ProjectClientBudgets } from "./ProjectClientBudgets";
 import { PolicyInfo, ProjectDisclosure } from "./ProjectDisclosure";
 import { ProjectProviderAccess } from "./providers/ProviderAccess";
 
 const sections = [
   { id: "keys", label: "API keys", path: "/projects/keys" },
+  { id: "management-keys", label: "Management keys", path: "/projects/management-keys" },
+  { id: "inference-apps", label: "Inference apps", path: "/projects/inference-apps" },
   { id: "routing", label: "Routing and access", path: "/projects/routing" },
   { id: "providers", label: "Provider access", path: "/projects/providers" },
+  { id: "presets", label: "Chat presets", path: "/projects/presets" },
+  { id: "classifiers", label: "Request classifiers", path: "/projects/classifiers" },
 ] as const;
 type ProjectView = (typeof sections)[number]["id"];
 
@@ -68,6 +78,14 @@ function ProjectSettings({ view, scope, project }: { view: ProjectView; scope: P
           <ProjectCredentials scope={scope} isDefault={project.is_default} />
         </section>
       )}
+      {view === "management-keys" && (
+        <section aria-labelledby="project-management-keys-title" className={panelClass}>
+          <ProjectManagementKeys scope={scope} />
+        </section>
+      )}
+      {view === "inference-apps" && <section aria-labelledby="project-inference-apps-title" className={panelClass}>
+        <ProjectInferenceApps scope={scope} />
+      </section>}
       {(view === "routing" || visited.has("routing")) && (
         <section id="project-controls" hidden={view !== "routing"} aria-labelledby="project-controls-title" className={panelClass}>
           <h2 id="project-controls-title" className="font-display text-xl font-semibold">Routing and access</h2>
@@ -75,7 +93,13 @@ function ProjectSettings({ view, scope, project }: { view: ProjectView; scope: P
             <ProjectDisclosure title="Routing policy" description="Provider allowlist, route preferences, and limits" defer>
               <ProjectRouting key={routingVersion} scope={scope} />
             </ProjectDisclosure>
-            <ProjectDisclosure title="Per-client spending" description="Monthly estimate caps by client" defer
+            <ProjectDisclosure title="Named routing guardrails" description="Reusable restrictions for service principals and API keys" defer>
+              <ProjectRoutingGuardrails scope={scope} />
+            </ProjectDisclosure>
+            <ProjectDisclosure title="Promote routing preferences" description="Review changes from another project" defer>
+              <ProjectPolicyPromotion scope={scope} targetName={project.name} onApplied={() => setRoutingVersion((value) => value + 1)} />
+            </ProjectDisclosure>
+            <ProjectDisclosure title="Per-client spending" description="Estimate caps by client and budget window" defer
               help={<PolicyInfo title="per-client spending" topic="policy-spending-capacity">
                 A matching client budget applies in addition to the project and organization monthly budgets.
               </PolicyInfo>}>
@@ -84,7 +108,7 @@ function ProjectSettings({ view, scope, project }: { view: ProjectView; scope: P
             {!project.is_default && <ProjectDisclosure title="Project access" description="People with access to this project" defer>
               <ProjectGrants scope={scope} />
             </ProjectDisclosure>}
-            <ProjectDisclosure title="Delivery" description="Webhooks for requests and workflows" defer>
+            <ProjectDisclosure title="Delivery" description="Request and workflow webhooks, OpenTelemetry traces" defer>
               <ProjectWebhooks scope={scope} />
             </ProjectDisclosure>
           </div>
@@ -94,6 +118,16 @@ function ProjectSettings({ view, scope, project }: { view: ProjectView; scope: P
         <div id="project-providers" hidden={view !== "providers"} className={panelClass}>
           <ProjectProviderAccess scope={scope} onSaved={() => setRoutingVersion((value) => value + 1)} />
         </div>
+      )}
+      {(view === "presets" || visited.has("presets")) && (
+        <section hidden={view !== "presets"} aria-labelledby="project-presets-title" className={panelClass}>
+          <ProjectPresets scope={scope} />
+        </section>
+      )}
+      {(view === "classifiers" || visited.has("classifiers")) && (
+        <section hidden={view !== "classifiers"} aria-labelledby="project-classifiers-title" className={panelClass}>
+          <ProjectClassifiers scope={scope} />
+        </section>
       )}
     </div>
   );

@@ -5,6 +5,8 @@ use sqlx::PgExecutor;
 
 use crate::gateway_requests::RequestScope;
 
+pub(crate) const AUTOMATIC_SINK_LIMIT: i64 = 4;
+
 #[derive(Serialize, sqlx::FromRow)]
 pub struct Subscription {
     pub id: String,
@@ -12,6 +14,8 @@ pub struct Subscription {
     pub destination_id: String,
     pub client_ref: Option<String>,
     pub workflow_app_id: Option<String>,
+    pub format: String,
+    pub sampling_basis_points: i32,
     pub signing_version: i32,
     pub signing_rotated_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -25,6 +29,9 @@ pub struct NewSubscription<'a> {
     pub destination_url: &'a str,
     pub client_ref: Option<&'a str>,
     pub workflow_app_id: Option<&'a WorkflowAppId>,
+    pub format: &'a str,
+    pub sampling_basis_points: i32,
+    pub catalog_publication: Option<(&'a str, i32)>,
 }
 
 pub struct SubscriptionCreation {
@@ -39,14 +46,27 @@ pub async fn create_subscription(
     receipt_digest: Option<&[u8]>,
 ) -> sqlx::Result<Option<SubscriptionCreation>> {
     let workflow_app = subscription.workflow_app_id.map(WorkflowAppId::as_str);
+    if matches!(subscription.format, "otlp" | "budget" | "catalog") {
+        // A project lock serializes creation so concurrent requests respect the active sink cap.
+        sqlx::query!(
+            "SELECT id FROM gateway_projects WHERE account_id = $1 AND id = $2 FOR NO KEY UPDATE",
+            scope.account.as_str(), scope.project.as_str(),
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+    }
     let inserted = sqlx::query_as(
         "INSERT INTO gateway_webhook_subscriptions
          (id, account_id, project_id, name, destination_id, destination_url, client_ref, workflow_app_id,
-          creation_receipt_digest)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          creation_receipt_digest, format, sampling_basis_points, catalog_channel, catalog_cursor)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $12, $13, $14
+         WHERE $10 NOT IN ('otlp', 'budget', 'catalog') OR (
+             SELECT count(*) FROM gateway_webhook_subscriptions
+             WHERE account_id = $2 AND project_id = $3 AND format = $10 AND revoked_at IS NULL
+         ) < $11
          ON CONFLICT DO NOTHING
          RETURNING id, name, destination_id, client_ref, workflow_app_id, signing_version, signing_rotated_at,
-                   created_at, revoked_at",
+                   created_at, revoked_at, format, sampling_basis_points",
     )
     .bind(subscription.id.as_str())
     .bind(scope.account.as_str())
@@ -57,6 +77,11 @@ pub async fn create_subscription(
     .bind(subscription.client_ref)
     .bind(workflow_app)
     .bind(receipt_digest)
+    .bind(subscription.format)
+    .bind(AUTOMATIC_SINK_LIMIT)
+    .bind(subscription.sampling_basis_points)
+    .bind(subscription.catalog_publication.map(|(channel, _)| channel))
+    .bind(subscription.catalog_publication.map(|(_, sequence)| sequence))
     .fetch_optional(&mut **tx)
     .await?;
     if let Some(subscription) = inserted {
@@ -66,11 +91,12 @@ pub async fn create_subscription(
     // Read committed lets this statement see the receipt after a concurrent INSERT commits.
     let existing = sqlx::query_as(
         "SELECT id, name, destination_id, client_ref, workflow_app_id, signing_version,
-                signing_rotated_at, created_at, revoked_at
+                signing_rotated_at, created_at, revoked_at, format, sampling_basis_points
          FROM gateway_webhook_subscriptions
          WHERE account_id = $1 AND project_id = $2 AND creation_receipt_digest = $3
            AND name = $4 AND destination_id = $5
-           AND client_ref IS NOT DISTINCT FROM $6 AND workflow_app_id IS NOT DISTINCT FROM $7
+           AND client_ref IS NOT DISTINCT FROM $6 AND workflow_app_id IS NOT DISTINCT FROM $7 AND format = $8
+           AND sampling_basis_points = $9 AND catalog_channel IS NOT DISTINCT FROM $10
            AND revoked_at IS NULL AND signing_version = 1
            AND created_at > clock_timestamp() - interval '24 hours'
          FOR SHARE",
@@ -82,6 +108,9 @@ pub async fn create_subscription(
     .bind(subscription.destination_id)
     .bind(subscription.client_ref)
     .bind(workflow_app)
+    .bind(subscription.format)
+    .bind(subscription.sampling_basis_points)
+    .bind(subscription.catalog_publication.map(|(channel, _)| channel))
     .fetch_optional(&mut **tx)
     .await?;
     Ok(existing.map(|subscription| SubscriptionCreation { subscription, created: false }))
@@ -95,7 +124,7 @@ pub async fn subscriptions<'e, E: PgExecutor<'e>>(
 ) -> sqlx::Result<Vec<Subscription>> {
     sqlx::query_as!(
         Subscription,
-        "SELECT id, name, destination_id, client_ref, workflow_app_id, signing_version, signing_rotated_at, created_at, revoked_at
+        "SELECT id, name, destination_id, client_ref, workflow_app_id, signing_version, signing_rotated_at, created_at, revoked_at, format, sampling_basis_points
          FROM gateway_webhook_subscriptions
          WHERE account_id = $1 AND project_id = $2 AND ($3::text IS NULL OR id < $3)
          ORDER BY id DESC LIMIT $4",
@@ -129,7 +158,7 @@ pub async fn find_subscription<'e, E: PgExecutor<'e>>(
 ) -> sqlx::Result<Option<Subscription>> {
     sqlx::query_as!(
         Subscription,
-        "SELECT id, name, destination_id, client_ref, workflow_app_id, signing_version, signing_rotated_at, created_at, revoked_at
+        "SELECT id, name, destination_id, client_ref, workflow_app_id, signing_version, signing_rotated_at, created_at, revoked_at, format, sampling_basis_points
          FROM gateway_webhook_subscriptions
          WHERE id = $1 AND account_id = $2 AND project_id = $3",
         subscription.as_str(), scope.account.as_str(), scope.project.as_str(),
@@ -163,7 +192,7 @@ pub async fn rotate_subscription(
            AND ($4::int IS NULL OR signing_version = $4)
            AND (signing_rotated_at IS NULL OR signing_rotated_at <= clock_timestamp() - interval '24 hours')
          RETURNING id, name, destination_id, client_ref, workflow_app_id, signing_version, signing_rotated_at,
-                   created_at, revoked_at",
+                   created_at, revoked_at, format, sampling_basis_points",
     )
     .bind(subscription.as_str())
     .bind(scope.account.as_str())
@@ -179,7 +208,7 @@ pub async fn rotate_subscription(
     // A second statement sees the committed receipt after a concurrent UPDATE releases its lock.
     let current = sqlx::query_as(
         "SELECT id, name, destination_id, client_ref, workflow_app_id, signing_version, signing_rotated_at,
-                created_at, revoked_at
+                created_at, revoked_at, format, sampling_basis_points
          FROM gateway_webhook_subscriptions
          WHERE id = $1 AND account_id = $2 AND project_id = $3 AND revoked_at IS NULL
            AND signing_version - 1 = $4 AND rotation_receipt_digest = $5
@@ -205,7 +234,7 @@ pub async fn authorize_destination<'e, E: PgExecutor<'e>>(
     let row = sqlx::query!(
         "SELECT destination_id, destination_url FROM gateway_webhook_subscriptions
          WHERE id = $1 AND account_id = $2 AND project_id = $3 AND revoked_at IS NULL
-           AND workflow_app_id IS NULL
+           AND workflow_app_id IS NULL AND format = 'event'
            AND ((client_ref IS NULL AND $4::text IS NULL) OR client_ref = $5::text)
          FOR SHARE",
         subscription.as_str(),

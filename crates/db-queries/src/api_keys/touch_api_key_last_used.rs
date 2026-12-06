@@ -15,6 +15,7 @@ pub async fn touch_api_key_last_used(tx: &mut Transaction<'_, Postgres>, id: &Ap
          WHERE k.id = $1 AND k.revoked_at IS NULL
            AND (k.expires_at IS NULL OR k.expires_at > statement_timestamp())
            AND a.status = 'active' AND a.deleted_at IS NULL
+           AND public.gateway_key_lifetime_permits(a.gateway_key_lifetime_days, k.created_at, k.expires_at)
            AND (k.last_used_at IS NULL OR k.last_used_at < statement_timestamp() - interval '10 minutes')
          FOR NO KEY UPDATE OF k SKIP LOCKED
        )

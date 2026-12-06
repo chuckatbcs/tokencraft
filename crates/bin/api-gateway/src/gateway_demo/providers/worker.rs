@@ -277,7 +277,7 @@ impl Work {
         async {
             let started = Instant::now();
             let result = match self {
-                Self::Submit(run) => dispatch(&pool, &runtime, &catalog.current(), run).await,
+                Self::Submit(run) => dispatch(&pool, &runtime, &catalog, run).await,
                 Self::Poll(task) => observe_queue(&pool, &runtime, task).await,
                 Self::Lookup(lookup) => completion::recover(&pool, &runtime, &lookup).await,
             };

@@ -6,14 +6,17 @@ import { errorMessage, gatewayRequest, gatewayRoutingPreview, isGatewayEndpointU
 import { operationLabels, type OperationKind } from "@/lib/operation";
 import {
   dollarText, maxMonthlyBudget, parseActiveRequestLimit, parseDataRequirements, parseDollarCap, parseToleratedPercent,
-  policyRequestTimeoutMs, routeRankingNames,
-  type ActiveRequestLimits, type ActiveRequests, type Bounds, type RoutingPolicy,
+  chatProviderSortNames, isChatProviderSort, policyRequestTimeoutMs, routeRankingNames, scopeBudgetPeriods,
+  type ActiveRequestLimits, type ActiveRequests, type Bounds, type ChatContentRule, type ChatProviderSort, type ChatSensitiveInfo, type ProjectChatRouting,
+  type RoutingPolicy, type ScopeBudgetLimits,
 } from "@/lib/routing-policy";
 import { comparisonApi, formatNanoUsd, providerLabel, scopedModelCatalog, usd, type Offer, type Provider, type Quote, type QuoteInput } from "@/surfaces/comparison/api";
 import { OfferComparison } from "@/surfaces/comparison/OfferComparison";
 import { ProviderOrder, providerOrderValue } from "@/surfaces/comparison/ProviderOrder";
 
 import { PolicyInfo, ProjectDisclosure, routingDocsPath } from "./ProjectDisclosure";
+import { ChatContentRules } from "./ChatContentRules";
+import { ProjectRoutingImpact } from "./ProjectRoutingImpact";
 import { useProject } from "./ProjectScope";
 import {
   outputFieldChoices, outputFieldLabels, outputFieldName, outputFields, outputOptionLabel, outputValues,
@@ -21,6 +24,7 @@ import {
 } from "./outputDefaultChoices";
 import { providerOnboarding } from "./providers/provider-onboarding";
 import { usePolicyAutosave } from "./usePolicyAutosave";
+import { clientBudgetPeriods } from "./clientBudgetPeriods";
 
 type Layer = "organization" | "project";
 const label = "block min-w-0 space-y-1 text-sm font-medium";
@@ -157,6 +161,7 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
   if (layer === "project" && projectId) query.set("project_id", projectId);
   const autosave = usePolicyAutosave(`/v1/routing-policy?${query}`);
   const form = useRef<HTMLFormElement>(null);
+  const editedScopeBudgets = useRef(false);
   const [editNumber, setEditNumber] = useState(0);
   const capturedEdit = useRef(0);
   const previewRequest = useRef<AbortController>(null);
@@ -229,11 +234,18 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
     if (values.get("provider-order-mode") === "ordered" && !values.getAll("preferred-provider").length) {
       return "Choose at least one preferred provider to save changes.";
     }
-    const draft = readPolicy(values, offerLabels.keys(), providers);
+    const draft = readPolicy(values, offerLabels.keys(), providers,
+      editedScopeBudgets.current || policy?.periodic_estimated_budgets_usd_nanos !== undefined);
     if (!draft || element.querySelector(":invalid")) {
-      return "Check the policy values before saving. Ratio tolerances must be 0–50%, cost caps $0–$1,000, and monthly budgets $0–$1,000,000.";
+      return "Check the policy values before saving. Ratio tolerances must be 0–50%, request cost caps $0–$1,000, and budgets $0–$1,000,000.";
     }
-    const dataRequirements = parseDataRequirements(String(values.get("allowed-regions") ?? ""), String(values.get("provider-retention") ?? ""));
+    const training = values.get("require-no-training");
+    const noTraining = training === "true" ? true : training === "false" ? false : undefined;
+    const purpose = values.get("require-abuse-prevention-only");
+    const abuseOnly = purpose === "true" ? true : purpose === "false" ? false : undefined;
+    const assurance = values.get("require-current-assurance");
+    const currentAssurance = assurance === "true" ? true : assurance === "false" ? false : undefined;
+    const dataRequirements = parseDataRequirements(String(values.get("allowed-regions") ?? ""), String(values.get("provider-retention") ?? ""), noTraining, abuseOnly, currentAssurance);
     if (dataRequirements === undefined) return "Enter up to 16 unique lowercase region identifiers and a whole number of seconds.";
     if (dataRequirements) draft.data_requirements = dataRequirements;
     for (const kind of operationKinds) {
@@ -317,6 +329,12 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
                 { value: "", label: layer === "project" ? "Use organization default" : "Use gateway default" },
                 ...Object.entries(routeRankingNames).map(([value, label]) => ({ value, label })),
               ]} onEdit={onEdit} />
+            {layer === "project" && <ChatProviderDefault current={policy.chat_provider_routing} onEdit={onEdit} />}
+          </ProjectDisclosure>
+          <ProjectDisclosure title="Outbound chat content" description={layer === "project"
+            ? "Configure project rules that work alongside organization rules" : "Set rules for outbound chat across all projects"}>
+            <ChatContentRules scope={{ accountId, projectId: layer === "project" ? projectId : undefined }}
+              initial={policy.chat_content_rules} sensitive={policy.chat_sensitive_info} onEdit={onEdit} />
           </ProjectDisclosure>
           <ProjectDisclosure title="Request defaults" description="Starting ratio tolerance and estimated cost cap"
             help={<PolicyInfo title="request defaults" topic="policy-precedence">
@@ -371,7 +389,7 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
               </PolicyField>
             </div>
           </ProjectDisclosure>
-          <ProjectDisclosure title="Provider data handling" description="Allowed processing regions and maximum retention"
+          <ProjectDisclosure title="Provider data handling" description="Processing regions, retention, training use, and assurance reviews"
             help={<PolicyInfo title="provider data handling" topic="policy-data-handling">
               Eligible offers must declare data handling that meets every configured requirement.
             </PolicyInfo>}>
@@ -386,6 +404,12 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
                 {(id) => <Input id={id} name="provider-retention" inputMode="numeric" maxLength={10} placeholder="No limit"
                   defaultValue={policy.data_requirements?.max_retention_seconds ?? ""} />}
               </PolicyField>
+              <PrivacyRequirementField name="require-no-training" label="Require declared exclusion from training"
+                required={policy.data_requirements?.require_no_training} onEdit={onEdit} />
+              <PrivacyRequirementField name="require-abuse-prevention-only" label="Allow only zero or abuse-prevention retention"
+                required={policy.data_requirements?.require_abuse_prevention_only} onEdit={onEdit} />
+              <PrivacyRequirementField name="require-current-assurance" label="Require a current provider assurance review"
+                required={policy.data_requirements?.require_current_assurance} onEdit={onEdit} />
             </div>
           </ProjectDisclosure>
           <ProjectDisclosure title="Active request limits" description="Overall and per-provider admission caps"
@@ -394,19 +418,29 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
             </PolicyInfo>}>
             <CapacityFields providers={providers} limits={policy.active_request_limits} usage={revision.active_requests} />
           </ProjectDisclosure>
-          <ProjectDisclosure title="Monthly budget" description="Estimated spend for accepted requests each UTC month"
-            help={<PolicyInfo title="monthly budget" topic="policy-spending-capacity">
-              New requests must fit every configured budget. The organization budget is shared across its projects.
+          <ProjectDisclosure title="Spending limits" description="Daily, weekly, monthly and lifetime estimated reservations"
+            help={<PolicyInfo title="spending limits" topic="policy-spending-capacity">
+              New requests must fit every configured budget. Calendar windows reset at midnight UTC, with weeks starting Monday.
             </PolicyInfo>}>
-            <label className={label}>Estimated budget (USD)
-              <Input name="monthly-budget" inputMode="decimal" maxLength={17} placeholder="Unlimited"
-                defaultValue={dollarText(policy.monthly_estimated_budget_usd_nanos ?? null)} />
-            </label>
-            {revision.monthly_budget && <p className="text-sm text-muted">
-              <span className="font-medium text-foreground">{formatNanoUsd(revision.monthly_budget.reserved_usd_nanos)}</span>
-              {" reserved of "}{usd(revision.monthly_budget.limit_usd_nanos)}
-              {" · Resets "}{resetDate.format(new Date(revision.monthly_budget.resets_at))} UTC
-            </p>}
+            <div className="grid gap-3 sm:grid-cols-2">
+              {(["daily", "weekly", "monthly", "lifetime"] as const).map((period) => {
+                const monthly = period === "monthly";
+                const cap = monthly ? policy.monthly_estimated_budget_usd_nanos : policy.periodic_estimated_budgets_usd_nanos?.[period];
+                const usage = monthly ? revision.monthly_budget : revision.budget_windows?.find((entry) => entry.period === period);
+                return <div key={period} className="min-w-0 space-y-1">
+                  <label className={label}>{monthly ? "Monthly" : clientBudgetPeriods[period].label} budget (USD)
+                    <Input name={`${period}-budget`} inputMode="decimal" maxLength={17} placeholder="Unlimited"
+                      onChange={monthly ? undefined : () => { editedScopeBudgets.current = true; }}
+                      defaultValue={dollarText(cap ?? null)} />
+                  </label>
+                  {usage && <p className="text-xs text-muted">
+                    <span className="font-medium text-foreground">{formatNanoUsd(usage.reserved_usd_nanos)}</span>
+                    {" reserved of "}{usd(usage.limit_usd_nanos)}
+                    {usage.resets_at && <>{" · Resets "}{resetDate.format(new Date(usage.resets_at))} UTC</>}
+                  </p>}
+                </div>;
+              })}
+            </div>
           </ProjectDisclosure>
         </div>
         <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4">
@@ -425,6 +459,8 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
       </form>}
       {!revision && autosave.loadError && <Button type="button" size="sm" variant="outline" onClick={autosave.reload}>Reload policy</Button>}
       {preview && <OfferComparison quote={preview} loading={false} />}
+      {layer === "project" && projectId && revision && <ProjectRoutingImpact
+        scope={{ account_id: accountId, project_id: projectId }} current={revision} providers={providers} />}
     </div>
   );
 }
@@ -458,6 +494,41 @@ function PolicyChoice({ title, name, topic, help, initialValue, options, onEdit 
       <PolicyInfo title={title.toLowerCase()} topic={topic}>{help}</PolicyInfo>
     </div>
   );
+}
+
+function PrivacyRequirementField({ name, label, required, onEdit }: { name: string; label: string; required?: boolean; onEdit: () => void }) {
+  const [checked, setChecked] = useState(required === true);
+  const [edited, setEdited] = useState(false);
+  return <label className="flex items-center gap-2 text-sm font-medium sm:col-span-2">
+    <Checkbox checked={checked} onCheckedChange={(value) => { setChecked(value === true); setEdited(true); onEdit(); }} />
+    <input type="hidden" name={name} value={checked ? "true" : edited ? "false" : ""} />
+    {label}
+  </label>;
+}
+
+function ChatProviderDefault({ current, onEdit }: { current?: ProjectChatRouting; onEdit: () => void }) {
+  const [sort, setSort] = useState<ChatProviderSort | "">(current?.sort ?? "");
+  const [enforce, setEnforce] = useState(current?.enforce ?? false);
+  return <div className="space-y-2 border-t border-border pt-3">
+    <ChoicePicker label="Chat provider sort" value={sort} options={[
+      { value: "", label: "Use existing routing policy" },
+      ...Object.entries(chatProviderSortNames).map(([value, label]) => ({ value, label })),
+    ]} onChange={(value) => {
+      setSort(isChatProviderSort(value) ? value : "");
+      if (!value) setEnforce(false);
+      onEdit();
+    }} />
+    <input type="hidden" name="chat-provider-sort" value={sort} />
+    <label className="flex items-center gap-2 text-sm font-medium">
+      <Checkbox name="require-chat-provider-sort" checked={enforce} disabled={!sort}
+        onCheckedChange={(value) => { setEnforce(value); onEdit(); }} />
+      Require this sort
+    </label>
+    <p className="text-xs text-muted">
+      Applies to compatible chat and chat batch items. With the sort required, conflicting sort, order and performance targets are rejected.
+      Latency and throughput use comparable project observations when available.
+    </p>
+  </div>;
 }
 
 function PolicyField({ title, topic, help, children }: {
@@ -580,7 +651,7 @@ function percentText(bps: number | null) {
   return bps === null ? "" : String(bps / 100);
 }
 
-function readPolicy(form: FormData, offers: Iterable<string>, providers: ProviderOptions): RoutingPolicy | null {
+function readPolicy(form: FormData, offers: Iterable<string>, providers: ProviderOptions, replaceScopeBudgets: boolean): RoutingPolicy | null {
   function readBounds(group: string): Bounds | null {
     const ratio = parseToleratedPercent(String(form.get(`${group}:ratio`) ?? ""));
     const videoRatio = parseToleratedPercent(String(form.get(`${group}:video-ratio`) ?? ""));
@@ -595,6 +666,12 @@ function readPolicy(form: FormData, offers: Iterable<string>, providers: Provide
   const defaults = readBounds("defaults");
   const limits = readBounds("limits");
   const monthlyBudget = parseDollarCap(String(form.get("monthly-budget") ?? ""), maxMonthlyBudget);
+  const periodicBudgets: ScopeBudgetLimits = {};
+  for (const period of scopeBudgetPeriods) {
+    const cap = parseDollarCap(String(form.get(`${period}-budget`) ?? ""), maxMonthlyBudget);
+    if (cap === undefined) return null;
+    if (cap !== null) periodicBudgets[period] = cap;
+  }
   const activeTotal = parseActiveRequestLimit(String(form.get("active-request-total") ?? ""));
   const minQuality = parseActiveRequestLimit(String(form.get("min-quality") ?? ""));
   const minUsage = parseActiveRequestLimit(String(form.get("min-usage-accounts") ?? ""));
@@ -614,6 +691,10 @@ function readPolicy(form: FormData, offers: Iterable<string>, providers: Provide
   const selectedProviders = form.getAll("allowed-provider");
   const mode = form.get("provider-order-mode");
   const ranking = form.get("route-ranking");
+  const chatSort = form.get("chat-provider-sort");
+  const serializedRules = form.get("chat-content-rules");
+  const chatRules = typeof serializedRules === "string" ? JSON.parse(serializedRules) as ChatContentRule[] : undefined;
+  const sensitiveInfo = form.get("chat-sensitive-info");
   const advisor = form.get("advisor-enabled");
   const order = form.getAll("preferred-provider") as Provider[];
   if (!defaults || !limits || monthlyBudget === undefined) return null;
@@ -636,7 +717,13 @@ function readPolicy(form: FormData, offers: Iterable<string>, providers: Provide
     ...(mode === "inherit" ? {} : { preferred_providers: order }),
     ...(ranking === "price" || ranking === "recent_reliability" || ranking === "cost_per_completion"
       ? { route_ranking: ranking } : {}),
+    ...(isChatProviderSort(chatSort) ? {
+      chat_provider_routing: { sort: chatSort, enforce: form.has("require-chat-provider-sort") },
+    } : {}),
+    ...(chatRules ? { chat_content_rules: chatRules } : {}),
+    ...(typeof sensitiveInfo === "string" ? { chat_sensitive_info: JSON.parse(sensitiveInfo) as ChatSensitiveInfo } : {}),
     ...(monthlyBudget === null ? {} : { monthly_estimated_budget_usd_nanos: monthlyBudget }),
+    ...(replaceScopeBudgets ? { periodic_estimated_budgets_usd_nanos: periodicBudgets } : {}),
     ...(Object.keys(capacity).length ? { active_request_limits: capacity } : {}),
   };
 }

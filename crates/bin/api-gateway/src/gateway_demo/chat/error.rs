@@ -4,7 +4,7 @@ use axum::Json;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use crate::error::{ApiError, ACTIVE_REQUEST_LIMIT_MESSAGE, MONTHLY_BUDGET_MESSAGE, PROVIDER_CREDENTIAL_MESSAGE, SUBMISSION_RATE_MESSAGE};
+use crate::error::{AdmissionRejection, ApiError, ACTIVE_REQUEST_LIMIT_MESSAGE, MONTHLY_BUDGET_MESSAGE, PROVIDER_CREDENTIAL_MESSAGE, SUBMISSION_RATE_MESSAGE};
 
 use super::AcceptedRequest;
 
@@ -17,6 +17,12 @@ pub fn request_headers(accepted: &AcceptedRequest) -> HeaderMap {
     headers.insert(X_REQUEST_ID, id.clone());
     headers.insert(super::super::REQUEST_ID_HEADER, id);
     accepted.append_trace_header(&mut headers);
+    if let Some(context) = accepted.context_compression {
+        headers.insert(super::CONTEXT_MESSAGES_DROPPED_HEADER, HeaderValue::from(u32::from(context.messages_dropped)));
+    }
+    if let Some(clipping) = accepted.tool_result_clipping {
+        headers.insert(super::TOOL_RESULTS_TRUNCATED_HEADER, HeaderValue::from(u32::from(clipping.truncated_results)));
+    }
     headers.insert(
         axum::http::header::LOCATION,
         HeaderValue::from_str(&accepted.status_url).expect("status URLs are header-safe"),
@@ -35,17 +41,29 @@ struct ErrorBody {
 }
 
 #[derive(Serialize, ToSchema)]
-pub(super) struct ChatErrorResponse {
+pub(in crate::gateway_demo) struct ChatErrorResponse {
     error: ErrorBody,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokencraft_metadata: Option<RejectedRouting>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct RejectedRouting {
+    admission_rejection: AdmissionRejection,
 }
 
 pub struct ChatError {
     status: StatusCode,
     body: ErrorBody,
     headers: HeaderMap,
+    admission_rejection: Option<AdmissionRejection>,
 }
 
 impl ChatError {
+    pub(super) fn batch_code(&self) -> &'static str {
+        self.body.code
+    }
+
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         let kind = match status {
             StatusCode::UNAUTHORIZED => "authentication_error",
@@ -63,6 +81,7 @@ impl ChatError {
                 message: message.into(),
             },
             headers: HeaderMap::new(),
+            admission_rejection: None,
         }
     }
 
@@ -74,6 +93,11 @@ impl ChatError {
 
     pub fn traced(mut self, accepted: &AcceptedRequest) -> Self {
         self.headers.extend(request_headers(accepted));
+        self
+    }
+
+    pub(super) fn with_admission_rejection(mut self, reason: AdmissionRejection) -> Self {
+        self.admission_rejection = Some(reason);
         self
     }
 
@@ -94,7 +118,7 @@ impl ChatError {
     }
 
     pub(super) fn stream_data(self) -> String {
-        serde_json::to_string(&ChatErrorResponse { error: self.body })
+        serde_json::to_string(&ChatErrorResponse { error: self.body, tokencraft_metadata: None })
             .expect("chat error response contains only serializable fields")
     }
 
@@ -127,6 +151,14 @@ impl From<ApiError> for ChatError {
         let retry_after = error.retry_after();
         let (status, code, message) = match error {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, "invalid_request", message),
+            ApiError::ChatRouteUnavailable(AdmissionRejection::ProviderPolicy, message) => (
+                StatusCode::FORBIDDEN, "insufficient_permissions", message,
+            ),
+            ApiError::ChatRouteUnavailable(_, message) => (StatusCode::BAD_REQUEST, "invalid_request", message),
+            ApiError::ContextLengthExceeded | ApiError::MaxCompletionTokensExceeded | ApiError::OutboundChatTextBlocked(_) => (
+                error.status(), error.code(), error.message().into(),
+            ),
+            ApiError::PdfText(_) => (error.status(), error.code(), error.message().into()),
             ApiError::Unauthorized(message) => {
                 (StatusCode::UNAUTHORIZED, "invalid_api_key", message)
             }
@@ -148,7 +180,8 @@ impl From<ApiError> for ChatError {
                 "monthly_budget_exceeded",
                 MONTHLY_BUDGET_MESSAGE.into(),
             ),
-            ApiError::ManagedCreditsPaused | ApiError::InsufficientCredits => (
+            ApiError::ManagedCreditsPaused | ApiError::InsufficientCredits | ApiError::ScopeBudgetExceeded | ApiError::ClientBudgetExceeded
+            | ApiError::CredentialBudgetExceeded | ApiError::PrincipalBudgetExceeded => (
                 error.status(), error.code(), error.message().into(),
             ),
             ApiError::ProviderCredentialUnavailable => (
@@ -238,7 +271,8 @@ impl IntoResponse for ChatError {
         (
             self.status,
             self.headers,
-            Json(ChatErrorResponse { error: self.body }),
+            Json(ChatErrorResponse { error: self.body, tokencraft_metadata: self.admission_rejection
+                .map(|admission_rejection| RejectedRouting { admission_rejection }) }),
         )
             .into_response()
     }

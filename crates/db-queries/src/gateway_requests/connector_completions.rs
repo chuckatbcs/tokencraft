@@ -163,7 +163,9 @@ pub async fn defer_lookup(pool: &PgPool, lookup: &Lookup, delay_ms: i32) -> sqlx
 pub async fn reconcile(pool: &PgPool, lookup: &Lookup, handle: &str) -> sqlx::Result<()> {
     let result = sqlx::query(
         "WITH eligible AS (
-             SELECT r.id, r.uncertain_at FROM gateway_requests r
+             SELECT r.id, r.uncertain_at,
+                    r.quote #>> '{input,workload,operation}' = 'chat_batch' AS provider_batch
+             FROM gateway_requests r
              JOIN gateway_provider_runs p ON p.request_id = r.id
              JOIN gateway_connector_completions c ON c.request_id = r.id
              WHERE r.id = $1 AND p.binding_digest = $2 AND p.upstream_handle IS NULL
@@ -177,7 +179,9 @@ pub async fn reconcile(pool: &PgPool, lookup: &Lookup, handle: &str) -> sqlx::Re
          ), acknowledged AS (
              UPDATE gateway_provider_runs p SET upstream_handle = $4, accepted_at = clock_timestamp(),
                  request_payload = NULL, lease_until = NULL, error_code = NULL, queue_state = 'in_queue',
-                 poll_after = clock_timestamp(), poll_deadline = clock_timestamp() + interval '15 minutes',
+                 poll_after = clock_timestamp(),
+                 poll_deadline = clock_timestamp() + CASE WHEN eligible.provider_batch
+                    THEN interval '25 hours' ELSE interval '15 minutes' END,
                  poll_retry_after = NULL
              FROM eligible WHERE p.request_id = eligible.id RETURNING p.request_id
          ), recovered AS (

@@ -14,11 +14,13 @@ export function UsageTrend({ report, groups, metric, interval, onMetric, onInter
   requestLink?: (window: UsageWindow) => string;
 }) {
   const choices = availableMetrics(report);
-  const selected = choices.includes(metric) ? metric : "requests";
+  const hasMetric = choices.includes(metric);
+  if (!hasMetric) choices.push(metric);
+  const selected = metric;
   const days = (Date.parse(report.window.to) - Date.parse(report.window.from)) / 86_400_000;
   const resolution = interval === "auto" ? days > 31 ? "week" : "day" : interval;
   const definition = metrics[selected];
-  const total = definition.read(report.totals);
+  const total = hasMetric ? definition.read(report.totals) : null;
 
   return (
     <Card className="min-w-0 overflow-hidden">
@@ -44,6 +46,10 @@ export function UsageTrend({ report, groups, metric, interval, onMetric, onInter
           <p className="font-medium">No matching requests in this period.</p>
           <p className="text-sm text-muted">Choose a wider date range or clear a filter.</p>
         </div>
+      ) : !hasMetric ? (
+        <p className="mx-4 mb-4 rounded-xl border border-dashed border-border p-5 text-sm text-muted sm:mx-5">
+          No observations are available for this metric in the current period.
+        </p>
       ) : <BarPlot key={`${report.window.from}/${report.window.to}/${resolution}`} window={report.window} groups={groups}
         metric={selected} interval={resolution} requestLink={requestLink} />}
     </Card>
@@ -65,7 +71,7 @@ function BarPlot({ window, groups, metric, interval, requestLink }: {
   const active = hovered ?? picked;
   const bucket = buckets[active];
   const axisFormat = top < 1_000 ? definition.format : (value: bigint) => {
-    if (metric === "requests" || metric === "outputs") return compactNumber.format(value);
+    if (definition.unit === "count") return compactNumber.format(value);
     return top >= 1_000_000_000_000 ? `$${compactNumber.format(Number(value) / 1_000_000_000)}` : definition.format(value);
   };
   const labelEvery = Math.ceil(buckets.length / 7);

@@ -52,6 +52,11 @@ export interface TraceSummary {
   signals: { label: string; value: string; tone: TraceTone; step_id: string }[];
 }
 
+export interface RoutingDecisionTiming {
+  duration_us: number;
+  source: "gateway_admission_monotonic";
+}
+
 export interface TraceEvidence {
   schema_version: number;
   request_id: string;
@@ -62,6 +67,7 @@ export interface TraceEvidence {
   steps: TraceStep[];
   coverage: string[];
   summary?: TraceSummary;
+  routing_decision?: RoutingDecisionTiming;
   routing?: Pick<ProviderPath, "admitted_offer_id" | "downstream"> & {
     attempts: Omit<ProviderAttempt, "adapter" | "correlation_id" | "compute_attempts">[];
   };

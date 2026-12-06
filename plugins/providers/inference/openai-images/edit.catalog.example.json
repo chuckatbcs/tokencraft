@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "openai_gpt_image_edit_example",
+      "model": "openai-image-edit",
+      "provider": "openai",
+      "adapter": "connector_queue",
+      "image_edit": true,
+      "local_binding": "openai-images-edit",
+      "upstream_model": "gpt-image-2.5-sunburst-2026-09-08",
+      "pricing": { "kind": "image", "usd_nanos_per_image": 150000000, "aspect_ratios": ["1:1", "3:2", "2:3"] },
+      "capabilities": [
+        {
+          "kind": "image_edit",
+          "inputs": {
+            "source_image": { "media_types": ["image/png"], "min_count": 1, "max_count": 1, "max_bytes": 2097152 },
+            "mask": { "media_types": ["image/png"], "min_count": 0, "max_count": 1, "max_bytes": 2097152 }
+          },
+          "output": {
+            "formats": ["png"],
+            "dimensions": [{ "width": 1024, "height": 1024 }, { "width": 1536, "height": 1024 }, { "width": 1024, "height": 1536 }],
+            "qualities": ["low", "standard", "high"],
+            "backgrounds": ["opaque", "transparent"]
+          },
+          "max_output_count": 1
+        }
+      ]
+    }
+  ]
+}

@@ -1,11 +1,13 @@
 import { useId, useMemo, useState } from "react";
 import { ChevronDown, RefreshCw } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { Button, Card } from "@/components/ui";
 import { withProject, type ProjectScope } from "@/lib/gateway";
 import { useOrg } from "@/lib/org";
 import { providerLabel, type HistoryFilters, type Trace } from "@/surfaces/comparison/api";
 import { ProjectStatus, useProject } from "@/surfaces/projects/ProjectScope";
+import { sectionLinkClass, sectionNavClass } from "@/surfaces/dashboard/WorkspacePage";
+import { InputAssetLibrary } from "./InputAssetLibrary";
 import { ChatHistoryPanel } from "./ChatHistoryPanel";
 import { RequestHistoryError } from "./RequestHistoryError";
 import { RequestResult } from "./RequestResult";
@@ -16,10 +18,27 @@ const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", tim
 
 export default function RequestLibrary() {
   const { project, scope } = useProject();
+  const [params] = useSearchParams();
   if (!scope || !project) return <ProjectStatus />;
   if (project.role === "billing_viewer") return <p className="text-sm text-muted">Your billing viewer role can read usage for this project.</p>;
-  return <Library key={JSON.stringify([scope.account_id, scope.project_id, project.role, project.client_ref])}
-    scope={scope} boundClient={project.client_ref} />;
+  const canManageInput = project.role === "admin" || project.role === "developer";
+  const inputs = params.get("library_view") === "inputs";
+  const viewLink = (showInput: boolean) => {
+    const target = new URLSearchParams(params);
+    if (showInput) target.set("library_view", "inputs");
+    else target.delete("library_view");
+    return `?${target}`;
+  };
+  const key = JSON.stringify([scope.account_id, scope.project_id, project.role, project.client_ref]);
+  return <div className="space-y-4">
+    {canManageInput && <nav aria-label="Library sections" className={sectionNavClass}>
+      <Link to={viewLink(false)} className={sectionLinkClass} aria-current={!inputs ? "page" : undefined}>Results</Link>
+      <Link to={viewLink(true)} className={sectionLinkClass} aria-current={inputs ? "page" : undefined}>Input assets</Link>
+    </nav>}
+    {inputs ? canManageInput ? <InputAssetLibrary key={key} scope={scope} boundClient={project.client_ref} />
+      : <p className="text-sm text-muted">Input assets require permission to submit and read requests in this project.</p>
+      : <Library key={key} scope={scope} boundClient={project.client_ref} />}
+  </div>;
 }
 
 function Library({ scope, boundClient }: { scope: ProjectScope; boundClient: string | null }) {

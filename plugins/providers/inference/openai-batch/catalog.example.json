@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "openai_batch_mini_example",
+      "model": "batch-chat-mini",
+      "provider": "openai",
+      "adapter": "connector_queue",
+      "local_binding": "openai-batch",
+      "upstream_model": "gpt-4.1-mini-2025-04-14",
+      "pricing": {
+        "kind": "inference",
+        "operation": "chat_batch",
+        "unit": "token_budget",
+        "usd_nanos_per_unit": 10000,
+        "max_units": 131072
+      },
+      "capabilities": [
+        { "kind": "chat_batch", "output": { "formats": ["json"] } }
+      ]
+    }
+  ]
+}

@@ -28,6 +28,7 @@ export function sourceKind(graph: Graph, source: WireSource): ValueKind | undefi
 }
 
 export const guardSetting: Setting = { name: "run_if", label: "Run when", kind: "boolean", required: false };
+export const rerankCandidateSlots = Array.from({ length: 8 }, (_, index) => `document_${index + 1}`);
 
 export const conditionOptions: Record<ConditionOperator, { label: string; kind: "boolean" | "text" | "integer"; pair?: true }> = {
   is_true: { label: "Is true", kind: "boolean" },
@@ -55,14 +56,26 @@ export function wiredFields(step: Step) {
 
 export function stepOutput(step: Step): ValueKind | undefined {
   if (step.kind === "tool") return step.tool?.output;
-  if (step.kind === "condition") return "boolean";
+  if (step.kind === "condition" || step.kind === "approval") return "boolean";
+  if (step.kind === "decision") {
+    if (step.decision_answer?.type === "choice") return "text";
+    if (step.decision_answer?.type === "score") return "integer";
+    return "boolean";
+  }
   if (step.kind === "select") return step.select_type;
   if (step.kind === "speech_synthesis") return "audio";
-  if (step.kind === "transcription") return "text";
+  if (step.kind === "transcription" || step.kind === "date_time" || step.kind === "web_search"
+    || step.kind === "web_fetch" || step.kind === "rerank") return "text";
   return step.kind;
 }
 
 export function stepSettings(step: Step, settings: Setting[] = []): Setting[] {
+  if (step.kind === "date_time" || step.kind === "web_fetch") return [];
+  if (step.kind === "web_search") return settings.filter((setting) => setting.name !== "max_results");
+  if (step.kind === "decision") return settings.filter((setting) => setting.name !== "question");
+  if (step.kind === "rerank") return settings.filter((setting) =>
+    setting.name === "query" || setting.name === "document_1" || (rerankCandidateSlots.includes(setting.name) && Object.hasOwn(step.settings, setting.name)))
+    .map((setting) => ({ ...setting, required: true }));
   if (step.kind === "condition") {
     const { kind, pair } = conditionOptions[step.condition ?? "is_true"];
     return [
@@ -119,7 +132,7 @@ export function canWire(graph: Graph, source: WireSource, { step, setting }: Wir
   if (setting.name === guardSetting.name || (step.kind === "select" && setting.name === "condition")) {
     if (source.source !== "step" || !graph.nodes.some((node) => node.id === source.step && node.kind === "condition")) return false;
   }
-  if (source.source === "request") return step.kind !== "select" || setting.kind === "text" || setting.kind === "boolean";
+  if (source.source === "request") return step.kind !== "select" || ["text", "boolean", "integer"].includes(setting.kind);
   const seen = new Set<string>();
   const steps = new Map(graph.nodes.map((node) => [node.id, node]));
   function dependsOn(id: string): boolean {

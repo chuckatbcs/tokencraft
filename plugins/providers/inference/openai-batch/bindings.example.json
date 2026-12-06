@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "bindings": [
+    {
+      "name": "openai-batch",
+      "revision": "openai-batch-v1",
+      "origin": "http://127.0.0.1:4024/",
+      "token_env": "TOKENCRAFT_CONNECTOR_TOKEN_OPENAI_BATCH",
+      "receipt_lookup": true
+    }
+  ]
+}

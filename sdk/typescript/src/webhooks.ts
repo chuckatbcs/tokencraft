@@ -1,5 +1,5 @@
 import { hasIdPrefix, isRequestId, object } from "./http.js";
-import type { VerifyWebhookOptions, WebhookEvent, WorkflowWebhookEvent } from "./types.js";
+import type { BudgetWebhookEvent, VerifyWebhookOptions, WebhookEvent, WorkflowWebhookEvent } from "./types.js";
 
 export class WebhookVerificationError extends Error {
   constructor(readonly code: "headers" | "timestamp" | "secret" | "signature" | "payload", message: string) {
@@ -47,7 +47,144 @@ export async function verifyWorkflowWebhook(
   return event as unknown as WorkflowWebhookEvent;
 }
 
+export async function verifyBudgetWebhook(
+  body: Uint8Array,
+  headers: HeadersInit,
+  signingSecrets: string | readonly string[],
+  options: VerifyWebhookOptions = {},
+): Promise<BudgetWebhookEvent> {
+  const { event, type, data } = await verifyEnvelope(body, headers, signingSecrets, options);
+  const subject = data.scope === "project" ? data.subject_ref === null
+    : data.scope === "client" ? isClientReference(data.subject_ref)
+    : data.scope === "principal" && hasIdPrefix(data.subject_ref, "svc_");
+  const window = data.period === "lifetime" ? data.resets_at === null
+    : (data.period === "monthly" || data.period === "daily" || data.period === "weekly")
+      && typeof data.resets_at === "string" && Number.isFinite(Date.parse(data.resets_at));
+  const limit = budgetNanos(data.limit_usd_nanos);
+  const reserved = budgetNanos(data.reserved_usd_nanos);
+  const threshold = data.threshold_percent;
+  if (type !== "budget.threshold_reached" || event.sequence !== 1 || !hasIdPrefix(data.project_id, "proj_") || !subject || !window
+      || typeof data.budget_alert_id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(data.budget_alert_id)
+      || limit === null || reserved === null || reserved > limit || (threshold !== 80 && threshold !== 100)
+      || reserved * 100n < limit * BigInt(threshold)) {
+    throw invalidPayload();
+  }
+  return event as unknown as BudgetWebhookEvent;
+}
+
+export interface CatalogReleaseWebhookEvent {
+  id: string;
+  schema_version: 1;
+  type: "catalog.release";
+  occurred_at: string;
+  sequence: number;
+  data: {
+    project_id: string;
+    channel: string;
+    added_models: string[];
+    alias_promotions: { alias: string; model: string }[];
+    omitted_entries: number;
+  };
+}
+
+/** Verify a signed catalog release using the unmodified body bytes. */
+export async function verifyCatalogWebhook(
+  body: Uint8Array, headers: HeadersInit, signingSecrets: string | readonly string[], options: VerifyWebhookOptions = {},
+): Promise<CatalogReleaseWebhookEvent> {
+  const { event, type, data } = await verifyEnvelope(body, headers, signingSecrets, options);
+  const { added_models: models, alias_promotions: aliases, omitted_entries: omitted } = data;
+  if (type !== "catalog.release" || body.byteLength > 16384 || typeof event.sequence !== "number" || event.sequence > 2147483647
+      || !hasIdPrefix(data.project_id, "proj_") || !isClientReference(data.channel)
+      || !Array.isArray(models) || models.length > 64 || !models.every(isClientReference)
+      || !Array.isArray(aliases) || aliases.length > 64 || (models.length === 0 && aliases.length === 0)
+      || !aliases.every((entry) => object(entry) && Object.keys(entry).length === 2 && entry.alias !== entry.model
+        && isClientReference(entry.alias) && isClientReference(entry.model))
+      || typeof omitted !== "number" || !Number.isSafeInteger(omitted) || omitted < 0
+      || Object.keys(data).length !== 5) throw invalidPayload();
+  return event as unknown as CatalogReleaseWebhookEvent;
+}
+
+export interface WebhookTestEvent {
+  id: string;
+  schema_version: 1;
+  type: "webhook.test";
+  occurred_at: string;
+  sequence: 1;
+  data: { synthetic: true };
+}
+
+export interface OtlpTestSpan {
+  id: string;
+  trace_id: string;
+  span_id: string;
+  time_unix_nano: string;
+}
+
+/** Verify a synthetic event sent to an event or budget receiver. */
+export async function verifyWebhookTest(
+  body: Uint8Array, headers: HeadersInit, signingSecrets: string | readonly string[], options: VerifyWebhookOptions = {},
+): Promise<WebhookTestEvent> {
+  const { event, type, data } = await verifyEnvelope(body, headers, signingSecrets, options);
+  if (type !== "webhook.test" || event.sequence !== 1 || data.synthetic !== true || Object.keys(data).length !== 1) {
+    throw invalidPayload();
+  }
+  return event as unknown as WebhookTestEvent;
+}
+
+/** Verify a synthetic OTLP/HTTP JSON span and return its unique delivery ID. */
+export async function verifyOtlpTest(
+  body: Uint8Array, headers: HeadersInit, signingSecrets: string | readonly string[], options: VerifyWebhookOptions = {},
+): Promise<OtlpTestSpan> {
+  const signed = await verifySignedBytes(body, headers, signingSecrets, options);
+  const value = decodeJson(signed.body);
+  const resource = object(value) ? singleObject(value.resourceSpans) : undefined;
+  const scope = singleObject(resource?.scopeSpans);
+  const span = singleObject(scope?.spans);
+  const marker = singleObject(span?.attributes);
+  const service = object(resource?.resource) ? singleObject(resource.resource.attributes) : undefined;
+  if (!object(scope?.scope) || scope.scope.name !== "tokencraft.webhook.verification"
+      || service?.key !== "service.name" || !object(service.value) || service.value.stringValue !== "tokencraft"
+      || marker?.key !== "tokencraft.synthetic" || !object(marker.value) || marker.value.boolValue !== true
+      || span?.name !== "tokencraft.webhook.test" || span.kind !== 1
+      || !otlpId(span.traceId, 32) || !otlpId(span.spanId, 16)
+      || typeof span.startTimeUnixNano !== "string" || !/^[1-9]\d{0,18}$/.test(span.startTimeUnixNano)
+      || BigInt(span.startTimeUnixNano) > 9_223_372_036_854_775_807n || span.endTimeUnixNano !== span.startTimeUnixNano) {
+    throw invalidPayload();
+  }
+  return { id: signed.id, trace_id: span.traceId, span_id: span.spanId, time_unix_nano: span.startTimeUnixNano };
+}
+
+function singleObject(value: unknown): Record<string, unknown> | undefined {
+  return Array.isArray(value) && value.length === 1 && object(value[0]) ? value[0] : undefined;
+}
+
+function otlpId(value: unknown, length: number): value is string {
+  return typeof value === "string" && value.length === length && /^[0-9a-f]+$/.test(value) && /[^0]/.test(value);
+}
+
+function budgetNanos(value: unknown) {
+  if (typeof value !== "string" || !/^[1-9]\d{0,15}$/.test(value)) return null;
+  const amount = BigInt(value);
+  return amount <= 1_000_000_000_000_000n ? amount : null;
+}
+
 async function verifyEnvelope(
+  body: Uint8Array, headers: HeadersInit, signingSecrets: string | readonly string[], options: VerifyWebhookOptions,
+) {
+  const signed = await verifySignedBytes(body, headers, signingSecrets, options);
+  const { id } = signed;
+  const event = decodeJson(signed.body);
+  if (!object(event) || event.id !== id || event.schema_version !== 1
+      || typeof event.type !== "string"
+      || typeof event.occurred_at !== "string" || !Number.isFinite(Date.parse(event.occurred_at))
+      || typeof event.sequence !== "number" || !Number.isSafeInteger(event.sequence) || event.sequence < 1
+      || !object(event.data)) {
+    throw invalidPayload();
+  }
+  return { event, id, type: event.type, data: event.data };
+}
+
+async function verifySignedBytes(
   body: Uint8Array, headers: HeadersInit, signingSecrets: string | readonly string[], options: VerifyWebhookOptions,
 ) {
   const incoming = new Headers(headers);
@@ -99,21 +236,15 @@ async function verifyEnvelope(
   if (!matches.some(Boolean)) {
     throw new WebhookVerificationError("signature", "No signature matched the webhook body.");
   }
+  return { id, body: message.subarray(prefix.length) };
+}
 
-  let event: unknown;
+function decodeJson(body: Uint8Array): unknown {
   try {
-    event = JSON.parse(utf8.decode(message.subarray(prefix.length)));
+    return JSON.parse(utf8.decode(body));
   } catch {
     throw new WebhookVerificationError("payload", "The signed body is not UTF-8 JSON.");
   }
-  if (!object(event) || event.id !== id || event.schema_version !== 1
-      || typeof event.type !== "string"
-      || typeof event.occurred_at !== "string" || !Number.isFinite(Date.parse(event.occurred_at))
-      || typeof event.sequence !== "number" || !Number.isSafeInteger(event.sequence) || event.sequence < 1
-      || !object(event.data)) {
-    throw invalidPayload();
-  }
-  return { event, id, type: event.type, data: event.data };
 }
 
 function invalidPayload() {

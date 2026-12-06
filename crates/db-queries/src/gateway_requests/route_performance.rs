@@ -10,6 +10,13 @@ pub struct RouteOutcome {
     pub median_ms: Option<i64>,
     pub settled_samples: i64,
     pub settled_usd_nanos: Option<String>,
+    pub completion_samples: Option<i64>,
+    pub completion_p90_ms: Option<i64>,
+    pub first_output_samples: Option<i64>,
+    pub first_output_p90_ms: Option<i64>,
+    pub throughput_samples: Option<i64>,
+    pub throughput_p10: Option<f64>,
+    pub throughput_p50: Option<f64>,
 }
 
 pub async fn recent_outcomes<'e>(
@@ -30,7 +37,11 @@ pub async fn recent_outcomes<'e>(
            )
            SELECT offer.id AS "offer_id!", stats.samples AS "samples!",
                   stats.succeeded AS "succeeded!", stats.unconfirmed AS "unconfirmed!", stats.median_ms,
-                  stats.settled_samples AS "settled_samples!", stats.settled_usd_nanos
+                  stats.settled_samples AS "settled_samples!", stats.settled_usd_nanos,
+                  NULL::bigint AS completion_samples, NULL::bigint AS completion_p90_ms,
+                  NULL::bigint AS first_output_samples, NULL::bigint AS first_output_p90_ms,
+                  NULL::bigint AS throughput_samples, NULL::double precision AS throughput_p10,
+                  NULL::double precision AS throughput_p50
            FROM jsonb_to_recordset($5::jsonb) AS offer (
                id text, binding_digest text, upstream_model text,
                applied_aspect_ratio text, output_size jsonb, applied_output jsonb, estimated_usd_nanos bigint
@@ -111,6 +122,7 @@ pub async fn recent_chat_outcomes<'e>(
     offers: &serde_json::Value,
     window_days: i32,
     sample_limit: i64,
+    include_distribution: bool,
 ) -> sqlx::Result<Vec<RouteOutcome>> {
     sqlx::query_file_as!(
         RouteOutcome,
@@ -123,6 +135,7 @@ pub async fn recent_chat_outcomes<'e>(
         window_days,
         sample_limit,
         operation,
+        include_distribution,
     )
     .fetch_all(exec)
     .await

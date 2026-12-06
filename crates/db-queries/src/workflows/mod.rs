@@ -148,6 +148,9 @@ pub use expire_runs::expire_runs;
 mod checkpoint_run;
 pub use checkpoint_run::*;
 
+mod review;
+pub use review::*;
+
 mod cancel_run;
 pub use cancel_run::*;
 

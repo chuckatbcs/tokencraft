@@ -10,9 +10,14 @@ pub async fn list_keys<'e, E: PgExecutor<'e>>(
 ) -> sqlx::Result<Vec<KeyRow>> {
     sqlx::query_as!(
         KeyRow,
-        r#"SELECT id AS "id: GatewayProjectKeyId", principal_id AS "principal_id: GatewayPrincipalId",
-                  key_prefix, expires_at, revoked_at
-           FROM gateway_project_keys WHERE account_id = $1 AND project_id = $2 ORDER BY created_at, id"#,
+        r#"SELECT k.id AS "id: GatewayProjectKeyId", k.principal_id AS "principal_id: GatewayPrincipalId",
+                  k.key_prefix, k.expires_at, k.revoked_at, k.workload_binding,
+                  NOT public.gateway_key_lifetime_permits(a.gateway_key_lifetime_days, k.created_at, k.expires_at)
+                    AS "lifetime_policy_blocked!"
+           FROM gateway_project_keys k JOIN accounts a ON a.id = k.account_id
+           WHERE k.account_id = $1 AND k.project_id = $2
+             AND (k.workload_binding IS NULL OR k.expires_at > now())
+           ORDER BY k.created_at, k.id"#,
         account.as_str(), project.as_str(),
     ).fetch_all(exec).await
 }

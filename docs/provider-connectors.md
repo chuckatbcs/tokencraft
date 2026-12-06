@@ -19,6 +19,8 @@ The development profile uses a loopback PostgreSQL connection and HTTP listener.
 
 For text, configure an `openai_compatible_chat` offer and `TOKENCRAFT_LOCAL_CHAT_BINDINGS`. The gateway uses the existing OpenAI-compatible JSON and SSE transport. A separate service can translate requests to any upstream chat API and inject its own credentials. For a local binding, use `{"version":1,"bindings":[{"name":"chat","endpoint":"http://127.0.0.1:4022/v1/chat/completions","key_env":"TOKENCRAFT_LOCAL_CHAT_KEY_CHAT"}]}` and set the matching catalog offer’s `local_binding` to `chat`. Core chat uses token usage and operator-configured rates.
 
+For a PNG-producing image offer, declare `output.backgrounds` with `transparent`, `opaque`, or both when the bound model supports those modes. The queued connector receives `output.background` as a typed setting. Upgrade gateway APIs, workers, and the connector before advertising the capability. TokenCraft verifies alpha values after decoding the PNG, and an artifact that violates the requested mode fails publication. Frame, audio, and text workloads have no background setting. [Image request format](api-schema.md#generate-and-edit-images)
+
 Traced requests carry a gateway-generated `traceparent` header on queue operations and compatible chat calls. Authenticate the gateway with the service bearer token before using its trace context. A connector can attach local diagnostics to that parent. Keep the context at the connector boundary when calling a vendor. [Request diagnostics](request-diagnostics.md#follow-a-request-into-a-connector)
 
 ## Curate your own catalog
@@ -43,6 +45,207 @@ For a model intended for one organization, give it a dedicated connection and ad
 ```
 
 The key joins the offer's provider, adapter, and binding name with slashes. The connection and all its offers are scoped to that account. Set `projects` to `null` to share the connection account-wide. Without a `connection_access` entry, the gateway exposes the offer in its public catalog. Check scoped discovery with a project key before using the model in a client. [Project model discovery](#find-models-within-a-project) · [Binding preflight](#check-catalog-bindings)
+
+## Publish reviewed model benchmarks
+
+Add `benchmark_snapshot` to the version 1 gateway catalog alongside `offers`. It shares the catalog’s review and 64 KiB file limit. Omit the field to publish no benchmark data. The following setting is a valid empty version 1 snapshot.
+
+```json
+{"benchmark_snapshot": {"version": 1, "series": []}}
+```
+
+Use a separate series for each publisher, task, metric, and measurement protocol that can be compared directly. Assign it a catalog-style `id` and record the `source`, `task`, `metric`, and `as_of` date in YYYY-MM-DD UTC. Source and metric labels take up to 96 UTF-8 bytes, and the task takes up to 160. Set `unit` to `score`, `percent`, `ratio`, `count`, `seconds`, `milliseconds`, or `tokens_per_second`. Set `direction` to `higher_is_better` or `lower_is_better` and define the inclusive range with `minimum` and `maximum`, with the minimum strictly below the maximum. A percent stays within 0–100, a ratio within 0–1, and other units have a magnitude limit of one billion. Only the general `score` unit permits negative values. Each value must be finite and in range. The optional `citation_url` is a reviewed HTTPS link without credentials and takes up to 1,024 bytes.
+
+Each `scores` entry has a concrete catalog `model` ID and numeric `value`. Use each model at most once per series. Release aliases inherit the evidence for the exact model they currently resolve to. The catalog accepts up to 32 series and 512 scores, allows only dates through today, and rejects scores tied to missing models. Remove the affected rows when retiring a concrete model. Publish only operator-reviewed measurements with a clear source and evaluation task. The gateway performs no fetch or benchmark execution.
+
+Upgrade catalog-reading API and worker binaries before adding the snapshot. Use `api-gateway catalog review --base catalog.json --candidate catalog.next.json` to inspect additions and verify the snapshot before rollout. Tenant provider edits export offer patches and preserve the reviewed benchmark snapshot when the operator applies them. [Read benchmark evidence](api-schema.md#compare-model-benchmarks) [OpenRouter benchmark API](https://openrouter.ai/docs/api/api-reference/benchmarks/list-benchmarks)
+
+## Configure chat service tiers
+
+Give each capacity tier its own `openai_compatible_chat` offer, binding, and token rates. Use the same public `model` for offers that serve the same model and give them distinct offer IDs. Set `service_tier` to `default`, `flex`, `priority`, or `ultrafast`. Existing offers without this field use `default`. All offers on a chat binding must use the same tier.
+
+```json
+{
+  "id": "support-chat-flex",
+  "provider": "self_hosted",
+  "model": "support-chat",
+  "adapter": "openai_compatible_chat",
+  "local_binding": "support-flex",
+  "upstream_model": "support-chat-v2",
+  "service_tier": "flex",
+  "pricing": {
+    "kind": "text",
+    "usd_nanos_per_1000_input_tokens": 100000,
+    "usd_nanos_per_1000_output_tokens": 300000
+  }
+}
+```
+
+Point `support-flex` at the actual fleet or upstream service that fulfills the advertised tier. TokenCraft selects the configured binding and prices the workload with that offer's rates. Catalog bindings carry the service tier across approved fallbacks. Keep each tier on its intended binding through the request replay window. After a relabel, a worker rejects an earlier queued request whose admitted tier differs from the current catalog. Upgrade the API and workers before publishing a catalog with tier declarations. [Select a service tier](api-schema.md#select-a-service-tier)
+
+## Configure chat reasoning efforts
+
+Add the following property to an `openai_compatible_chat` catalog offer after verifying the bound upstream model accepts the listed values in its Chat Completions `reasoning_effort` parameter.
+
+```json
+{
+  "reasoning": { "supported_efforts": ["low", "medium", "high"] }
+}
+```
+
+List a nonempty set from `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`. Include `none` only when the upstream model supports that explicit value. Each selected offer uses its configured rates and receives the requested effort unchanged with the admitted `max_completion_tokens` limit. Requests with no selected effort use the standard chat transport fields. Providers can report reasoning tokens in `completion_tokens_details.reasoning_tokens` as part of their completion token count. [Control reasoning effort](api-schema.md#control-reasoning-effort)
+
+## Configure native reasoning token budgets
+
+For a Gemini model and an OpenAI-compatible binding that accept a native thinking budget, declare the exact supported positive range on that individual catalog offer.
+
+```json
+{
+  "reasoning": {
+    "budget": {"dialect":"gemini_openai","min_tokens":128,"max_tokens":24576}
+  }
+}
+```
+
+Verify the configured model and endpoint accept that range before publishing it. Some Gemini models accept thinking levels instead of token budgets. The `gemini_openai` dialect sends the exact caller budget as `extra_body.google.thinking_config.thinking_budget`, sets `include_thoughts` to false, and sends the admitted total through `max_tokens`. `supported_efforts` may coexist with the budget when the upstream model also accepts effort. TokenCraft records valid reported token counts and keeps hidden reasoning out of results and traces. Publish budget declarations after upgrading API replicas and dispatch workers. [Gemini OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai#thinking) · [Gemini thinking models](https://ai.google.dev/gemini-api/docs/thinking) · [Set a reasoning token budget](api-schema.md#set-a-reasoning-token-budget)
+
+Complete the coordinated migration 0160 cutover before publishing declarations. Keep declared effort support available while queued requests drain. A worker rejects a queued request when its saved effort is no longer supported by the active route. [Database cutover](deployment.md#cut-over-without-schema-overlap)
+
+## Promote a model release alias
+
+Add `model_aliases` to the version 1 catalog alongside `offers`. Each entry maps a stable request name to the `model` value on one or more reviewed offers for a concrete release.
+
+```json
+{
+  "model_aliases": {
+    "support-chat-latest": "support-chat-2026-12"
+  }
+}
+```
+
+Use catalog identifiers for the alias and target. A catalog can define up to 64 distinct aliases. Alias names must be different from concrete model names and reserved names such as `auto`. Each target must name a configured concrete model. The target's offers supply capabilities, prices, and project visibility.
+
+To promote a release, add and check its offers and bindings, change the alias target, then roll the reviewed catalog to your API and worker replicas. The catalog revision changes with the mapping. Keep older concrete offers and bindings while their admitted requests drain. Use the concrete model name in clients that need to pin a release.
+
+New requests use the promoted target. A replay with the original scope, idempotency key, and request intent resumes the existing receipt and its recorded version. Scoped quotes bind the release visible at quote time. Re-quote stale unsubmitted requests after promotion.
+
+### Schedule model retirement
+
+Upgrade the API and workers together before adding `model_retirements` to the reviewed version 1 catalog. Publish the same catalog to both process roles ahead of the cutoff.
+
+```json
+{
+  "model_retirements": [
+    {"model": "chat-2026-04", "retire_at": "2027-01-15T00:00:00Z", "replacement_model": "chat-2026-11"}
+  ]
+}
+```
+
+Each entry names a distinct concrete model already backed by a catalog offer and supplies an RFC 3339 timestamp. TokenCraft normalizes timestamps to UTC. An optional replacement must be a different concrete offer-backed model. If it also has a retirement, its deadline must be later. Promote any stable aliases explicitly if clients should use a different target. A replacement is a recommendation and never changes routing.
+
+The gateway uses its UTC clock when it evaluates new quotes and provider submissions. Offers for the retired model and its remaining aliases leave discovery at the cutoff. Provider work already accepted continues through its existing status and reconciliation paths. Keep the retirement declaration and the model's offers and bindings while you want the schedule visible and earlier work to finish. To remove the old offer entirely, wait for accepted jobs to drain and remove obsolete aliases and the matching retirement entry in the same reviewed publication. Use [public catalog release history](#publish-public-catalog-release-history) for the later removal event.
+
+### Publish public catalog release history
+
+Apply migration 0167 and [reapply the runtime grants](deployment.md#roll-out-compatible-database-changes) before enabling history. Upgrade the API and workers before adding `public_release` to a catalog they load. Add the following field to a reviewed catalog that already defines its offers and, optionally, model aliases.
+
+```json
+{
+  "public_release": {
+    "channel": "main-catalog",
+    "sequence": 1
+  }
+}
+```
+
+Keep the channel name stable across API replicas for that catalog. Give independent catalogs different channels and leave ordinary test catalogs unmarked. Increment the positive sequence for each publication. Before rollout, run `api-gateway catalog check-bindings --catalog ./catalog.next.json` with the matching binding configuration. If the catalog uses a reviewed rate feed, rebase it against the new catalog revision as part of the rollout.
+
+Ready API replicas observe the catalog asynchronously. The first observed sequence establishes the baseline. Later sequences compare against the last observation. During a rolling deploy, older replicas retain their normal routing behavior and the recorded feed continues forward. Use a higher sequence for a deliberate rollback. Reusing the latest sequence with different public models or aliases leaves the published feed intact and produces a gateway warning.
+
+Only model identifiers and exact alias transitions from the public catalog are recorded. Changes to prices and restricted connections do not publish model events. If an intermediate sequence never reaches a ready API, the feed compares the next observation with the latest preceding one. Operators can verify the recorded sequence on the Model releases page or with `GET /v1/catalog/releases`. [Read the public release feed](api-schema.md#read-public-catalog-releases)
+
+## Configure zero-rated chat offers
+
+On a compatible chat offer with text output, set `zero_rated: true` and set both text token rates to `0`. Use a direct operator-managed binding. Tenant-key, consumer-funded, compute-stack, and mock bindings are outside this router. Configure an explicit offer for each upstream route you intend to include.
+
+The gateway reserves `zero-rated` as a virtual model name. Rename any existing concrete model or release alias that uses that name before upgrading.
+
+TokenCraft uses its reviewed rates to estimate and reserve zero nano-USD. Review supplier terms before enabling an offer. Supplier-reported costs remain separate and may be nonzero. Published feed rates must remain current for an offer to stay eligible. The worker rechecks the offer and verified binding before sending any admitted request.
+
+Upgrade API and worker binaries before publishing `zero_rated` in the catalog. Validate with `api-gateway catalog check-bindings`, then roll the catalog to API and worker processes together. [Zero-rated chat API](api-schema.md#route-chat-with-zero-catalog-rates)
+
+## Configure Auto Code chat offers
+
+Add `"coding_priority": 10` to a compatible chat offer with text pricing and text output after reviewing that binding for coding requests. Use an integer from 1 through 100. Lower values express a stronger preference. Review each provider binding separately when several offers serve the same model. Removing the field withdraws the offer from Auto Code.
+
+To support an optional coding score floor, mark a reviewed `benchmark_snapshot` series with `"coding_quality": true`. Use `unit: "percent"`, `direction: "higher_is_better"`, a 0–100 scale, an HTTPS citation, and scores with up to two decimal places for exact catalog models. Scores qualify for routing for 90 days from their recorded UTC observation date. Other benchmark series remain available for comparison. Upgrade the API and all workers before publishing this marker or admitting requests with a benchmark floor.
+
+The gateway reserves `auto-code` as a virtual model name. Rename any existing concrete model or release alias using that name before upgrading. Use a concrete model to pin a release or supply a model chain.
+
+Upgrade API and worker binaries before publishing `coding_priority`. Validate the catalog with `api-gateway catalog check-bindings` and roll it to API and worker processes together. Before sending queued work, the worker checks the offer’s current declaration, binding, and price against the admitted estimate. Withdrawing the declaration or raising the estimate can stop a queued request before provider acceptance. [Auto Code chat API](api-schema.md#route-coding-requests-within-an-estimate-cap)
+
+## Declare provider prompt cache key support
+
+After verifying the exact upstream Chat Completions binding accepts `prompt_cache_key`, add `"prompt_cache_key"` to its explicit chat capability’s `features` list. Keep its other verified input and output declarations. A plain-text offer can use this capability.
+
+```json
+{
+  "kind": "chat",
+  "features": ["text_output", "prompt_cache_key"],
+  "output": {"formats": ["json"]}
+}
+```
+
+This declaration is accepted only on `openai_compatible_chat` offers. The outbound request carries a scoped opaque key and uses the provider’s normal retention settings. Run `api-gateway catalog check-bindings` and deploy updated API and worker binaries before publishing the capability. Review each fallback binding separately and preserve the declaration while queued grouped requests drain. [Compatible prompt cache grouping](api-schema.md#group-compatible-requests-for-provider-prompt-caching)
+
+## Record prompt-cache rates
+
+After reviewing the supplier's billing terms for an exact compatible chat offer, add `prompt_cache_rates` alongside its `pricing`. Record the uncached input rate and one or both cache-specific rates in nano-USD per 1,000 tokens.
+
+```json
+{
+  "prompt_cache_rates": {
+    "usd_nanos_per_1000_input_tokens": 10000,
+    "usd_nanos_per_1000_cached_input_tokens": 2000,
+    "usd_nanos_per_1000_cache_write_tokens": 15000
+  }
+}
+```
+
+The read rate can be at most the uncached rate. The write rate can equal or exceed the uncached rate. Declare a write premium only when the connector reports write tokens as a subset of all input tokens and the reviewed tariff applies to those writes. Quotes snapshot the rate review when its uncached rate matches the effective offer rate. Review the cache rates again when the underlying supplier price changes. [Cache-cost evidence](api-schema.md#estimate-the-cost-effect-of-provider-prompt-caching)
+
+## Declare advanced chat sampling
+
+For a reviewed `openai_compatible_chat` binding, add the verified controls to the explicit chat capability's `features`. Available declarations are `frequency_penalty`, `presence_penalty`, and `seed`. Declare each per offer after verifying that the upstream honors the requested values, including explicit zero. List every supported control together with the offer's existing features. TokenCraft excludes offers missing any requested control at admission and when evaluating fallbacks. Upgrade API and worker binaries before publishing the new declarations. Validate the catalog with `api-gateway catalog check-bindings`, and keep the declarations on both API and worker catalogs while queued requests drain. [Chat sampling API](api-schema.md#set-advanced-chat-sampling)
+
+## Declare token log probability support
+
+Add `logprobs` to the explicit chat capability's `features` on a reviewed `openai_compatible_chat` offer that returns OpenAI-shaped `choices[].logprobs.content` for generated text. Add `top_logprobs` alongside it only after verifying the binding honors the alternative-count setting. Verify buffered and streaming behavior on the exact upstream model and binding, including the model name in the response. Upgrade API and worker binaries before publishing the capabilities and use `api-gateway catalog check-bindings` to validate the catalog. [Token log probabilities API](api-schema.md#return-token-log-probabilities)
+
+## Declare chat token limits
+
+Add `chat_limits` to an offer with text pricing when its binding has a documented context or completion limit. For example, an offer can include the following fields.
+
+```json
+{
+  "chat_limits": {
+    "context_length": 32768,
+    "max_completion_tokens": 4096
+  }
+}
+```
+
+Declare either limit or both. Use positive integers and keep the completion limit at or below the total context length when both are declared. Leave out `chat_limits` when neither supplier limit is known. Limits apply to the individual offer, so bindings for the same model can publish different values.
+
+Quote and admission compare the input budget plus the requested completion budget to `context_length`. They also compare the requested completion budget to `max_completion_tokens` on its own. Compatible requests use TokenCraft’s conservative input bound, including text, message overhead, tool definitions, output schemas, and supported media. Native quotes use the supplied text workload bounds. The gateway preserves the submitted input and completion budget.
+
+Check the declared limits in the project offer catalog and the results of a scoped quote. Upgrade API and worker binaries to a release that supports `chat_limits` before publishing a catalog with the new fields. Review the config with `api-gateway catalog check-bindings` and roll it to API and worker processes together. Before sending queued work, the worker uses the current offer’s limits and the recorded workload. Tightening limits can prevent a previously admitted request from reaching a provider. [Project model discovery](#find-models-within-a-project)
+
+## Declare chat quantization
+
+Add a single operator-reviewed `quantization` to a direct `openai_compatible_chat` offer when the exact binding and upstream model have a documented execution precision. Supported values are `int4`, `int8`, `fp4`, `mxfp4`, `nvfp4`, `fp6`, `fp8`, `mxfp8`, `fp16`, `bf16`, and `fp32`. Omit the field when the execution precision is unknown. Multiple offers declaring a precision for the same binding and upstream model must agree.
+
+Run `api-gateway catalog check-bindings` against the reviewed catalog and rollout bundle. Upgrade API and worker binaries before publishing the field. The binding preflight requires a direct endpoint. Pools that select dynamically among compute targets require separate direct offers to publish quantization. Catalog declarations are operator evidence about the upstream deployment. On a filtered request, the gateway verifies the current declaration and exact binding before sending the stored input. [Compatible chat routing controls](api-schema.md#route-a-compatible-chat-request)
 
 ## Prepare offers from the ArtCraft catalog
 
@@ -86,6 +289,62 @@ Use the plugin's binding example to add each selected alias to your queue or cha
 
 Imported offers include an `artcraft_reference` with the original offer ID, catalog revision, and snapshot SHA-256. When import verifies a signature, it also records the publisher key's SHA-256. The native quote includes this record on the candidate, and the admitted request retains it even if the gateway catalog later changes. This identifies the source preset. The estimate uses your configured rate or a reviewed rate feed, whose source and validity window appear separately as `rate_evidence`.
 
+### Declare upstream training use
+
+Review the operator configuration and terms for the exact upstream binding, including any downstream aggregator. Add `"training_use": "not_allowed"` inside the offer’s `data_handling` object only when inputs and outputs are both excluded from model training across the full route. Use `"allowed"` when the declaration permits training. Leave it omitted when the evidence is unknown. Region and retention declarations are independent fields, and a training-use declaration can stand on its own.
+
+Upgrade API and worker binaries before publishing catalog declarations or enabling no-training policies. Older workers reject routing policies or admitted dispatch requirements containing the unknown field and stop before sending request data. Validate the candidate catalog with `api-gateway catalog check-bindings`, publish it across API and worker replicas, and verify the scoped provider directory before turning on the requirement. [Provider data handling API](api-schema.md#provider-data-handling)
+
+### Declare upstream retention purpose
+
+Review the purpose and duration of positive retention for the exact binding and its full upstream path. For example, the following declaration records a five-minute retention bound for abuse prevention and explicitly excludes training.
+
+```json
+{
+  "retention_seconds": 300,
+  "retention_purpose": "abuse_prevention_only",
+  "training_use": "not_allowed"
+}
+```
+
+An abuse-prevention-only declaration requires both a positive duration and explicit training exclusion. Use `"general_purpose"` with a positive duration when reviewed retention includes other uses. Declare zero retention with `"retention_seconds": 0` and omit `retention_purpose`. Positive retention with an omitted purpose remains unknown. Review training use independently for zero-retention offers.
+
+Upgrade API and worker replicas before publishing these declarations or enabling the purpose requirement. Check bindings and confirm that the expected declarations appear in the scoped provider directory. Changing these declarations changes routing eligibility. The provider's actual collection and retention controls remain its responsibility. [Provider data handling API](api-schema.md#provider-data-handling)
+
+### Record dated provider assurance
+
+For an exact offer, record the fields the operator reviewed across the full configured upstream path in `data_handling.assurance`. List one or more existing declarations using `processing_regions`, `retention`, and `training`. A retention review covers the duration and any declared retention purpose. The source link can point to the applicable provider documentation or a review record intended for everyone with access to the offer. The gateway stores the reference without making a network request.
+
+```json
+{
+  "processing_regions": ["eu-west"],
+  "retention_seconds": 0,
+  "training_use": "not_allowed",
+  "assurance": {
+    "reviewed_on": "2026-12-04",
+    "expires_on": "2027-03-04",
+    "reviewed_fields": ["processing_regions", "retention", "training"],
+    "evidence_url": "https://provider.example.test/reviews/inference-data-handling"
+  }
+}
+```
+
+Use UTC calendar dates. The review starts on `reviewed_on` and expires at the start of `expires_on`, at most 366 days later. Use an HTTPS DNS URL without credentials, an explicit port, a query, or a fragment. Set `withdrawn: true` or remove the review if its evidence no longer supports the declaration. Review the offer again when its binding, data policy, or downstream path changes.
+
+Upgrade APIs and workers before publishing assurance records or enabling a current-assurance requirement. Check the candidate catalog with `api-gateway catalog check-bindings` and verify the scoped provider directory after publication. The gate uses the offer record visible to the dispatching worker, so publish withdrawals to every active replica. Existing receipts preserve the original evidence and enforce fresh data policy on a new send. [Provider data handling API](api-schema.md#provider-data-handling) · [OpenRouter provider assurance practices](https://openrouter.ai/blog/announcements/data-processing-incidents-on-inference-providers/)
+
+### Configure local PDF text extraction
+
+Install a maintained Poppler `pdftotext` from your deployment's trusted system packages. Set `TOKENCRAFT_PDFTOTEXT_PATH` to its absolute executable path on each API or combined gateway that handles chat admission. Leave the setting unset to keep extraction off. Deploy the API and workers together before using the new `pdf_text` source in requests.
+
+The gateway invokes the executable directly with the PDF on standard input and reads bounded UTF-8 text from standard output. It discards converter diagnostics, clears the child environment, limits each process to two concurrent conversions, and gives each conversion four seconds. The operator-selected executable must implement Poppler's text, page selection, and form-feed output convention. For isolated deployments, this path can point to the operator's approved sandbox launcher for that same executable. A successful extraction uses the existing private chat admission and provider dispatch policy. It requires only a text-capable offer. [Private PDF request format](api-schema.md#read-text-from-a-private-pdf-in-chat) · [Poppler pdftotext manual](https://manpages.debian.org/trixie/poppler-utils/pdftotext.1.en.html)
+
+### Configure local PDF OCR
+
+Install maintained Poppler utilities, Tesseract, and its English language data from trusted packages. Set `TOKENCRAFT_PDF_OCR_PDFINFO_PATH`, `TOKENCRAFT_PDF_OCR_PDFTOCAIRO_PATH`, and `TOKENCRAFT_PDF_OCR_TESSERACT_PATH` together to absolute executable paths. If the installed Tesseract needs an explicit language data path, set `TOKENCRAFT_PDF_OCR_TESSDATA_DIR` to the absolute directory containing `eng.traineddata`. Leave these settings unset to disable OCR. Deploy compatible API and worker binaries before accepting `pdf_ocr` requests.
+
+The gateway checks page count with `pdfinfo`, rasterizes one grayscale page at a time with `pdftocairo`, and reads English UTF-8 text from Tesseract. It passes the input and intermediate page images only through local pipes, discards stderr, clears the child environment, and uses one OCR slot per API process. The entire job has a ten-second deadline. A page is bounded to 1,600 pixels per edge and a 3 MiB raster. Use the deployment's normal process isolation for untrusted file parsers. The gateway accepts the same CLI conventions from approved sandbox launchers. [Poppler rasterizer](https://manpages.debian.org/testing/poppler-utils/pdftocairo.1.en.html) · [Tesseract CLI](https://tesseract-ocr.github.io/tessdoc/Command-Line-Usage) · [Private OCR request format](api-schema.md#read-a-scanned-private-pdf-with-local-ocr)
+
 ### Check catalog bindings
 
 Run the binding preflight with the reviewed candidate and the same binding files and service credential environment you plan to deploy. Set only the file variables that apply to your catalog.
@@ -98,11 +357,35 @@ TOKENCRAFT_LOCAL_CHAT_BINDINGS=./chat-bindings.json \
 
 The command uses the gateway's catalog and binding loaders. It checks that every queue and chat offer resolves to a configured binding, validates service credential formats and endpoint rules, and checks compute placement against offer policy. It exits nonzero on invalid configuration. The JSON report gives the binding-pinned catalog revision before rate feeds apply, local offer assignments, and whether each binding uses tenant keys. It omits endpoint URLs and credential values. The preflight accesses local configuration only. Submit a test request to confirm provider connectivity. Use the rollout check to protect outstanding work. [Connector rollout](deployment.md#check-a-connector-rollout)
 
+### Review model authors and families
+
+Add optional model metadata at the root of a reviewed version 1 catalog. Use the concrete catalog model ID as the key.
+
+```json
+{
+  "model_metadata": {
+    "studio-chat-2026": { "author": "studio-labs", "family": "studio-text" }
+  }
+}
+```
+
+Use lowercase identifiers of 1 to 64 letters, digits, and single hyphen separators. Include either declaration or both after review. The gateway derives release-alias metadata from its current concrete target. Keep this map with your reviewed base catalog when applying a provider preview patch. Upgrade API and workers before publishing the new catalog fields, then run `api-gateway catalog check-bindings` with the same catalog and binding configuration. [Model metadata filters](api-schema.md#discover-models-by-author-and-family)
+
 ### Find models within a project
 
 `GET /v1/catalog/models` lists public model IDs and capabilities. `GET /v1/catalog/models/scoped` adds the custom offers shared with the caller's project and groups capabilities after applying its provider allowlists and connection exclusions. Sessions supply `account_id` and optionally `project_id`. Project API keys use their own scope and require `requests:submit`. The scoped response is private and cannot be stored by a cache.
 
 Use `GET /v1/catalog/models/scoped` to populate an application's model picker, then `POST /v1/quotes/scoped` to validate a specific workload, check connector availability, and compare current rates. Public model reviews are available for models in the public catalog.
+
+The public and scoped model lists and `GET /v1/models` support `q` for case-insensitive alias search, `provider` for an exact provider ID, and `operation` for a named capability such as `text_to_image`. Use comma-separated `input_modalities` and `features` to require all listed inputs and features together. Use `output_modalities` to match any listed output. Inputs include `text`, `image`, `audio`, `video`, and `file`. Outputs include `text`, `image`, `audio`, `video`, `mesh`, `embeddings`, and `rerank`. For example, `GET /v1/catalog/models/scoped?operation=chat&input_modalities=text,image&output_modalities=text&features=tool_calls` requires the requested combination on a single visible offer and operation. By default, the compatible list returns every project-visible model in model ID order.
+
+Use `context` and `min_completion_tokens` to require declared chat capacity on the same offer. `supported_parameters` accepts comma-separated declarations such as `tools`, `response_format`, and `reasoning_effort`. A matching offer satisfies the entire filter combination. Add `sort=context-high-to-low` to rank by the largest declared context among matching offers. Models without context evidence sort last, and model ID breaks ties. Use `limit` from 1 to 1000 and `offset` to page over the filtered model rows. Paginated results include `total_count`.
+
+The compatible response includes the modalities and operations found across matching offers. Each entry in `chat_offers` includes its provider, offer ID, service tier, and any declared chat limits and parameters. Top-level token limits appear when all matching compatible chat offers declare the same value. The top-level parameter list contains their shared declared parameters. Follow `links.offers` for the scoped offer catalog and pricing.
+
+The `quantizations` query accepts a comma-separated list of allowed precisions. It matches only declared compatible chat offers and composes with the other filters on the same offer.
+
+Read `GET /v1/catalog/models/{model}/offers` with the same project credentials to inspect the offers behind an alias. In the project Playground, open **Provider offers** below the model picker. Inspect declared data handling, operation limits, configured unit rates, and rate validity. Fixture execution and consumer funding requirements are marked separately. A scoped quote evaluates workload constraints and live availability.
 
 Use a shared local model ID for equivalent offers when you want TokenCraft to compare providers. For example, a local five-second video model can have separate fal and Kinovi offers. Each offer keeps its own upstream model, binding, capabilities, and price. The scoped quote includes the estimates and the selected offer. By default it selects the lowest priced eligible offer. Request and account preferences can change the order within the project's limits. [Routing policy](deployment.md#routing-policy-precedence)
 
@@ -276,6 +559,14 @@ Organizations manage credentials for the connections visible to their account. A
 
 In the console, expand **Provider credentials** under **Providers** for an organization default, or open **Project Settings → Provider exclusions** for a project override. Choose the binding and credential scope. Enter a key to save or rotate it. The panel shows key versions and states and asks for confirmation before revocation.
 
+Use **Model access on save** to constrain the new credential version to exact catalog model IDs for that binding. The project can inherit the organization credential and its list. An explicit project key has its own model access. Each criterion applies after alias resolution, so moving an alias cannot take the credential to a different model outside its list.
+
+The provider credential PUT accepts an optional `allowed_models` array of one to 64 distinct, concrete model IDs. Omitting it on save preserves the current or inherited allowance. Send `null` to explicitly allow all models for the binding. To inherit the organization default, send `"inherit": true` and omit the model list. Credential version reads expose this metadata to authorized administrators without returning the key.
+
+A request keeps its admitted credential version. Before a send, the worker requires the model to be permitted by both that version and the current policy on the same credential slot. If a newer version restricts a model, already accepted jobs can still reconcile with the original key. Alternate routing checks the credential for the proposed offer before sending. Selected scoped quotes may report `provider_credential_model_excluded` for an offer whose key excludes the model.
+
+Pause admissions and stop earlier API and worker releases before migrating to schema 187. Older gateway builds cannot enforce these restrictions. Upgrade every participant before enabling restricted versions. The vault authenticates version model metadata with the encrypted key, so earlier vault readers cannot decrypt restricted versions.
+
 The organization key is the default for projects. A project override takes precedence. Choose **Use organization default** in the console or send `{"expected_version":2,"inherit":true}` through the API to return a project to its active organization key. A revoked override makes the offer unavailable until an organization admin saves another key or selects inheritance. Scoped quotes exclude unavailable bindings.
 
 Each admitted request pins its credential scope, version, and binding identity. Rotation keeps the old key available to jobs already pinned to it, then clears its ciphertext once those jobs reach a terminal state. Revocation clears the ciphertext immediately and prevents dispatch from acquiring the key. Quiesce unfinished work before changing the binding identity. The worker sends the pinned upstream key in `X-TokenCraft-Upstream-Key` only to the configured connector. The connector must authenticate the service bearer first, omit the header from logs, and forward the key solely to its upstream API using that API’s authentication scheme.
@@ -325,20 +616,52 @@ Each request authenticates with `Authorization: Bearer <binding token>`. JSON re
 | `video` | `duration_seconds`, `aspect_ratio`, `resolution` such as `720p` | MP4 |
 | `audio` | `duration_seconds`, `format: "wav"` | PCM WAV |
 | `mesh` | `format: "glb"` | GLB with embedded geometry |
-| `inference` | `operation` containing a typed speech, transcription, embeddings, or reranking request | PCM WAV or JSON |
+| `inference` | `operation` containing a typed speech, transcription, embeddings, reranking, or chat batch request | PCM WAV or JSON |
 
 Declare inference pricing as `{"kind":"inference","operation":"embeddings","unit":"text_bytes","usd_nanos_per_unit":100,"max_units":65536}` and add an explicit operation capability. Speech synthesis uses `characters`, transcription uses `audio_bytes`, and reranking uses `documents`. Declare the output format as `wav` for speech and `json` for the other operations. A transcription offer also declares its supported `reference_audio` types and size limit.
 
 The connector receives `input.operation` with a `type` field. Speech synthesis includes `text` and `voice`. For transcription, the gateway replaces the scoped asset reference with `audio: {"media_type":"audio/wav","data_base64":"…"}` and forwards the optional `language`. Embeddings include `input` and optional `dimensions`. Reranking includes `query`, `documents`, and the resolved `top_n`.
 
+To enable image reranking, set `accepts_rerank_images: true` on a managed connector binding with `receipt_lookup: true`. The offer's `rerank` capability must declare `features: ["rerank_images"]`, JSON output, and a `reference_image` input with reviewed `image/png` or `image/jpeg` types, `min_count: 0`, `max_count` up to eight, and `max_bytes` up to 2 MiB per image. Choose a per-document rate that covers every supported document shape. Configure the connector to handle up to 4 MiB of decoded images in a request.
+
+The gateway reads and verifies active uploads again in the receipt's scope before send. Text documents use strings. Each image document arrives as `{"image":{"media_type":"image/png","data_base64":"…"},"text":"Optional caption"}` in its original position. The connector returns only original indices and scores. The `rerank` [primitive registry](../crates/core/provider-mapping/schemas/v1.json) describes the connector wire after the gateway resolves upload references. Upgrade the API and workers before enabling image reranking on a reviewed binding.
+
+A supplier-native chat batch uses `{"kind":"inference","operation":"chat_batch","unit":"token_budget",...}` pricing and a `chat_batch` capability with `json` output. The connector receives one `input.operation` with `type: "chat_batch"` and ordered `rows` holding `custom_id`, `prompt`, and `max_output_tokens`. Return a single accepted job handle and deliver one slot-0 JSON result with `type: "chat_batch"` and ordered per-row outcomes after supplier completion. The gateway verifies the exact ordered IDs against the admitted workload. Keep the durable connector journal and uncertain-send recovery keyed by the gateway request ID. Deploy matching gateway and worker versions before publishing the new capability. [Native batch inputs and results](api-schema.md#submit-a-provider-native-chat-batch)
+
+Declare `speech_voices: ["your-reviewed-voice"]` on a `speech_synthesis` capability only after confirming those exact voice IDs on the connector. This allowlist accepts 1–32 distinct case-sensitive identifiers under the same validation as the `voice` input. TokenCraft filters offers by the reviewed list in quotes with `operation.speech_voice`, in admission and fallback, and again before the worker sends audio work. Omission keeps the existing connector-defined behavior. Keep tenant-specific voices on connections whose catalog access is restricted to the intended projects. The discovery endpoints expose reviewed IDs to anyone who can submit to that offer. [Audio APIs](api-schema.md#synthesize-speech-and-transcribe-audio)
+
+On a transcription capability, `transcription_language_hints` optionally names up to 32 distinct, provider-documented values for `language`. This is discovery metadata and does not impose an extra admission constraint. Declare input MIME types and byte limits as usual. Audio discovery derives the compatible formats and the effective byte limit from the offer's declared constraints and connector byte pricing limit. Deploy matching gateway and worker binaries before publishing either new declaration, then run the [binding preflight](#check-catalog-bindings).
+
 Use slot 0 for inference results. For speech, reply with PCM WAV. For the other operations, reply with up to 4 MiB of `application/json` and include the corresponding `type` and `text`, `embeddings`, or `ranking` field. The gateway verifies the response against the admitted input and stores it as the request result. [Connector inference API](api-schema.md#submit-connector-inference)
+
+On a reviewed connector-queue transcription offer, declare `transcription_segment_timestamps`, `transcription_word_timestamps`, or both in the transcription capability's `features`. Keep the `reference_audio` input constraint and `json` output format. Deploy compatible gateway and worker binaries before publishing these features, then run the [binding preflight](#check-catalog-bindings). Declare only granularities the exact upstream endpoint supports.
+
+The gateway forwards `input.operation.timestamp_granularities` only for verbose requests. Translate that array to the upstream's timestamp controls. Normalize the JSON artifact to `type: "transcription"`, `text`, the requested `segments` and/or `words` arrays, and optional provider-reported `language` and `duration`. Each segment has `start`, `end`, and `text`. Each word has `start`, `end`, and `word`. Keep reported seconds and text unchanged. Supply the requested arrays even for silence. Omit metadata the upstream did not report.
+
+Time ranges are ordered by start time, may overlap or share a start, and must satisfy `0 ≤ start ≤ end ≤ 86400`. If supplied, duration uses the same bounds and permits up to 50 ms of rounding difference at the final boundary. Language is a short ASCII label such as `en-US` or `english`. The gateway accepts up to 1,024 segments and 4,096 words. Segment text is limited to 4,096 UTF-8 bytes and each word to 256 bytes, with at most 128 KiB across all timestamp entries and a separate 128 KiB transcript text limit. The connector must normalize its output to this contract before delivery. Accepted provider work yielding a missing or invalid requested array fails with `provider_artifact_invalid` under the existing result and charge lifecycle.
+
+An embeddings result can include `"usage":{"prompt_tokens":8,"total_tokens":8}` when the upstream reports its token consumption. Both fields use equal nonnegative integer counts because embeddings consume input tokens. Deploy the updated gateway workers before enabling this optional field on connectors. TokenCraft keeps verified token observations on the receipt and prices the job using the offer's declared text-byte rates. [Compatible embeddings](api-schema.md#embed-text)
 
 The gateway sends the aspect ratio applied by the quote. A video resolution is the short edge, from 240 to 2160 pixels. The gateway derives the long edge from the ratio, rounds down to an even pixel count, and caps it at 4096. Results must match the selected workload and pass the gateway’s format and size checks.
 
+The managed Fal `wan/v2.6/text-to-video` adapter can accept a request seed with `accepts_video_seed: true` on the binding and `output.seed: true` on the reviewed offer capability. The connector forwards `input.output.seed` as the upstream integer when supplied, preserving zero. When a slot-0 MP4 read requests `X-TokenCraft-Video-Seed: 1`, the connector can return the reported seed in the same response header. Include the header only when the provider explicitly reports a valid unsigned 32-bit integer for the completed job. The gateway records it with the validated result. [Fal Wan 2.6 setup](../plugins/providers/inference/fal/README.md#enable-wan-26-video-seeds)
+
+The reviewed Fal Recraft vector binding takes `input.kind: "image"` with `input.output.format: "svg"` and publishes one `image/svg+xml` result at slot 0. It forwards the prompt, an explicit width and height, and the enabled supplier safety checker to the vector endpoint. The gateway checks the type, bounds, aspect ratio, and allowed XML content before publishing the same bytes under private attachment headers. Use a separately reviewed offer rate and deploy the updated connector, API, and workers before publishing the offer. [Editable SVG API](api-schema.md#generate-editable-svg)
+
+For managed GPT Image JPEG and WebP, set `accepts_jpeg_webp: true` on the connector binding and declare each format on the text-to-image offer. Use `output.compression_formats` to declare the formats for which that offer accepts the optional `input.output.output_compression` integer. Pass it to the supplier exactly when present and keep the final MIME type as `image/jpeg` or `image/webp`. Output is limited to a single still image up to 2 MiB. Keep preview support limited to PNG. The slot-0 usage header negotiation also applies to verified JPEG and WebP artifacts. [JPEG and WebP API](api-schema.md#generate-jpeg-or-webp)
+
+A managed GPT Image 2.6 GIF offer uses a dedicated `accepts_animated_gif` binding with receipt lookup and a single-output `text_to_image` capability. Declare `output.formats: ["gif"]`, exact `output.dimensions`, and `output.animation` limits. The connector translates the requested width and height to `size`, and sends `frame_count` and `frame_duration_ms` in one buffered request. Return the original animation at slot 0 as `image/gif`. The same optional usage header is available after verification. [GIF setup](../plugins/providers/inference/openai-images/README.md#enable-animated-gifs)
+
 An image edit requires `image_edit: true` on its image offer and `accepts_image_edits: true` on its queue binding. The source limit is 2 MiB before base64, and the prompt limit is 4,000 UTF-8 bytes before JSON encoding. Allow for both encodings and the job metadata when limiting the connector request body. Use a new binding name when enabling this capability so already accepted requests keep their pinned connector identity. Keep the source bytes out of plugin logs and retained job records. [Image edit admission](api-schema.md#quote-and-submit-a-source-image-edit)
+
+For the managed GPT Image edit adapter, publish a dedicated `image_edit` capability with one required PNG `source_image`, an optional single PNG `mask`, one PNG output, and the exact reviewed dimensions corresponding to its aspect ratios. Use receipt lookup and polling on the binding. The worker rechecks active edit capability, source and mask geometry, and zero-alpha pixels in the mask before sending. The bundled connector forwards the original staged bytes as multipart parts and reports usage only from the matching final `image_edit.completed` event. Masked fallback stays within the reviewed GPT Image mask convention when using this adapter. [GPT Image operator setup](../plugins/providers/inference/openai-images/README.md#enable-private-gpt-image-editing)
 
 
 An offer can declare typed `capabilities` for each operation it supports. Legacy catalog entries retain their text, image, video, audio, or mesh defaults. For an asset-based operation, declare the accepted input role, media types, count and byte limits. An `image_to_video` offer requires a queue binding with `accepts_workflow_frames: true`. Image and video connector inputs can include resolved `output` settings. Declare quality, dimensions, or style only for image and video offers whose adapters apply those settings. Audio, mesh, chat, and queued inference capabilities accept their delivery format and reject these other declarations when the catalog loads. See the fal example catalog for a first-frame binding with declared video styles. [Scoped asset inputs](api-schema.md#quote-with-a-private-input-asset)
+
+For live partial images, declare `image_previews` on a PNG text-to-image capability without input roles, and set `accepts_image_previews: true` on its managed queue binding. The gateway adds `input.preview: true` only to opted-in, single-image jobs. The connector can respond to authenticated `GET /v1/jobs/{handle}/preview?after=0` with its latest `image/png` frame and one-based `X-TokenCraft-Preview-Sequence` from 1 through 2, or return `204` when there is no newer frame. Serve at most 2 MiB per PNG and keep its aspect ratio consistent with the admitted request. An invalid frame does not alter the final result path. Stop serving frames after completion or their short live retention window, and deliver the final PNG in the normal slot 0 response. Deploy matching gateway and worker binaries before publishing the capability. [Image preview API](api-schema.md#read-live-image-previews)
+
+An image connector may return provider-reported token usage on the final slot 0 PNG, JPEG or WebP when its artifact request includes `X-TokenCraft-Image-Usage: 1`. Return a single `X-TokenCraft-Image-Usage` response header with a JSON object under 512 bytes. Include the provider's exact nonnegative integer `input_tokens`, `output_tokens`, and `total_tokens`, with the total equal to input plus output and at most 10,000,000. Include verified optional input text and image subtotals under `input_tokens_details`. Each subtotal must be at most the input count, and together they must sum to the input count if both are supplied. Omit invalid totals or invalid subtotals. Keep the same observation available across artifact retrieval retries. The gateway stores it only with a verified successful image result, separately from retained media and without inferring charges. Older workers can retrieve existing PNG jobs because the opt-in uses an artifact header and leaves status JSON unchanged.
 
 For the bundled Fal image edit and image-to-video upstream models, the catalog requires one PNG of at most 2 MiB per input role supported by the selected model. Masked editing requires a 1024×1024 source and mask. Two-frame video requires both a first and last frame. Queue connectors that accept JPEG or other typed assets can declare those inputs on their own offers.
 

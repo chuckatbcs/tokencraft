@@ -175,6 +175,13 @@ fn generation_binding(
             .for_offer(slot)
             .is_some_and(|binding| {
                 (!frame || binding.accepts_workflow_frames) && (!offer.image_edit || binding.accepts_image_edits)
+                    && (!super::openai_image_edit::reviewed(offer) || super::openai_image_edit::accepts_binding(binding))
+                    && (binding.accepts_image_previews || !offer.capabilities.iter().any(|capability|
+                        capability.features.contains(&super::super::capabilities::Feature::ImagePreviews)))
+                    && (binding.accepts_jpeg_webp || !super::connector::declares_compressed_images(offer))
+                    && (binding.accepts_animated_gif || !super::animated_gif::declares(offer))
+                    && (binding.accepts_video_seed || !super::video::declares_seed(offer))
+                    && (binding.accepts_rerank_images || !super::super::rerank::documents::declares(offer))
             }),
         Adapter::Mock => false,
     }

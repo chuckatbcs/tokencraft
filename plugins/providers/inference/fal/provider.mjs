@@ -1,5 +1,5 @@
 import { cancelUnusedBody, checkReadBackoff, readJson, submitUpstream, upstream } from './queue.mjs';
-import { models } from './models.mjs';
+import { models, validVideoSeed } from './models.mjs';
 
 export function fal({ origin, key, artifactOrigins }) {
   const response = async (path, authorization) => {
@@ -33,11 +33,12 @@ export function fal({ origin, key, artifactOrigins }) {
       if (status.status !== 'COMPLETED') throw new Error('unexpected fal job status');
       if (status.error || status.error_type) return { status: 'failed' };
       if (!includeFiles) return { status: 'succeeded' };
-      const files = model.files(await response(path, authorization));
+      const result = await response(path, authorization);
+      const files = model.files(result);
       if (!files.length || files.some((url) => typeof url !== 'string' || !url)) {
         throw new Error('unexpected fal result');
       }
-      return { status: 'succeeded', files };
+      return { status: 'succeeded', files, ...(model.reportsSeed && validVideoSeed(result?.seed) && { reportedSeed: result.seed }) };
     },
   };
 }

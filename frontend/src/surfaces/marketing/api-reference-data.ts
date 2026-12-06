@@ -28,20 +28,24 @@ export type ReferenceOperation = {
 export const contractVersion = contract.openapi;
 
 export const referenceGroups = [
-  "Catalog and quotes", "Generation and chat", "Requests and artifacts", "Projects and access",
+  "Catalog and quotes", "Generation and chat", "Retrieval", "Requests and artifacts", "Projects and access",
   "Routing and providers", "Usage and exports", "Webhooks and connectors", "Accounts and sessions",
   "MCP and OAuth", "Service and operations",
 ];
 
 function group(operation: Operation, path: string): string {
+  if (/^\/v1\/(embeddings(?:\/models)?|rerank|extractions(?:\/\{id\})?)$/.test(path)) return "Retrieval";
+  if (/^\/v1\/audio\/(speech|transcriptions)\/models\b/.test(path)) return "Catalog and quotes";
+  if (/^\/v1\/audio\/(speech|transcriptions)$/.test(path)) return "Generation and chat";
   if (operation.tags?.includes("media") || operation.tags?.includes("chat")) return "Generation and chat";
   if (/^\/v1\/(catalog|quotes|schemas)\b|\/reviews\b/.test(path)) return "Catalog and quotes";
   if (/webhook|connector-jobs/.test(path)) return "Webhooks and connectors";
   if (/^\/v1\/(operations|setup|rate-limits)\b/.test(path)) return "Service and operations";
-  if (/^\/v1\/(usage|exports|archives)\b|\/(settlements|client-budgets)\b/.test(path)) return "Usage and exports";
+  if (/^\/v1\/(usage|analytics|exports|archives)\b|\/(settlements|client-budgets)\b/.test(path)) return "Usage and exports";
+  if (/\/classifications$/.test(path)) return "Requests and artifacts";
   if (/^\/v1\/(providers|provider-|compute-providers|routing-policy)\b|\/providers$/.test(path)) return "Routing and providers";
-  if (/^\/v1\/projects(\/|$)/.test(path) && !path.includes("/requests/")) return "Projects and access";
-  if (/^\/v1\/(model-requests|requests)\b|\/requests\//.test(path)) return "Requests and artifacts";
+  if (/^\/v1\/(projects|management)(\/|$)/.test(path) && !path.includes("/requests/")) return "Projects and access";
+  if (/^\/v1\/(model-requests|requests|upstream-requests)\b|\/requests\//.test(path)) return "Requests and artifacts";
   if (/^\/(mcp|\.well-known)\b/.test(path)) return "MCP and OAuth";
   if (/^\/v1\/(auth|accounts|user|invitations|files)\b/.test(path)) return "Accounts and sessions";
   return "Service and operations";

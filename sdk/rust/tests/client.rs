@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokencraft_sdk::{
-    AssetReference, AssetSource, ChatContentPart, ChatMessage, Error, InferenceInput, InferenceOptions, InferenceOutput, InferenceRequest,
-    InferenceResult, InputKind, OperationKind, OperationWorkload, Provider, Quote, QuoteInput, Ranking,
+    AssetReference, AssetSource, ChatBatchInput, ChatBatchOptions, ChatBatchStatus, ChatCacheStatus, ChatContentPart, ChatMessage, CompatibleChatOptions, CurrentKeyKind, Error, InferenceInput, InferenceOptions, InferenceOutput, InferenceRequest,
+    ChatPerformanceTargetsOutcome, ChatResponseHealingOutcome, GenerationPerformanceSort, InferenceResult, InputKind, ModelFilters, ModelInputModality, ModelOutputModality, OperationFeature,
+    OperationKind, OperationWorkload, Provider, Quote, QuoteInput, Ranking,
     RequestStatus, Role, SubmitOptions, TokenCraftClient, VideoCapability, WaitOptions, Workload,
 };
 use tokio::{
@@ -16,6 +17,659 @@ use tokio::{
 const REQUEST: &str = "req_01m881w0c8np13xfvetqsbk8m0";
 const PROJECT: &str = "proj_01m881w0c8np13xfvetqsbk8m0";
 const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+#[tokio::test]
+async fn chat_synthesis_preserves_the_signed_quote_intent_and_client_scope() {
+    use tokencraft_sdk::ChatSynthesisInput;
+
+    let batch = REQUEST.replacen("req_", "batch_", 1);
+    let quote_id = format!("quo_s1_{}", "a".repeat(96));
+    let input = ChatSynthesisInput {
+        model: "third-fixture", question: "What do they agree on?", ordinals: &[1, 0], max_total_usd_nanos: 1000,
+    };
+    let wire = json!({
+        "id": quote_id, "catalog_revision": "synthetic", "currency": "USD", "expires_at": "2099-01-01T00:00:00Z",
+        "selected_offer_id": null, "candidates": [],
+        "input": {"model": "third-fixture", "workload": {"kind": "text", "max_input_tokens": 100, "max_output_tokens": 1500},
+            "max_total_usd_nanos": 1000},
+        "synthesis": { "batch_id": batch, "sources": [
+            {"ordinal": 0, "request_id": REQUEST, "model": "first-fixture"},
+            {"ordinal": 1, "request_id": format!("{}1", &REQUEST[..REQUEST.len()-1]), "model": "second-fixture"},
+        ] }
+    });
+    let (origin, captured) = reply("200 OK", "", &wire.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let quote = client.quote_chat_synthesis(&batch, &input, Some("studio")).await.unwrap();
+    assert_eq!(quote.synthesis.sources.len(), 2);
+    let (head, sent) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("post /edge/v1/chat/batches/{batch}/synthesis/quote http/")));
+    assert!(head.contains("x-tokencraft-client-ref: studio\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&sent).unwrap(), json!(input));
+
+    let location = format!("/v1/requests/{REQUEST}");
+    let receipt_headers = format!("TokenCraft-Request-Id: {REQUEST}\r\nLocation: {location}\r\n");
+    let receipt = json!({ "id": REQUEST, "project_id": PROJECT, "status_url": location });
+    let (origin, captured) = reply("202 Accepted", &receipt_headers, &receipt.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let accepted = client.submit_chat_synthesis(&batch, &input, &quote, "fixture-synthesis", Some("studio")).await.unwrap();
+    assert_eq!(accepted.id, REQUEST);
+    let (head, sent) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("post /edge/v1/chat/batches/{batch}/synthesis http/")));
+    assert!(head.contains("x-tokencraft-client-ref: studio\r\n"));
+    assert!(head.contains("idempotency-key: fixture-synthesis\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&sent).unwrap(), json!({"input": input, "quote_id": quote_id}));
+}
+
+#[tokio::test]
+async fn private_request_metadata_reads_exact_client_and_keeps_debug_redacted() {
+    let (origin, captured) = reply("200 OK", "Cache-Control: private, no-store\r\n",
+        r#"{"metadata":{"episode":"fixture-private-value"},"expires_at":"2099-01-01T00:00:00Z"}"#).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let value = client.request_metadata(REQUEST, Some("scope:fixture")).await.unwrap();
+    assert_eq!(value.metadata.0["episode"], "fixture-private-value");
+    assert_eq!(value.expires_at.as_deref(), Some("2099-01-01T00:00:00Z"));
+    assert!(!format!("{value:?}").contains("fixture-private-value"));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("get /edge/v1/requests/{REQUEST}/metadata http/")));
+    assert!(head.contains("x-tokencraft-client-ref: scope:fixture\r\n"));
+    assert!(head.contains("cache-control: no-store\r\n"));
+}
+
+#[tokio::test]
+async fn background_responses_validate_receipt_identity_and_read_current_results() {
+    use tokencraft_sdk::{BackgroundResponseOptions, ResponseOutput, ResponseResultStatus, ResponseStatus};
+
+    let id = REQUEST.replacen("req_", "resp_", 1);
+    let previous = "resp_01m881w0c8np13xfvetqsbk8m1";
+    let location = format!("/v1/responses/{id}?client_ref=writer");
+    let receipt = json!({ "id":id, "object":"response", "background":true, "request_id":REQUEST,
+        "project_id":PROJECT, "response_url":location, "status_url":format!("/v1/requests/{REQUEST}"),
+        "status":"queued", "store":true, "previous_response_id":previous });
+    let headers = format!("Location: {location}\r\nTokenCraft-Request-Id: {REQUEST}\r\n");
+    let (origin, captured) = reply("202 Accepted", &headers, &receipt.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let input = json!({"model":"fixture-chat","input":"A synthetic request","max_output_tokens":24,
+        "store":true,"previous_response_id":previous});
+    let accepted = client.submit_background_response(&input, BackgroundResponseOptions {
+        client_ref: Some("writer"), max_cost_nanos: Some(100_000),
+        ..BackgroundResponseOptions::new("queue-response-once")
+    }).await.unwrap();
+    assert_eq!(accepted.request_id, REQUEST);
+    assert_eq!(accepted.status, ResponseStatus::Queued);
+    assert!(accepted.store);
+    assert_eq!(accepted.previous_response_id.as_deref(), Some(previous));
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/responses http/"));
+    assert!(head.contains("idempotency-key: queue-response-once\r\n"));
+    assert!(head.contains("x-tokencraft-client-ref: writer\r\n"));
+    assert!(head.contains("x-tokencraft-max-cost-nanos: 100000\r\n"));
+    let mut expected = input.clone();
+    expected["background"] = json!(true);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), expected);
+
+    let mut completed = receipt;
+    completed.as_object_mut().unwrap().extend(json!({
+        "status":"completed", "request_status":"succeeded", "created_at":123, "completed_at":124,
+        "model":"fixture-chat", "service_tier":"default", "can_cancel":false, "result_status":"available",
+        "result_expires_at":"2090-01-01T00:00:00Z", "usage":null, "error":null, "incomplete_details":null,
+        "output":[{"id":"fc_test","type":"function_call","status":"completed",
+            "call_id":"tool_fixture","name":"calendar","arguments":"{}"}]
+    }).as_object().unwrap().clone());
+    let (origin, captured) = reply("200 OK", "", &completed.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let result = client.background_response(&id, Some("writer")).await.unwrap();
+    assert_eq!(result.result_status, Some(ResponseResultStatus::Available));
+    assert_eq!(result.result_expires_at.as_deref(), Some("2090-01-01T00:00:00Z"));
+    assert!(matches!(&result.output[0], ResponseOutput::FunctionCall { name, .. } if name == "calendar"));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("get /edge/v1/responses/{id}?client_ref=writer ")));
+    assert!(matches!(client.background_response(REQUEST, None).await, Err(Error::InvalidInput(_))));
+}
+
+#[tokio::test]
+async fn router_activity_uses_an_exact_client_window_and_preserves_reported_zero() {
+    use tokencraft_sdk::{ChatRouter, RouterActivityOptions};
+    let report = json!({
+        "project_id": PROJECT, "client_ref":"route:client", "router":"auto-code",
+        "from":"2026-12-01", "to":"2026-12-02",
+        "buckets":[{
+            "day":"2026-12-01","model":"fixture-chat","provider":"self_hosted","requests":1,"succeeded":1,
+            "failed":0,"pending":0,"unconfirmed":0,"canceled":0,"fell_back":1,"provider_cost_requests":1,
+            "estimated_usd_nanos":"2000","provider_reported_usd_nanos":"0",
+            "latest_request_id":REQUEST,"latest_request_at":"2026-12-01T06:00:00Z"
+        }]
+    });
+    let (origin, captured) = reply("200 OK", "", &report.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let result = client.router_activity(ChatRouter::AutoCode, RouterActivityOptions {
+        from: Some("2026-12-01"), to: Some("2026-12-02"), client_ref: Some("route:client"),
+    }).await.unwrap();
+    assert_eq!(result.router, ChatRouter::AutoCode);
+    assert_eq!(result.buckets[0].provider_reported_usd_nanos.as_deref(), Some("0"));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /edge/v1/requests/router-activity?router=auto-code"));
+    assert!(head.contains("from=2026-12-01&to=2026-12-02&client_ref=route%3aclient"));
+    assert!(head.contains("cache-control: no-store\r\n"));
+}
+
+#[tokio::test]
+async fn video_uses_signed_preview_and_verifies_the_scoped_download() {
+    use sha2::{Digest, Sha256};
+    use tokencraft_sdk::{VideoContentStatus, VideoGeneration, VideoGenerationInput};
+
+    let input = VideoGenerationInput {
+        model: "studio-video".into(), prompt: "Synthetic blue vase".into(),
+        duration_seconds: 5, aspect_ratio: "16:9".into(), resolution: "720p".into(),
+        client_ref: Some("studio".into()), seed: Some(0),
+        ..Default::default()
+    };
+    let (origin, captured) = reply("200 OK", "", r#"{"id":"quote1","catalog_revision":"v1","candidates":[]}"#).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let quote = client.preview_video(&input).await.unwrap();
+    assert_eq!(quote.id, "quote1");
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/videos http/"));
+    assert!(!head.contains("idempotency-key:"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), json!({
+        "model":"studio-video", "prompt":"Synthetic blue vase", "duration_seconds":5,
+        "aspect_ratio":"16:9", "resolution":"720p", "client_ref":"studio", "seed":0, "dry_run":true
+    }));
+
+    let video_url = format!("/v1/videos/{REQUEST}?client_ref=studio");
+    let accepted = json!({"id":REQUEST,"project_id":PROJECT,"status_url":format!("/v1/requests/{REQUEST}"),
+        "video_url":video_url});
+    let headers = format!("Location: {video_url}\r\nTokenCraft-Request-Id: {REQUEST}\r\n");
+    let (origin, captured) = reply("202 Accepted", &headers, &accepted.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let accepted = client.submit_video_generation(&VideoGenerationInput { quote_id: Some(quote.id), ..input }, "video-once").await.unwrap();
+    assert_eq!(accepted.video_url, video_url);
+    let (head, _) = captured.await.unwrap();
+    assert!(head.contains("idempotency-key: video-once\r\n"));
+
+    let bytes = "synthetic";
+    let checksum = format!("{:x}", Sha256::digest(bytes.as_bytes()));
+    let job = json!({
+        "id":REQUEST, "project_id":PROJECT, "status":"succeeded", "cost_state":"estimated",
+        "model":"studio-video", "provider":"fal", "created":123,
+        "duration_seconds":5, "resolution":"720p", "requested_aspect_ratio":"16:9", "requested_seed":0, "client_ref":"studio",
+        "status_url":format!("/v1/requests/{REQUEST}")
+    });
+    let page = json!({"videos":[job.clone()],"next_after":null});
+    let (origin, captured) = reply("200 OK", "", &page.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let history = client.list_videos(tokencraft_sdk::AttributedRequestFilters {
+        filters: tokencraft_sdk::RequestFilters { model: Some("studio-video"), client_ref: Some("studio"),
+            status: Some(RequestStatus::Succeeded), after: Some(REQUEST), ..Default::default() },
+        ..Default::default()
+    }).await.unwrap();
+    assert_eq!(history.videos[0].id, REQUEST);
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /edge/v1/videos?"));
+    assert!(head.contains("client_ref=studio") && head.contains("model=studio-video") && head.contains("status=succeeded"));
+
+    let mut saved = job;
+    saved["content_status"] = json!("available");
+    saved["video"] = json!({"url":"https://untrusted.example/movie", "content_type":"video/mp4", "duration_ms":5000,
+        "width":1280, "height":720, "provider_reported_seed":7, "artifact":{"slot":0,"byte_length":bytes.len(),"sha256":checksum}});
+    let saved: VideoGeneration = serde_json::from_value(saved).unwrap();
+    assert_eq!(saved.content_status, Some(VideoContentStatus::Available));
+    assert_eq!(saved.job.requested_seed, Some(0));
+    assert_eq!(saved.video.as_ref().unwrap().provider_reported_seed, Some(7));
+    let wire = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nX-TokenCraft-Content-Sha256: {checksum}\r\nConnection: close\r\n\r\n{bytes}", bytes.len());
+    let (origin, captured) = reply_wire(wire).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    assert_eq!(client.download_video(&saved, Some("studio")).await.unwrap().bytes, bytes.as_bytes());
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("get /edge/v1/videos/{REQUEST}/content?client_ref=studio ")));
+    assert!(head.contains("cache-control: no-store\r\n") && head.contains("authorization: bearer fixture\r\n"));
+}
+
+#[tokio::test]
+async fn tool_checks_use_scoped_json_without_a_receipt() {
+    use tokencraft_sdk::ChatToolCheckStatus;
+
+    let (origin, captured) = reply("200 OK", "", r#"{"cases":[{"status":"inconclusive","issues":[{"code":"schema_unverified","call_index":0}]}]}"#).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let suite = json!({
+        "tools": [{"type": "function", "function": {"name": "fixture", "parameters": {"allOf": [{}]}}}],
+        "cases": [{"tool_calls": [{"id": "example", "type": "function",
+            "function": {"name": "fixture", "arguments": "{}"}}]}]
+    });
+    let report = client.check_chat_tool_calls(&suite, Some("studio:fixture")).await.unwrap();
+    assert_eq!(report.cases[0].status, ChatToolCheckStatus::Inconclusive);
+    assert_eq!(report.cases[0].issues[0].call_index, Some(0));
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/chat/tool-checks "));
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+    assert!(head.contains("x-tokencraft-client-ref: studio:fixture\r\n"));
+    assert!(!head.contains("idempotency-key:"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), suite);
+}
+
+#[tokio::test]
+async fn inference_app_code_exchange_is_unauthenticated_and_bound_to_the_registered_callback() {
+    use tokencraft_sdk::{InferenceAppAuthorization, InferenceAppExchange};
+
+    let client_id = REQUEST.replacen("req_", "svc_", 1);
+    let key_id = REQUEST.replacen("req_", "pkey_", 1);
+    let code = "A".repeat(43);
+    let verifier = "x".repeat(43);
+    let redirect_uri = "https://fixture.example/authorized";
+    let response = json!({ "access_token":format!("tc_project_{}", "a".repeat(64)), "token_type":"Bearer",
+        "client_id":client_id, "key_id":key_id, "expires_in":3600, "expires_at":"2099-01-01T00:00:00Z" });
+    let (origin, captured) = reply("200 OK", "", &response.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let url = client.inference_app_authorization_url(InferenceAppAuthorization {
+        client_id: &client_id, redirect_uri, state: "fixture-state-with-entropy", code_challenge: &code,
+    }).unwrap();
+    assert_eq!(url.path(), "/edge/inference/oauth/authorize");
+    assert!(url.query_pairs().any(|(key, value)| key == "code_challenge_method" && value == "S256"));
+    let token = client.exchange_inference_app_code(InferenceAppExchange {
+        client_id: &client_id, redirect_uri, code: &code, code_verifier: &verifier,
+    }).await.unwrap();
+    assert_eq!(token.key_id, key_id);
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/auth/inference/token http/"));
+    assert!(!head.contains("authorization:"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        json!({ "grant_type":"authorization_code", "client_id":client_id, "redirect_uri":redirect_uri,
+            "code":code, "code_verifier":verifier }));
+}
+
+#[tokio::test]
+async fn request_histogram_is_scoped_and_catalog_release_feed_is_public() {
+    use tokencraft_sdk::{AttributedRequestFilters, RequestFilters};
+
+    let histogram = json!({"project_id":PROJECT, "client_ref":"studio", "from":"2026-12-01", "to":"2026-12-02",
+        "total":5, "buckets":[{"day":"2026-12-01", "total":5, "succeeded":4, "failed":1,
+            "canceled":0, "queued":0, "running":0, "awaiting_reconciliation":0}]});
+    let (origin, captured) = reply("200 OK", "", &histogram.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let report = client.request_histogram(AttributedRequestFilters {
+        filters: RequestFilters { client_ref: Some("studio"), from: Some("2026-12-01"), to: Some("2026-12-02"), ..Default::default() },
+        api_key_ref: Some("svc_fixture"),
+        ..Default::default()
+    }).await.unwrap();
+    assert_eq!((report.total, report.buckets[0].failed), (5, 1));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /edge/v1/requests/histogram?"));
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+    assert!(head.contains("client_ref=studio") && head.contains("api_key_ref=svc_fixture"));
+    assert!(head.contains("cache-control: no-store\r\n"));
+
+    let feed = json!({"enabled":true, "latest":{"sequence":5, "observed_at":"2026-12-05T00:00:00Z"},
+        "releases":[{"sequence":3, "previous_sequence":2, "observed_at":"2026-12-03T00:00:00Z",
+            "added_models":["fixture-v3"], "retired_models":["fixture-v2"], "alias_promotions":[
+                {"alias":"fixture", "previous_model":"fixture-v2", "model":"fixture-v3"}]}], "next_before":null,
+        "rss_path":"/v1/catalog/releases.rss"});
+    let (origin, captured) = reply("200 OK", "", &feed.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let releases = client.catalog_releases(Some(5), Some(2)).await.unwrap();
+    assert_eq!(releases.releases[0].alias_promotions[0].model, "fixture-v3");
+    assert_eq!(releases.rss_path.as_deref(), Some("/v1/catalog/releases.rss"));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /edge/v1/catalog/releases?before=5&limit=2 http/"));
+    assert!(!head.contains("authorization:"));
+}
+
+#[tokio::test]
+async fn project_provider_directory_preserves_declarations_in_the_key_scope() {
+    use tokencraft_sdk::ProjectProviderDataPolicy;
+
+    let directory = json!({"account_id":"acct_fixture", "project_id":PROJECT, "client_ref":"studio",
+        "catalog_revision":"fixture-revision", "data_requirements":{"max_retention_seconds":0}, "offers":[{
+            "offer_id":"declared", "model":"fixture-chat", "provider":"self_hosted", "adapter":"openai_compatible_chat",
+            "service_tier":"default", "consumer_funding_required":false, "data_handling":{"retention_seconds":0},
+            "data_policy":"meets_requirements"}, {"offer_id":"unknown", "model":"fixture-chat", "provider":"self_hosted",
+            "adapter":"openai_compatible_chat", "service_tier":"default", "consumer_funding_required":false,
+            "data_policy":"retention_unmet"}]});
+    let (origin, captured) = reply("200 OK", "", &directory.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let result = client.project_provider_directory().await.unwrap();
+    assert_eq!(result.client_ref.as_deref(), Some("studio"));
+    assert_eq!(result.data_requirements.max_retention_seconds, Some(0));
+    assert_eq!(result.offers[0].data_handling.as_ref().unwrap().retention_seconds, Some(0));
+    assert_eq!(result.offers[1].data_policy, ProjectProviderDataPolicy::RetentionUnmet);
+    assert!(result.offers[1].data_handling.is_none());
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /edge/v1/catalog/providers/scoped http/"));
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+    assert!(head.contains("cache-control: no-store\r\n"));
+}
+
+#[tokio::test]
+async fn decisions_send_a_native_receipt_and_read_a_scoped_typed_answer() {
+    use tokencraft_sdk::{DecisionAnswer, DecisionAnswerSpec, DecisionRequest};
+
+    let decision_url = format!("/v1/decisions/{REQUEST}");
+    let status_url = format!("/v1/requests/{REQUEST}");
+    let receipt = json!({"id":REQUEST, "project_id":PROJECT, "status_url":status_url, "decision_url":decision_url});
+    let headers = format!("Location: {decision_url}\r\nTokenCraft-Request-Id: {REQUEST}\r\n");
+    let (origin, captured) = reply("202 Accepted", &headers, &receipt.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let input = DecisionRequest {
+        model: "fixture-chat".into(), input: "Synthetic data".into(), question: "Ready?".into(),
+        answer: DecisionAnswerSpec::Boolean, client_ref: None, app_ref: None, max_total_usd_nanos: None,
+    };
+    let admitted = client.submit_decision(&input, "decision-fixture").await.unwrap();
+    assert_eq!(admitted.receipt.id, REQUEST);
+    assert_eq!(admitted.decision_url, decision_url);
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/decisions http/"));
+    assert!(head.contains("idempotency-key: decision-fixture\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::to_value(&input).unwrap());
+
+    let view = json!({"id":REQUEST, "project_id":PROJECT, "status":"succeeded", "model":"fixture-chat",
+        "provider":"self_hosted", "status_url":status_url, "answer_spec":{"type":"boolean"},
+        "answer":{"type":"boolean", "value":false}, "cost_state":"provider_reported", "provider_reported_usd_nanos":"0"});
+    let (origin, captured) = reply("200 OK", "", &view.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let observed = client.decision(REQUEST, Some("studio")).await.unwrap();
+    assert_eq!(observed.answer, Some(DecisionAnswer::Boolean { value: false }));
+    assert_eq!(observed.provider_reported_usd_nanos.as_deref(), Some("0"));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("get /edge/v1/decisions/{REQUEST}?client_ref=studio http/")));
+}
+
+#[tokio::test]
+async fn management_rotation_recovers_metadata_without_redisclosing_credentials() {
+    use tokencraft_sdk::ManagedInferenceScope;
+
+    let key = REQUEST.replacen("req_", "pkey_", 1);
+    let principal = REQUEST.replacen("req_", "svc_", 1);
+    let metadata = json!({"id":key, "principal_id":principal, "name":"Pipeline", "client_ref":"studio",
+        "scopes":["requests:read"], "key_prefix":"tc_project_aaaaaaaa",
+        "created_at":"2026-12-06T00:00:00Z", "expires_at":"2026-12-07T00:00:00Z", "revoked_at":null});
+    let (origin, captured) = reply("200 OK", "", &metadata.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let result = client.rotate_managed_inference_key(&key, Some(45), "management-fixture").await.unwrap();
+    assert!(result.token.is_none());
+    assert_eq!(result.key.id, key);
+    assert_eq!(result.key.scopes, [ManagedInferenceScope::Read]);
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("post /edge/v1/management/inference-keys/{key}/rotate http/")));
+    assert!(head.contains("idempotency-key: management-fixture\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), json!({"expires_in_days":45}));
+}
+
+#[tokio::test]
+async fn compatible_audio_checks_verified_speech_and_scoped_transcript() {
+    use sha2::{Digest, Sha256};
+    use tokencraft_sdk::{CompatibleInferenceOptions, SpeechRequest, TranscriptionRequest, TranscriptionSource, TranscriptionUpload, RecordingFormat};
+
+    let location = format!("/v1/requests/{REQUEST}");
+    let receipt = format!("Location: {location}\r\nTokenCraft-Request-Id: {REQUEST}\r\n");
+    let wav = "RIFF0000WAVE";
+    let digest = format!("{:x}", Sha256::digest(wav.as_bytes()));
+    let wire = format!("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n{receipt}X-TokenCraft-Content-Sha256: {digest}\r\n\r\n{wav}", wav.len());
+    let (origin, captured) = reply_wire(wire).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let options = CompatibleInferenceOptions { idempotency_key: Some("audio-test"), ..Default::default() };
+    let spoken = client.speech(&SpeechRequest {
+        model: "fixture-voice".into(), input: "Synthetic source".into(), voice: "studio".into(), provider: None,
+    }, options).await.unwrap();
+    assert_eq!(spoken.audio.bytes, wav.as_bytes());
+    assert_eq!(spoken.receipt.location, location);
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/audio/speech http/"));
+    assert!(head.contains("accept: audio/wav\r\n") && head.contains("idempotency-key: audio-test\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["voice"], "studio");
+
+    let (origin, captured) = reply("200 OK", &receipt, r#"{"text":"Synthetic transcript"}"#).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let transcribed = client.transcribe(&TranscriptionRequest {
+        model: "fixture-transcribe".into(), language: Some("en".into()), provider: None,
+        source: TranscriptionSource::Scoped { audio: AssetSource::Artifact { request_id: REQUEST.into(), slot: 0 }, byte_length: wav.len() as u32 },
+    }, options).await.unwrap();
+    assert_eq!(transcribed.transcript.text, "Synthetic transcript");
+    assert_eq!(transcribed.receipt, spoken.receipt);
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/audio/transcriptions http/"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["audio"],
+        json!({"type":"artifact", "request_id":REQUEST, "slot":0}));
+
+    let (origin, captured) = reply("200 OK", &receipt, r#"{"text":""}"#).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let uploaded = client.transcribe_upload(TranscriptionUpload {
+        model: "fixture-transcribe", file: wav.as_bytes(), format: RecordingFormat::Wav, language: Some("en"),
+    }, options).await.unwrap();
+    assert_eq!(uploaded.transcript.text, "");
+    let (head, body) = captured.await.unwrap();
+    assert!(head.contains("content-type: multipart/form-data; boundary="));
+    assert!(body.contains("name=\"file\"; filename=\"recording\"") && body.contains(wav));
+}
+
+#[tokio::test]
+async fn request_sessions_keep_scope_window_and_exact_zero_evidence() {
+    use tokencraft_sdk::RequestSessionOptions;
+
+    let id = format!("ses_{}", "1".repeat(64));
+    let from = "2026-12-06T14:00:00Z";
+    let to = "2026-12-06T15:00:00Z";
+    let payload = json!({"window":{"from":from,"to":to}, "session":{"id":&id,"first_request_at":from,
+        "last_request_at":from,"requests":1,"statuses":{"queued":0,"running":0,"succeeded":1,"failed":0,
+        "canceled":0,"awaiting_reconciliation":0}}, "estimated_usd_nanos":"123","provider_reported_usd_nanos":"0",
+        "provider_reported_requests":1,"tokens":{"reported_requests":1,"input":4,"output":1,"reasoning":null,
+        "cached_input":0,"cache_write_input":null},"providers":[],"requests":[],"next_after":null});
+    let (origin, captured) = reply("200 OK", "", &payload.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let result = client.request_session(&id, RequestSessionOptions {
+        client_ref: Some("studio"), from: Some(from), to: Some(to), after: Some(REQUEST), limit: Some(5),
+    }).await.unwrap();
+    assert_eq!(result.provider_reported_usd_nanos.as_deref(), Some("0"));
+    assert_eq!(result.tokens.cached_input, Some(0));
+    assert!(result.tokens.cache_write_input.is_none());
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("get /edge/v1/requests/sessions/{id}?client_ref=studio&from=2026-12-06t14%3a00%3a00z&to=2026-12-06t15%3a00%3a00z&after={REQUEST}&limit=5 http/")));
+    assert!(head.contains("cache-control: no-store\r\n"));
+}
+
+#[tokio::test]
+async fn audio_discovery_preserves_project_voice_declarations_and_scope() {
+    use tokencraft_sdk::{AudioCatalogOperation, AudioModelResponseFormat};
+
+    let voice = json!({"object":"model", "id":"studio-release", "resolved_model":"studio-v1", "operation":"speech_synthesis",
+        "offers":[{"id":"actual", "provider":"self_hosted", "response_formats":["wav"], "voices":["studio"]},
+            {"id":"legacy", "provider":"self_hosted", "response_formats":["wav"]}]});
+    let (origin, captured) = reply("200 OK", "", &voice.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let model = client.audio_model(AudioCatalogOperation::SpeechSynthesis, "studio-release", Some("studio")).await.unwrap();
+    assert_eq!(model.resolved_model.as_deref(), Some("studio-v1"));
+    assert_eq!(model.offers[0].response_formats, [AudioModelResponseFormat::Wav]);
+    assert_eq!(model.offers[0].voices.as_ref().unwrap(), &["studio"]);
+    assert!(model.offers[1].voices.is_none());
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /edge/v1/audio/speech/models/studio-release?client_ref=studio http/"));
+    assert!(head.contains("authorization: bearer fixture\r\n") && head.contains("cache-control: no-store\r\n"));
+}
+
+#[tokio::test]
+async fn timestamped_transcription_preserves_exact_spans_and_rejects_missing_arrays() {
+    use tokencraft_sdk::{CompatibleInferenceOptions, RecordingFormat, TranscriptionFormat, TranscriptionRequest, TranscriptionSource,
+        TranscriptionTimestampGranularity, TranscriptionUpload};
+
+    let headers = format!("Location: /v1/requests/{REQUEST}\r\nTokenCraft-Request-Id: {REQUEST}\r\n");
+    let output = r#"{"text":"Fixture label","language":"english","duration":0.875,"words":[{"start":0.125,"end":0.375,"word":"Fixture"}]}"#;
+    let (origin, captured) = reply("200 OK", &headers, output).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let input = TranscriptionUpload { model: "fixture-transcribe", file: b"RIFF0000WAVE", format: RecordingFormat::Wav, language: None };
+    let format = TranscriptionFormat::VerboseJson { timestamp_granularities: Some(&[TranscriptionTimestampGranularity::Word]) };
+    let result = client.transcribe_upload_with_format(input, format, CompatibleInferenceOptions::default()).await.unwrap();
+    assert_eq!(result.transcript.duration, Some(0.875));
+    assert_eq!(result.transcript.words.unwrap()[0].start, 0.125);
+    assert_eq!(result.receipt.request_id, REQUEST);
+    let (_, body) = captured.await.unwrap();
+    assert!(body.contains("name=\"timestamp_granularities[]\"\r\n\r\nword\r\n"));
+    assert!(body.contains("name=\"response_format\"\r\n\r\nverbose_json\r\n"));
+
+    let (origin, captured) = reply("200 OK", &headers, output).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let request = TranscriptionRequest {
+        model: "fixture-transcribe".into(), language: None, provider: None,
+        source: TranscriptionSource::Scoped { audio: AssetSource::Artifact { request_id: REQUEST.into(), slot: 0 }, byte_length: 8000 },
+    };
+    client.transcribe_with_format(&request, format, CompatibleInferenceOptions::default()).await.unwrap();
+    let (_, body) = captured.await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), json!({
+        "model": "fixture-transcribe", "audio": {"type":"artifact", "request_id":REQUEST, "slot":0},
+        "byte_length": 8000, "response_format":"verbose_json", "timestamp_granularities":["word"],
+    }));
+
+    let (origin, _) = reply("200 OK", &headers, r#"{"text":"Fixture label"}"#).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    assert!(matches!(client.transcribe_upload_with_format(input, format, CompatibleInferenceOptions::default()).await,
+        Err(Error::Gateway { code, .. }) if code == "invalid_response"));
+}
+
+#[tokio::test]
+async fn extractions_preserve_typed_values_and_scope() {
+    use tokencraft_sdk::{ExtractionField, ExtractionFieldEvidence, ExtractionFieldSpec, ExtractionRequest, ExtractionScalar,
+                        ExtractionScalarKind, ExtractionSourceSpan, ExtractionValue};
+
+    let extraction_url = format!("/v1/extractions/{REQUEST}");
+    let status_url = format!("/v1/requests/{REQUEST}");
+    let receipt = json!({"id":REQUEST, "project_id":PROJECT, "status_url":status_url, "extraction_url":extraction_url});
+    let headers = format!("Location: {extraction_url}\r\nTokenCraft-Request-Id: {REQUEST}\r\n");
+    let (origin, captured) = reply("202 Accepted", &headers, &receipt.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let input = ExtractionRequest {
+        model: "fixture-chat".into(), input: Some("Synthetic document".into()), assets: Vec::new(),
+        fields: [("items".into(), ExtractionField { spec: ExtractionFieldSpec::List { items: ExtractionScalarKind::Text },
+            instructions: Some("Line items".into()) })].into(),
+        max_output_tokens: Some(100), max_total_usd_nanos: None, client_ref: None, app_ref: None,
+    };
+    let accepted = client.submit_extraction_with_source_evidence(&input, "extraction-fixture").await.unwrap();
+    assert_eq!(accepted.receipt.id, REQUEST);
+    assert_eq!(accepted.extraction_url, extraction_url);
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/extractions http/"));
+    assert!(head.contains("idempotency-key: extraction-fixture\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["fields"]["items"],
+        json!({"type":"list", "items":"text", "instructions":"Line items"}));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["source_evidence"], true);
+
+    let view = json!({"id":REQUEST, "project_id":PROJECT, "status":"succeeded", "model":"fixture-chat",
+        "provider":"self_hosted", "status_url":status_url, "fields":{"items":{"type":"list", "items":"text"},
+        "missing":{"type":"text"}, "count":{"type":"integer"}, "weight":{"type":"number"}},
+        "values":{"items":[], "missing":null, "count":0, "weight":12.25}, "cost_state":"provider_reported",
+        "source_evidence":{"items":[], "missing":null, "count":null, "weight":{"start":0, "end":5, "excerpt":"12.25"}}});
+    let (origin, captured) = reply("200 OK", "", &view.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let view = client.extraction(REQUEST, Some("studio")).await.unwrap();
+    let values = view.values.unwrap();
+    let evidence = view.source_evidence.unwrap();
+    assert_eq!(evidence["weight"], ExtractionFieldEvidence::Span(ExtractionSourceSpan { start: 0, end: 5, excerpt: "12.25".into() }));
+    assert_eq!(evidence["items"], ExtractionFieldEvidence::List(Vec::new()));
+    assert_eq!(values["missing"], ExtractionValue::Null);
+    assert_eq!(values["count"], ExtractionValue::Scalar(ExtractionScalar::Integer(0)));
+    assert_eq!(values["items"], ExtractionValue::List(Vec::new()));
+    assert_eq!(values["weight"], ExtractionValue::Scalar(ExtractionScalar::Number(serde_json::Number::from_f64(12.25).unwrap())));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("get /edge/v1/extractions/{REQUEST}?client_ref=studio http/")));
+}
+
+#[tokio::test]
+async fn rerank_verifies_original_text_and_native_receipt() {
+    use tokencraft_sdk::{RerankDocument, RerankInput, RerankOptions};
+
+    let input = RerankInput {
+        model: "fixture-rerank".into(), query: "What is blue?".into(),
+        documents: vec![RerankDocument::Text("red".into()), RerankDocument::Structured { text: "blue".into() }],
+        top_n: Some(1), provider: None,
+    };
+    let payload = json!({"id":REQUEST, "model":"fixture-rerank", "results":[
+        {"index":1, "relevance_score":1.0, "document":{"text":"blue"}}
+    ]});
+    let headers = format!("Location: /v1/requests/{REQUEST}\r\nTokenCraft-Request-Id: {REQUEST}\r\n");
+    let (origin, captured) = reply("200 OK", &headers, &payload.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let result = client.rerank(&input, RerankOptions { idempotency_key: Some("rerank-fixture"), ..Default::default() }).await.unwrap();
+    assert_eq!(result.receipt.request_id, REQUEST);
+    assert_eq!(result.ranking.results[0].index, 1);
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/rerank http/"));
+    assert!(head.contains("idempotency-key: rerank-fixture\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::to_value(&input).unwrap());
+}
+
+#[tokio::test]
+async fn multimodal_rerank_rejects_a_substituted_image_at_the_same_ordinal() {
+    use tokencraft_sdk::{RerankImageDocument, RerankImageSource, RerankMultimodalDocument, RerankMultimodalInput};
+
+    let asset = REQUEST.replacen("req_", "asset_", 1);
+    let document = RerankImageDocument {
+        image: RerankImageSource::Upload { id: asset.clone() }, text: Some("Blue fixture".into()),
+    };
+    let input = RerankMultimodalInput {
+        model: "fixture-rerank".into(), query: "What is blue?".into(),
+        documents: vec![RerankMultimodalDocument::Text("red".into()), RerankMultimodalDocument::Image(document.clone())],
+        top_n: Some(1), provider: None,
+    };
+    let mut payload = json!({"id":REQUEST, "model":"fixture-rerank", "results":[
+        {"index":1, "relevance_score":1.0, "document":document}
+    ]});
+    let headers = format!("Location: /v1/requests/{REQUEST}\r\nTokenCraft-Request-Id: {REQUEST}\r\n");
+    let (origin, captured) = reply("200 OK", &headers, &payload.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let result = client.rerank_multimodal(&input, Default::default()).await.unwrap();
+    assert_eq!(result.ranking.results[0].index, 1);
+    let (_, wire) = captured.await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&wire).unwrap()["documents"][1]["image"]["id"], asset);
+
+    payload["results"][0]["document"]["image"]["id"] = json!(asset + "substituted");
+    let (origin, _) = reply("200 OK", &headers, &payload.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    assert!(matches!(client.rerank_multimodal(&input, Default::default()).await,
+        Err(Error::Gateway { code, .. }) if code == "invalid_response"));
+}
+
+#[tokio::test]
+async fn workload_exchange_uses_only_the_subject_assertion() {
+    let payload = json!({"token_type": "Bearer", "access_token": format!("tc_project_{}", "a".repeat(64)),
+        "account_id": REQUEST.replacen("req_", "acct_", 1), "project_id": PROJECT,
+        "principal_id": REQUEST.replacen("req_", "svc_", 1), "credential_id": REQUEST.replacen("req_", "pkey_", 1),
+        "expires_at": "2026-12-07T00:00:00Z", "expires_in": 90});
+    let (origin, captured) = reply("200 OK", "", &payload.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("unused-fixture")).unwrap();
+    let token = client.exchange_workload_identity("fixture-build", "test.subject.assertion").await.unwrap();
+    assert_eq!(token.project_id, PROJECT);
+    assert_eq!(token.expires_in, 90);
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/auth/workload-exchange http/"));
+    assert!(!head.contains("authorization:"));
+    assert!(head.contains("cache-control: no-store\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+               json!({"binding": "fixture-build", "subject_token": "test.subject.assertion"}));
+}
+
+#[tokio::test]
+async fn generation_metadata_preserves_scope_cost_basis_and_explicit_zero() {
+    let account = REQUEST.replacen("req_", "acct_", 1);
+    let scope = format!("account_id={account}&project_id={PROJECT}");
+    let payload = json!({"id": REQUEST, "account_id": account, "project_id": PROJECT, "status": "succeeded",
+        "request_url": format!("/v1/requests/{REQUEST}?{scope}"),
+        "trace_url": format!("/v1/requests/{REQUEST}/trace?{scope}"),
+        "route": {"requested_model": "fixture", "model": "fixture", "provider": "self_hosted", "offer_switches": 0,
+            "same_offer_retries": 1, "requested_performance_sort": "throughput", "performance_sort_applied": false,
+            "requested_performance_targets": {"min_throughput_p10_tokens_per_second": 25}, "performance_targets_outcome": "met"},
+        "response_healing": "repaired",
+        "timing": {"admitted_at": "2026-12-06T12:00:00Z", "end_to_end_ms": 120},
+        "costs": {"state": "provider_reported", "currency": "USD", "provider_reported_usd_nanos": "0"},
+        "tokens": {"input": 20, "cached_input": 0}});
+    let (origin, captured) = reply("200 OK", "", &payload.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let metadata = client.generation_metadata(REQUEST, Some("studio")).await.unwrap();
+    assert_eq!(metadata.route.requested_performance_sort, Some(GenerationPerformanceSort::Throughput));
+    assert_eq!(metadata.route.performance_targets_outcome, Some(ChatPerformanceTargetsOutcome::Met));
+    assert_eq!(metadata.route.requested_performance_targets.unwrap().min_throughput_p10_tokens_per_second, Some(25));
+    assert_eq!(metadata.response_healing, Some(ChatResponseHealingOutcome::Repaired));
+    assert_eq!(metadata.costs.provider_reported_usd_nanos.as_deref(), Some("0"));
+    assert_eq!(metadata.tokens.unwrap().cached_input, Some(0));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with(&format!("get /edge/v1/generations/{REQUEST} http/")));
+    assert!(head.contains("x-tokencraft-client-ref: studio\r\n"));
+    assert!(head.contains("cache-control: no-store\r\n"));
+}
 
 fn input() -> QuoteInput {
     QuoteInput {
@@ -89,6 +743,216 @@ async fn capture_request(listener: &TcpListener) -> (TcpStream, String, String) 
     let mut body = vec![0; length];
     socket.read_exact(&mut body).await.unwrap();
     (socket.into_inner(), head.to_lowercase(), String::from_utf8(body).unwrap())
+}
+
+#[tokio::test]
+async fn compatible_embeddings_validate_receipts_and_return_reported_usage() {
+    use tokencraft_sdk::{CompatibleInferenceOptions, EmbeddingInput, EmbeddingRequest, EmbeddingVector};
+
+    let headers = format!("TokenCraft-Request-Id: {REQUEST}\r\nLocation: /v1/requests/{REQUEST}\r\n");
+    let body = json!({"object":"list", "model":"fixture", "data":[
+        {"object":"embedding", "index":0, "embedding":[0.125,-0.25]},
+    ], "usage":{"prompt_tokens":0, "total_tokens":0}});
+    let (origin, captured) = reply("200 OK", &headers, &body.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let request = EmbeddingRequest {
+        model: "fixture".into(), input: EmbeddingInput::Text("sample".into()),
+        dimensions: Some(2), encoding_format: None, provider: None,
+    };
+    let response = client.embeddings(&request, CompatibleInferenceOptions {
+        idempotency_key: Some("embed-fixture"), max_cost_nanos: Some(50), ..Default::default()
+    }).await.unwrap();
+    assert_eq!(response.receipt.request_id, REQUEST);
+    assert!(matches!(&response.embeddings.data[0].embedding, EmbeddingVector::Float(values)
+        if values == &[0.125, -0.25]));
+    assert_eq!(response.embeddings.usage.unwrap().total_tokens, 0);
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /v1/embeddings "));
+    assert!(head.contains("idempotency-key: embed-fixture\r\n"));
+    assert!(head.contains("x-tokencraft-max-cost-nanos: 50\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        json!({"model":"fixture", "input":"sample", "dimensions":2}));
+}
+
+#[tokio::test]
+async fn native_chat_controls_survive_quote_and_submission() {
+    use tokencraft_sdk::{QuoteOptions, ReasoningEffort, ServiceTier};
+
+    let input = QuoteInput {
+        model: "fixture-chat".into(),
+        workload: Workload::Text { max_input_tokens: 64, max_output_tokens: 16 },
+        provider: None,
+        max_total_usd_nanos: Some(500_000),
+    };
+    for (effort, budget) in [(None, None), (Some(ReasoningEffort::Xhigh), None), (None, Some(8))] {
+        let mut wire_quote = serde_json::to_value(quote_fixture()).unwrap();
+        let mut expected_input = serde_json::to_value(&input).unwrap();
+        expected_input["service_tier"] = json!("flex");
+        if let Some(effort) = effort {
+            expected_input["reasoning_effort"] = json!(effort);
+        }
+        if let Some(budget) = budget {
+            expected_input["reasoning_max_tokens"] = json!(budget);
+        }
+        wire_quote["input"] = expected_input.clone();
+        let (origin, captured) = reply("200 OK", "", &wire_quote.to_string()).await;
+        let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+        let options = QuoteOptions::default();
+        let quote = match (effort, budget) {
+            (Some(effort), _) => client.quote_with_reasoning_effort(&input, effort, Some(ServiceTier::Flex), options).await,
+            (_, Some(budget)) => client.quote_with_reasoning_budget(&input, budget, Some(ServiceTier::Flex), options).await,
+            _ => client.quote_with_service_tier(&input, ServiceTier::Flex, options).await,
+        }.unwrap();
+        assert_eq!(quote.input.service_tier, Some(ServiceTier::Flex));
+        assert_eq!(quote.input.reasoning_effort, effort);
+        assert_eq!(quote.input.reasoning_max_tokens, budget);
+        let (head, body) = captured.await.unwrap();
+        assert!(head.starts_with("post /v1/quotes/scoped "));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), expected_input);
+
+        let (origin, captured) = reply("202 Accepted", "", &receipt_fixture().to_string()).await;
+        let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+        client.submit(&quote, SubmitOptions::new("chat-controls-test")).await.unwrap();
+        let (_, body) = captured.await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["input"], expected_input);
+    }
+}
+
+#[tokio::test]
+async fn compatible_chat_validates_receipt_and_exposes_cache_status_and_healing() {
+    let headers = format!("TokenCraft-Request-Id: {REQUEST}\r\nLocation: /v1/requests/{REQUEST}\r\nTokenCraft-Cache-Status: BYPASS\r\nTokenCraft-Response-Healing: repaired\r\nTokenCraft-Context-Messages-Dropped: 0\r\nTokenCraft-Tool-Results-Truncated: 0\r\n");
+    let body = json!({ "id": REQUEST, "object": "chat.completion", "created": 1, "model": "fixture-chat", "choices": [], "service_tier": "priority" });
+    let (origin, captured) = reply("200 OK", &headers, &body.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap().with_app_ref("demo");
+    let input = json!({ "model": "fixture-chat", "messages": [{ "role": "user", "content": "Hello" }],
+        "response_format": {"type": "json_object"}, "response_healing": true, "context_compression": true, "service_tier": "fast",
+        "tool_result_max_bytes": 64 });
+    let options = CompatibleChatOptions { max_cost_nanos: Some(500_000), cache_response: true, ..Default::default() };
+    let result = client.chat_completion(&input, options).await.unwrap();
+    assert_eq!(result.completion.model, "fixture-chat");
+    assert_eq!(result.completion.service_tier, tokencraft_sdk::ServiceTier::Priority);
+    assert_eq!(result.receipt.cache_status, Some(ChatCacheStatus::Bypass));
+    assert_eq!(result.receipt.response_healing, Some(ChatResponseHealingOutcome::Repaired));
+    assert_eq!(result.receipt.context_messages_dropped, Some(0));
+    assert_eq!(result.receipt.tool_results_truncated, Some(0));
+    assert_eq!(result.receipt.request_id, REQUEST);
+    let (head, sent) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/chat/completions"));
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+    assert!(head.contains("x-tokencraft-cache: true\r\n"));
+    assert!(head.contains("x-tokencraft-max-cost-nanos: 500000\r\n"));
+    assert!(head.contains("x-tokencraft-app-ref: demo\r\n"));
+    let mut expected = input.clone();
+    expected["stream"] = json!(false);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&sent).unwrap(), expected);
+
+    let (origin, captured) = reply("200 OK", &headers, &body.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let invalid = CompatibleChatOptions { cache_ttl_seconds: Some(0), ..options };
+    assert!(matches!(client.chat_completion(&input, invalid).await, Err(Error::InvalidInput(_))));
+    let custom = CompatibleChatOptions { cache_ttl_seconds: Some(12), ..options };
+    client.chat_completion(&input, custom).await.unwrap();
+    let (head, _) = captured.await.unwrap();
+    assert!(head.contains("x-tokencraft-cache-ttl: 12\r\n"));
+    assert!(!head.contains("x-tokencraft-cache: true\r\n"));
+
+    let bad_headers = format!("TokenCraft-Request-Id: {REQUEST}\r\nLocation: /example\r\n");
+    let (origin, captured) = reply("200 OK", &bad_headers, &body.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let error = client.chat_completion(&input, options).await.unwrap_err();
+    assert_eq!(error.request_id(), Some(REQUEST));
+    assert!(matches!(error, Error::Gateway { code, .. } if code == "invalid_response"));
+    captured.await.unwrap();
+}
+
+#[tokio::test]
+async fn current_key_uses_the_bearer_without_scope_selectors() {
+    let suffix = &REQUEST[4..];
+    let id = format!("key_{suffix}");
+    let body = json!({ "data": {
+        "kind": "account", "account_id": format!("acct_{suffix}"), "credential_id": id, "api_key_ref": id,
+        "project_id": null, "principal_id": null, "label": "Automation", "client_ref": null,
+        "scopes": [], "created_at": "2026-12-06T12:00:00Z", "expires_at": null,
+        "budget": { "limit_usd_nanos": 1000000, "period": "lifetime", "resets_at": null,
+            "reserved_usd_nanos": "9007199254740993", "remaining_usd_nanos": "0" }
+    }});
+    let (origin, captured) = reply("200 OK", "", &body.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let key = client.current_key().await.unwrap();
+    assert_eq!(key.kind, CurrentKeyKind::Account);
+    assert_eq!(key.credential_id, id);
+    assert!(key.monthly_usage.is_none());
+    assert!(key.usage_windows.is_none());
+    let budget = key.budget.unwrap();
+    assert_eq!(budget.period, tokencraft_sdk::CredentialBudgetPeriod::Lifetime);
+    assert_eq!(budget.limit_usd_nanos, Some(1_000_000));
+    assert_eq!(budget.resets_at, None);
+    assert_eq!(budget.reserved_usd_nanos.as_deref(), Some("9007199254740993"));
+    assert_eq!(budget.remaining_usd_nanos.as_deref(), Some("0"));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /edge/v1/key http/"));
+    assert!(head.contains("cache-control: no-store\r\n"));
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+}
+
+#[tokio::test]
+async fn a_managed_issuance_sends_the_explicit_budget_with_the_original_intent() {
+    use tokencraft_sdk::{CredentialBudgetPeriod, ManagedInferenceKeyBudget, ManagedInferenceKeyInput, ManagedInferenceScope};
+
+    let response = json!({ "id":REQUEST.replacen("req_", "pkey_", 1), "principal_id":REQUEST.replacen("req_", "svc_", 1),
+        "name":"Weekly fixture", "scopes":["requests:submit"], "client_ref":"studio", "key_prefix":"tc_project_aaaaaaaa",
+        "created_at":"2026-12-06T00:00:00Z", "expires_at":"2026-12-07T00:00:00Z", "revoked_at":null,
+        "token":format!("tc_project_{}", "a".repeat(64)) });
+    let (origin, captured) = reply("201 Created", "", &response.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let input = ManagedInferenceKeyInput { name: "Weekly fixture".into(), scopes: vec![ManagedInferenceScope::Submit], expires_in_days: None };
+    let budget = ManagedInferenceKeyBudget { limit_usd_nanos: 0, period: CredentialBudgetPeriod::Weekly };
+    let receipt = client.issue_managed_inference_key_with_budget(&input, &budget, "weekly-fixture").await.unwrap();
+    assert!(receipt.token.is_some());
+    let (head, body) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/management/inference-keys http/"));
+    assert!(head.contains("idempotency-key: weekly-fixture\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), json!({
+        "name":"Weekly fixture", "scopes":["requests:submit"], "budget":{"limit_usd_nanos":0,"period":"weekly"},
+    }));
+}
+
+#[tokio::test]
+async fn chat_batch_preserves_retry_intent_and_native_row_receipts() {
+    let suffix = &REQUEST[4..];
+    let batch = format!("batch_{suffix}");
+    let query = format!("account_id=acct_{suffix}&project_id={PROJECT}");
+    let body = json!({ "id": batch, "status_url": format!("/v1/chat/batches/{batch}?{query}"),
+        "created_at": "2026-12-06T12:00:00Z", "item_count": 1, "status": "in_progress",
+        "progress": {"submitting": 0, "queued": 1, "running": 0, "succeeded": 0, "failed": 0, "canceled": 0, "awaiting_reconciliation": 0},
+        "items": [{ "ordinal": 0, "custom_id": "review-1", "status": "queued", "request_id": REQUEST,
+            "status_url": format!("/v1/requests/{REQUEST}?{query}"), "error_code": null, "can_cancel": true }] });
+    let (origin, captured) = reply("202 Accepted", "", &body.to_string()).await;
+    let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
+    let requests = [ChatBatchInput { custom_id: "review-1".into(), body: json!({"model": "fixture-chat", "messages": []}) }];
+    let admitted = client.create_chat_batch(&requests, "fixture-chat-batch", ChatBatchOptions { client_ref: Some("studio"), ..Default::default() }).await.unwrap();
+    assert_eq!(admitted.summary.status, ChatBatchStatus::InProgress);
+    assert_eq!(admitted.items[0].request_id.as_deref(), Some(REQUEST));
+    let (head, sent) = captured.await.unwrap();
+    assert!(head.starts_with("post /edge/v1/chat/batches http/"));
+    assert!(head.contains("idempotency-key: fixture-chat-batch\r\n"));
+    assert!(head.contains("x-tokencraft-client-ref: studio\r\n"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&sent).unwrap(), json!({ "requests": requests }));
+
+    let suite = tokencraft_sdk::ChatBatchEvaluationSuite { slug: "support-regression".into(), revision: 3 };
+    let (origin, _) = reply("202 Accepted", "", &body.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let error = client.create_evaluation_chat_batch(&requests, &suite, "fixture-bound-batch", Default::default()).await.unwrap_err();
+    assert!(matches!(error, Error::Gateway { code, .. } if code == "invalid_response"));
+
+    let mut bound = body;
+    bound["evaluation_suite"] = json!(suite);
+    let (origin, captured) = reply("202 Accepted", "", &bound.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let admitted = client.create_evaluation_chat_batch(&requests, &suite, "fixture-bound-batch", Default::default()).await.unwrap();
+    assert_eq!(admitted.summary.evaluation_suite, Some(suite.clone()));
+    let (_, sent) = captured.await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&sent).unwrap(), json!({ "requests": requests, "evaluation_suite": suite }));
 }
 
 #[tokio::test]
@@ -274,7 +1138,7 @@ async fn reads_typed_inference_results_including_large_embedding_vectors() {
 
     let result = read(json!({"inference": {"type": "transcription", "text": "Fixture."}})).await;
     assert!(matches!(result, InferenceOutput::Structured {
-        inference: InferenceResult::Transcription { text }
+        inference: InferenceResult::Transcription { text, .. }
     } if text == "Fixture."));
 
     let result = read(json!({"inference": {"type": "rerank", "ranking": [{"index": 1, "score": 0.997}]}})).await;
@@ -377,6 +1241,148 @@ async fn model_discovery_routes_public_and_project_calls() {
     let (head, _) = captured.await.unwrap();
     assert!(head.starts_with("get /v1/catalog/models "));
     assert!(!head.contains("authorization:"));
+}
+
+#[tokio::test]
+async fn model_discovery_sends_filters_and_authenticates_offer_detail() {
+    let (origin, captured) = reply("200 OK", "", r#"{"revision":"fixture","models":[]}"#).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    client.models_public_filtered(&ModelFilters {
+        q: Some("fixture model"),
+        input_modalities: &[ModelInputModality::Text, ModelInputModality::Image],
+        output_modalities: &[ModelOutputModality::Text],
+        operation: Some(OperationKind::Chat),
+        features: &[OperationFeature::ToolCalls, OperationFeature::StructuredOutput],
+        provider: Some(&Provider::OpenRouter),
+    }).await.unwrap();
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /v1/catalog/models?"));
+    assert!(!head.contains("authorization:"));
+    let url = reqwest::Url::parse(&format!("{origin}{}", head.split_whitespace().nth(1).unwrap())).unwrap();
+    let filters = url.query_pairs().collect::<std::collections::BTreeMap<_, _>>();
+    for (field, value) in [("q", "fixture model"), ("input_modalities", "text,image"),
+        ("output_modalities", "text"), ("operation", "chat"), ("features", "tool_calls,structured_output"), ("provider", "openrouter")] {
+        assert_eq!(filters[field], value);
+    }
+
+    let response = json!({"model":"fixture:chat", "catalog_revision":"fixture", "offers":[{
+        "id":"fixture-offer", "provider":"openrouter", "fixture":false, "consumer_funding_required":false,
+        "pricing":{"kind":"text", "usd_nanos_per_1000_input_tokens":1, "usd_nanos_per_1000_output_tokens":2},
+        "capabilities":[{"kind":"chat", "features":["tool_calls"]}], "rate_valid_until":"2026-12-31T00:00:00Z"
+    }]});
+    let (origin, captured) = reply("200 OK", "", &response.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    assert!(matches!(client.model_offers("../bad").await, Err(Error::InvalidInput(_))));
+    let offers = client.model_offers("fixture:chat").await.unwrap();
+    assert_eq!(offers.offers[0].capabilities[0].kind, OperationKind::Chat);
+    assert_eq!(offers.offers[0].rate_valid_until.as_deref(), Some("2026-12-31T00:00:00Z"));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /v1/catalog/models/fixture:chat/offers "));
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+}
+
+#[tokio::test]
+async fn endpoint_history_uses_scoped_paths_and_optional_metric_values() {
+    use tokencraft_sdk::{EndpointPerformanceOptions, EndpointPerformanceRange};
+
+    let endpoint = json!({"model":"fixture-chat", "offer_id":"fixture:offer", "provider":"self_hosted",
+        "service_tier":"default", "latency_basis":"provider_send_to_completion"});
+    let (origin, captured) = reply("200 OK", "", &json!({"endpoints":[endpoint.clone()]}).to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    assert_eq!(client.performance_endpoints(Some("studio")).await.unwrap().endpoints[0].offer_id, "fixture:offer");
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /v1/catalog/performance/endpoints?client_ref=studio "));
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+
+    let mut history = endpoint;
+    let from = "2026-12-01T00:00:00Z";
+    let to = "2026-12-01T00:04:00Z";
+    history.as_object_mut().unwrap().extend(json!({
+        "range":"24h", "interval":"hour", "from":from, "to":to, "observed_at":to,
+        "sample_limit_per_bucket":500, "minimum_tail_samples":20, "buckets":[{
+            "start":from, "end":to, "samples":1, "succeeded":1, "failed":0, "unconfirmed":0, "truncated":false,
+            "completion":{"samples":1,"p50_ms":0,"p90_ms":null}, "first_output":{"samples":0,"p50_ms":null,"p90_ms":null},
+            "throughput":{"samples":0,"p10_tokens_per_second":null,"p50_tokens_per_second":null}
+        }]
+    }).as_object().unwrap().clone());
+    let (origin, captured) = reply("200 OK", "", &history.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    assert!(matches!(client.endpoint_performance("fixture-chat", "../sibling", Default::default()).await, Err(Error::InvalidInput(_))));
+    let history = client.endpoint_performance("fixture-chat", "fixture:offer", EndpointPerformanceOptions {
+        range: Some(EndpointPerformanceRange::Hours24), client_ref: Some("studio"),
+    }).await.unwrap();
+    assert_eq!(history.buckets[0].completion.p50_ms, Some(0));
+    assert_eq!(history.buckets[0].completion.p90_ms, None);
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /v1/catalog/models/fixture-chat/offers/fixture:offer/performance?range=24h&client_ref=studio "));
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+}
+
+#[tokio::test]
+async fn model_benchmarks_keeps_concrete_score_provenance_and_scoped_query() {
+    use tokencraft_sdk::{ModelBenchmarkDirection, ModelBenchmarkOptions, ModelBenchmarkUnit};
+
+    let body = json!({"version": 1, "models": [{"requested_model": "stable", "resolved_model": "fixture-v2"}],
+        "series": [{"id": "fixture-series", "source": "Synthetic publisher", "task": "Synthetic task",
+            "metric": "Mean duration", "unit": "milliseconds", "direction": "lower_is_better", "as_of": "2025-07-18",
+            "minimum": 0, "maximum": 100, "scores": [{"model": "fixture-v2", "value": 36.5}]}]});
+    let (origin, captured) = reply("200 OK", "", &body.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let report = client.model_benchmarks(&["stable"], ModelBenchmarkOptions {
+        series: Some("fixture-series"), client_ref: Some("fixture-client"), ..Default::default()
+    }).await.unwrap();
+    assert_eq!(report.models[0].resolved_model, "fixture-v2");
+    assert_eq!(report.series[0].unit, ModelBenchmarkUnit::Milliseconds);
+    assert_eq!(report.series[0].direction, ModelBenchmarkDirection::LowerIsBetter);
+    assert_eq!(report.series[0].scores[0].value, 36.5);
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /v1/catalog/benchmarks/scoped?models=stable&series=fixture-series&client_ref=fixture-client "));
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+}
+
+#[tokio::test]
+async fn compatible_model_discovery_keeps_the_offer_context_and_selected_filters() {
+    use tokencraft_sdk::{ChatQuantization, CompatibleModelOptions, ModelDataFilters, ModelDiscoverySort,
+        ModelMetadataFilters, ModelSupportedParameter, RetentionTier};
+
+    let response = json!({"object":"list", "total_count":1, "data":[{
+        "id":"fixture", "object":"model", "owned_by":"unknown", "created":0,
+        "model_metadata":{"author":"studio-labs","family":"studio-chat"},
+        "context_length":8192, "operations":["chat"], "supported_parameters":["tools", "prompt_cache_key"],
+        "architecture":{"input_modalities":["text"], "output_modalities":["text"]},
+        "chat_offers":[{
+            "offer_id":"configured-offer", "provider":"self_hosted", "service_tier":"default",
+            "chat_limits":{"context_length":8192}, "quantization":"mxfp8", "supported_parameters":["tools", "prompt_cache_key"],
+            "architecture":{"input_modalities":["text"], "output_modalities":["text"]},
+        }],
+    }]});
+    let (origin, captured) = reply("200 OK", "", &response.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let result = client.compatible_models_with_model_metadata(&CompatibleModelOptions {
+        filters: ModelFilters { operation: Some(OperationKind::Chat), ..Default::default() },
+        context: Some(8192), supported_parameters: &[ModelSupportedParameter::Tools, ModelSupportedParameter::PromptCacheKey],
+        quantizations: &[ChatQuantization::Fp8, ChatQuantization::Bf16],
+        sort: Some(ModelDiscoverySort::ContextHighToLow), limit: Some(1), offset: Some(0),
+        ..Default::default()
+    }, ModelDataFilters { region: Some("eu-west-1"), zdr: Some(false), retention_tier: Some(RetentionTier::Unknown) },
+        ModelMetadataFilters { model_authors: &["studio-labs", "other-lab"], arch: Some("studio-chat") },
+    ).await.unwrap();
+    assert_eq!(result.total_count, Some(1));
+    assert_eq!(result.data[0].chat_offers[0].chat_limits.unwrap().context_length, Some(8192));
+    assert_eq!(result.data[0].chat_offers[0].quantization, Some(ChatQuantization::Mxfp8));
+    assert_eq!(result.data[0].model_metadata.as_ref().unwrap().author.as_deref(), Some("studio-labs"));
+    assert!(result.data[0].chat_offers[0].supported_parameters.contains(&ModelSupportedParameter::PromptCacheKey));
+    let (head, _) = captured.await.unwrap();
+    assert!(head.contains("authorization: bearer fixture\r\n"));
+    let url = reqwest::Url::parse(&format!("{origin}{}", head.split_whitespace().nth(1).unwrap())).unwrap();
+    assert_eq!(url.path(), "/v1/models");
+    let filters = url.query_pairs().collect::<std::collections::BTreeMap<_, _>>();
+    for (name, value) in [("operation", "chat"), ("context", "8192"), ("supported_parameters", "tools,prompt_cache_key"),
+        ("quantizations", "fp8,bf16"), ("sort", "context-high-to-low"), ("limit", "1"), ("offset", "0"),
+        ("region", "eu-west-1"), ("zdr", "false"), ("retention_tier", "unknown"),
+        ("model_authors", "studio-labs,other-lab"), ("arch", "studio-chat")] {
+        assert_eq!(filters[name], value);
+    }
 }
 
 #[tokio::test]
@@ -631,14 +1637,18 @@ async fn saved_quotes_replay_requested_data_limits_and_leave_inherited_limits_to
     let requested = json!({
         "allowed_regions": ["eu-west-1", "us-east-1"],
         "max_retention_seconds": 90,
+        "require_no_training": true,
     });
     let requested_options = DataRequirements {
         allowed_regions: Some(vec!["us-east-1".into(), "eu-west-1".into()]),
         max_retention_seconds: Some(90),
+        require_no_training: Some(true),
+        ..Default::default()
     };
     let effective = json!({
         "allowed_regions": ["eu-west-1"],
         "max_retention_seconds": 30,
+        "require_no_training": true,
     });
     for limits in [Some(&requested), None] {
         let mut wire_input = serde_json::to_value(input()).unwrap();
@@ -854,6 +1864,67 @@ async fn usage_sends_the_app_filter_with_grouping_and_client_scope() {
     assert_eq!(query.get("app_ref").map(String::as_str), Some("craft:film"));
 }
 
+#[tokio::test]
+async fn cache_activity_preserves_scoped_filters_and_absent_coverage() {
+    use tokencraft_sdk::ResponseCacheActivityOptions;
+    let body = json!({"project_id": PROJECT, "window": {"from": "2000-01-01", "to": "2000-01-02"},
+        "as_of": "2026-12-06T12:00:00Z", "coverage": null, "totals": null}).to_string();
+    let (origin, captured) = reply("200 OK", "", &body).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let report = client.response_cache_activity(ResponseCacheActivityOptions {
+        from: Some("2000-01-01"), to: Some("2000-01-02"), client_ref: Some("studio-a"),
+        app_ref: Some("craft:film"), credential_id: Some("pkey_fixture"), ..Default::default()
+    }).await.unwrap();
+    assert!(report.coverage.is_none() && report.totals.is_none());
+    let (head, _) = captured.await.unwrap();
+    let target = head.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+    let url = reqwest::Url::parse(&format!("{origin}{target}")).unwrap();
+    assert_eq!(url.path(), "/v1/usage/response-cache");
+    let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(query, [("from", "2000-01-01"), ("to", "2000-01-02"), ("client_ref", "studio-a"),
+        ("app_ref", "craft:film"), ("credential_id", "pkey_fixture")].into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned())).collect());
+}
+
+#[tokio::test]
+async fn inventory_retention_and_retirement_use_the_exact_asset_client() {
+    use tokencraft_sdk::AssetInventoryOptions;
+    let id = "asset_01m881w0c8np13xfvetqsbk8m0";
+    let body = json!({ "client_ref": "studio-a", "items": [{"id": id, "content_type": "text/plain",
+        "byte_length": 100, "retained_at": "2026-12-06T09:00:00Z", "expires_at": "2027-01-05T09:00:00Z",
+        "retired_at": null}], "next_before": null }).to_string();
+    let (origin, read) = reply("200 OK", "", &body).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let page = client.list_assets(AssetInventoryOptions {
+        client_ref: Some("studio-a"), before: Some(id), limit: Some(2), include_retired: Some(true), retained_only: Some(true),
+    }).await.unwrap();
+    assert_eq!(page.items[0].id, id);
+    let (request, _) = read.await.unwrap();
+    let request = request.to_ascii_lowercase();
+    assert!(request.starts_with("get /v1/assets?") && request.contains("include_retired=true"));
+    assert!(request.contains("retained_only=true"));
+    assert!(request.contains("x-tokencraft-client-ref: studio-a"));
+
+    let body = json!({ "id": id, "content_type": "text/plain", "byte_length": 100, "sha256": "a".repeat(64),
+        "retained_at": "2026-12-06T09:00:00Z", "expires_at": "2027-01-05T09:00:00Z" }).to_string();
+    let (origin, retained) = reply("200 OK", "", &body).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let kept = client.retain_asset(id, Some("studio-a")).await.unwrap();
+    assert_eq!(kept.retained_at, page.items[0].retained_at);
+    let (request, _) = retained.await.unwrap();
+    let request = request.to_ascii_lowercase();
+    assert!(request.starts_with(&format!("post /v1/assets/{id}/retain ")));
+    assert!(request.contains("x-tokencraft-client-ref: studio-a"));
+
+    let (origin, retired) = reply("204 No Content", "", "").await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    client.retire_asset(id, Some("studio-a")).await.unwrap();
+    let (request, _) = retired.await.unwrap();
+    let request = request.to_ascii_lowercase();
+    assert!(request.starts_with(&format!("delete /v1/assets/{id} ")));
+    assert!(request.contains("x-tokencraft-client-ref: studio-a"));
+}
+
 fn filtered_usage_fixture() -> String {
     let totals = json!({
         "requests": 1, "succeeded": 1, "canceled": 0, "failed": 0,
@@ -907,6 +1978,36 @@ async fn filtered_usage_preserves_key_attribution_and_the_opaque_cursor() {
     ] {
         assert_eq!(query.get(name).map(String::as_str), Some(value), "{name}");
     }
+}
+
+#[tokio::test]
+async fn usage_grouping_and_csv_keep_scope_and_exact_amounts() {
+    use tokencraft_sdk::{UsageFilters, UsageGrouping};
+
+    let mut paired: serde_json::Value = serde_json::from_str(&filtered_usage_fixture()).unwrap();
+    paired["secondary_group_by"] = json!("app");
+    paired["groups"][0]["secondary_key"] = json!("craft:film");
+    let (origin, captured) = reply("200 OK", "", &paired.to_string()).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    let filters = UsageFilters { client_ref: Some("studio-a"), group_by: Some(UsageGrouping::ApiKey), ..Default::default() };
+    let report = client.usage_grouped(filters.clone(), UsageGrouping::App).await.unwrap();
+    assert_eq!(report.secondary_group_by, Some(UsageGrouping::App));
+    assert_eq!(report.groups[0].secondary_key.as_deref(), Some("craft:film"));
+    assert!(captured.await.unwrap().0.contains("secondary_group_by=app"));
+
+    let csv = "row_type,key_label,estimated_usd_nanos\r\ngroup,Studio café,9007199254740995\r\n";
+    let (origin, captured) = reply_wire(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{csv}",
+        csv.len(),
+    )).await;
+    let client = TokenCraftClient::new(&origin, Some("fixture")).unwrap();
+    assert_eq!(client.usage_csv(filters.clone(), Some(UsageGrouping::App)).await.unwrap(), csv);
+    let (head, _) = captured.await.unwrap();
+    assert!(head.starts_with("get /v1/usage.csv?"));
+    for part in ["client_ref=studio-a", "group_by=api_key", "secondary_group_by=app", "accept: text/csv", "authorization: bearer fixture"] {
+        assert!(head.contains(part), "{part}");
+    }
+    assert!(matches!(client.usage_csv(UsageFilters { limit: Some(1), ..filters }, None).await, Err(Error::InvalidInput(_))));
 }
 
 #[tokio::test]

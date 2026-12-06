@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useMatch, useSearchParams } from "react-router-dom";
 import { ChoicePicker } from "@/components/ChoicePicker";
 import { Select } from "@/components/ui";
 import { errorMessage, type ProjectScope } from "@/lib/gateway";
@@ -22,6 +22,7 @@ export function ProjectProvider({ accountId, includeAccountInUrl = false, childr
   accountId?: string; includeAccountInUrl?: boolean; children: ReactNode;
 }) {
   const [params, setParams] = useSearchParams();
+  const comparingReceipts = useMatch("/dashboard/:accountId?/requests/compare");
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<{ accountId: string; revision: number; projects?: Project[]; error?: string }>();
 
@@ -54,6 +55,14 @@ export function ProjectProvider({ accountId, includeAccountInUrl = false, childr
     next.set("project_id", id);
     if (includeAccountInUrl && accountId) next.set("account_id", accountId);
     next.delete("request_id");
+    if (comparingReceipts) {
+      next.delete("a");
+      next.delete("b");
+    }
+    next.delete("decision_request");
+    next.delete("retrieval_request");
+    next.delete("extraction_request");
+    next.delete("chat_preset");
     next.delete("workflow_id");
     next.delete("run_id");
     next.delete("workflow_view");

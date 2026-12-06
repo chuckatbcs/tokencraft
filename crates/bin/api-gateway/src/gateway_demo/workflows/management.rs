@@ -19,7 +19,7 @@ use crate::middleware::AuthContext;
 use crate::state::AppState;
 
 #[derive(Deserialize)]
-pub(super) struct ConsoleQuery {
+pub(in crate::gateway_demo) struct ConsoleQuery {
     pub account_id: AccountId,
 }
 
@@ -103,6 +103,8 @@ pub(super) struct Capabilities {
     primitives: Vec<Primitive>,
     models: Vec<Model>,
     logic_steps: bool,
+    date_time_step: bool,
+    approval_step: bool,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +147,8 @@ pub(super) async fn capabilities(
     Ok(Json(Capabilities {
         primitives: planner::primitives(),
         logic_steps: true,
+        date_time_step: true,
+        approval_step: true,
         models: query.models(&state.pool, &auth, &catalog, providers.as_deref()).await?,
     }))
 }
@@ -436,10 +440,11 @@ pub(super) async fn publish(
     }
     let graph = decode(row.draft.clone())?;
     graph.compile().map_err(ApiError::BadRequest)?;
-    security.tools.validate(&graph, scope.account, scope.project)?;
+    let catalog = catalog.current();
+    security.tools.validate(&graph, scope.account, scope.project, catalog.cell_processing_regions.is_some())?;
     let request_scope = project.request_scope();
     let policies = Policies::load(&mut *tx, request_scope).await?;
-    planner::validate_models(&graph, &catalog.current(), providers.as_deref(), request_scope, &policies)
+    planner::validate_models(&graph, &catalog, providers.as_deref(), request_scope, &policies)
         .map_err(ApiError::BadRequest)?;
     if !db::has_passed_test(&mut *tx, scope, row.revision).await? {
         return Err(ApiError::Conflict(

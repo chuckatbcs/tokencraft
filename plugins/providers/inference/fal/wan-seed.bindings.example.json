@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "bindings": [
+    {
+      "name": "fal-wan-video-seed",
+      "revision": "wan-video-seed-v1",
+      "origin": "http://127.0.0.1:4021/",
+      "token_env": "TOKENCRAFT_CONNECTOR_TOKEN_FAL_WAN_SEED",
+      "receipt_lookup": true,
+      "accepts_video_seed": true
+    }
+  ]
+}

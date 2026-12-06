@@ -64,6 +64,9 @@ pub async fn expire_results(tx: &mut Transaction<'_, Postgres>) -> sqlx::Result<
     if !ids.is_empty() {
         remove_locked_content(tx, &ids).await?;
     }
+    super::classifications::expire_labels(tx).await?;
+    super::metadata::prune(tx).await?;
+    super::response_context::prune(tx).await?;
     Ok(())
 }
 
@@ -71,6 +74,7 @@ pub(super) async fn remove_locked_content(
     tx: &mut Transaction<'_, Postgres>,
     ids: &[String],
 ) -> sqlx::Result<DateTime<Utc>> {
+    super::classifications::remove_labels(tx, ids).await?;
     sqlx::query!(
         "UPDATE gateway_provider_runs
          SET request_payload = NULL, response_payload = NULL, result_expires_at = NULL

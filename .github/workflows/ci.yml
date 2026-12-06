@@ -93,14 +93,160 @@ jobs:
         run: |
           cargo build --locked -p admin_cli --bin admin-cli
           python3 -B scripts/smoke_workflow_contract.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify the workflow clock and scoped receipt replay
+        run: python3 -B scripts/smoke_workflow_date_time.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify reviewed retrieval and reranking workflows and retained source scope
+        run: |
+          python3 -B scripts/smoke_workflow_web_search.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_workflow_web_fetch.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_workflow_rerank.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify typed workflow decisions, conditional branches, and retained output scope
+        run: python3 -B scripts/smoke_workflow_decision.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify durable workflow human review and dispatch fencing
+        run: python3 -B scripts/smoke_workflow_reviews.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify account and API key reporting
-        run: python3 -B scripts/smoke_account_usage.py target/debug/api-gateway target/debug/admin-cli
+        run: |
+          python3 -B scripts/smoke_account_usage.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_usage_explore.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_current_api_key.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_credential_budgets.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_management_keys.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_management_presets.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_credential_inventory.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_key_lifetime.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_key_networks.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_inference_apps.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_workload_identity.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_service_principal_budget.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_client_budget_periods.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_scope_budget_periods.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_budget_alerts.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify principal guardrails and cell processing boundaries through queued dispatch
+        run: python3 -B scripts/smoke_principal_guardrails.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify provider assurance freshness, evidence scope, and queued dispatch
+        run: python3 -B scripts/smoke_provider_assurance.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify compatible model discovery and scoped offer filters
+        run: python3 -B scripts/smoke_compatible_model_discovery.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scheduled model retirements and queued dispatch
+        run: python3 -B scripts/smoke_model_retirements.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify exact offer dispatch holds and automatic resume
+        run: python3 -B scripts/smoke_offer_dispatch_holds.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped upstream request evidence and paging
+        run: python3 -B scripts/smoke_upstream_history.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped request volume
+        run: python3 -B scripts/smoke_request_histogram.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify project chat presets and pinned replay
+        run: python3 -B scripts/smoke_chat_presets.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify encrypted project evaluation suites and exact revisions
+        run: |
+          python3 -B scripts/smoke_evaluation_suites.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_evaluation_batch_binding.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped chat response caching across gateway replicas
+        run: python3 -B scripts/smoke_chat_response_cache.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify durable chat batches and individual request receipts
+        run: python3 -B scripts/smoke_chat_batches.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify signed synthesis and scoped retained chat evidence
+        run: python3 -B scripts/smoke_chat_synthesis.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify background Responses lifecycle and scoped retention
+        run: python3 -B scripts/smoke_background_responses.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify opt-in routing metadata and authenticated rejection evidence
+        run: python3 -B scripts/smoke_inline_routing_metadata.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped stateful Responses, encrypted context, and dispatch fencing
+        run: python3 -B scripts/smoke_response_context.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify private request labels, scoped reads, and retention
+        run: python3 -B scripts/smoke_request_metadata.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify local PDF text extraction, scanned PDF OCR, and private chat replay
+        run: |
+          sudo apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng
+          python3 -B scripts/smoke_pdf_text.py target/debug/api-gateway target/debug/admin-cli \
+            --pdftotext "$(command -v pdftotext)"
+          python3 -B scripts/smoke_pdf_ocr.py target/debug/api-gateway target/debug/admin-cli \
+            --pdfinfo "$(command -v pdfinfo)" --pdftocairo "$(command -v pdftocairo)" \
+            --pdftotext "$(command -v pdftotext)" --tesseract "$(command -v tesseract)"
+      - name: Verify project outbound chat content rules
+        run: python3 -B scripts/smoke_outbound_chat_policy.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify provider prompt-cache usage, quoted cost evidence, and billing
+        run: python3 -B scripts/smoke_chat_prompt_cache_usage.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped cache-aware routing and dispatch price ceilings
+        run: python3 -B scripts/smoke_effective_cache_routing.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped provider prompt-cache keys, quantization, unit prices, and sampling
+        run: python3 -B scripts/smoke_provider_prompt_cache_key.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped chat token probabilities and retained streaming evidence
+        run: python3 -B scripts/smoke_chat_logprobs.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify buffered structured output repair and replay
+        run: python3 -B scripts/smoke_chat_response_healing.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify buffered provider citations and private retention
+        run: python3 -B scripts/smoke_chat_citations.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify reasoning controls and reasoning token accounting
+        run: python3 -B scripts/smoke_chat_reasoning.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify durable typed decisions and provider output validation
+        run: python3 -B scripts/smoke_decisions.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped typed extraction, retention, and replay
+        run: python3 -B scripts/smoke_extractions.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify compatible embeddings and reranking with durable receipts
+        run: |
+          python3 -B scripts/smoke_compatible_embeddings.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_compatible_rerank.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify image discovery, scoped edits, and verified artifacts
+        run: python3 -B scripts/smoke_unified_images.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify asynchronous video discovery, admission, and verified content
+        run: python3 -B scripts/smoke_video_generation.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify reviewed video seeds and supplier-reported seed evidence
+        run: python3 -B scripts/smoke_video_seed.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify private asset inventory, retention, retirement, and accepted replay
+        run: python3 -B scripts/smoke_input_asset_inventory.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify compatible speech, timestamped transcription, and durable receipts
+        run: |
+          python3 -B scripts/smoke_compatible_audio.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_audio_discovery.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped conversation routing affinity and Requests sessions
+        run: python3 -B scripts/smoke_chat_session_affinity.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify chat performance routing, targets, and insufficient-evidence fallback
+        run: python3 -B scripts/smoke_chat_performance_sort.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify exact scoped chat offers and same-provider fallback
+        run: python3 -B scripts/smoke_chat_exact_offers.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped tool-call quality evidence and sorting
+        run: python3 -B scripts/smoke_tool_quality.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify read-only project routing policy impact
+        run: python3 -B scripts/smoke_routing_impact.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify revision-bound project routing preferences promotion
+        run: python3 -B scripts/smoke_routing_promotion.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify model promotion and durable alias resolution
+        run: python3 -B scripts/smoke_model_release_aliases.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify public catalog release observations and alias promotions
+        run: python3 -B scripts/smoke_catalog_releases.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped signed catalog notifications across worker restarts
+        run: python3 -B scripts/smoke_catalog_webhooks.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify reviewed catalog benchmarks and scoped visibility
+        run: python3 -B scripts/smoke_catalog_benchmarks.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify service tier routing, pricing, and execution fences
+        run: python3 -B scripts/smoke_service_tiers.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify provider context and completion limits across admission and dispatch
+        run: python3 -B scripts/smoke_chat_context_limits.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify compatible chat context compression and replay
+        run: python3 -B scripts/smoke_chat_context_compression.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify compatible chat tool-result clipping and replay
+        run: python3 -B scripts/smoke_chat_tool_result_limit.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify zero-rated chat routes and dispatch fencing
+        run: python3 -B scripts/smoke_zero_rated_chat.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify Auto Code benchmarks, queued dispatch fences, and provider impact evidence
+        run: python3 -B scripts/smoke_auto_code.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped Usage reports and the analytics API
+        run: python3 -B scripts/smoke_analytics_reports.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped retained-request classification
+        run: python3 -B scripts/smoke_classifiers.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify connector receipt recovery after a worker restart
         run: python3 -B scripts/smoke_connector_recovery.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify durable connector read backoff
         run: python3 -B scripts/smoke_connector_read_backoff.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify webhook acknowledgement and lease takeover
         run: python3 -B scripts/smoke_webhook_delivery_restart.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify automatic OpenTelemetry trace delivery and replay
+        run: python3 -B scripts/smoke_trace_broadcast.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify signed webhook and OpenTelemetry test deliveries
+        run: python3 -B scripts/smoke_webhook_verification.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify automatic signed budget alert delivery and scope
+        run: python3 -B scripts/smoke_budget_webhooks.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify connector artifact validation and retrieval recovery
         run: python3 -B scripts/smoke_connector_artifact_validation.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify cell routing, isolation, and streaming failover
@@ -156,6 +302,8 @@ jobs:
         run: python3 -B scripts/smoke_route_performance.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify direct chat offer evidence and thresholds
         run: python3 -B scripts/smoke_chat_route_performance.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify measured routing decision timing and replay
+        run: python3 -B scripts/smoke_routing_decision_timing.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify model advice across previews and admission
         run: python3 -B scripts/smoke_advised_routing.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify client binding for signed quotes
@@ -181,6 +329,27 @@ jobs:
           python3 -B scripts/smoke_media_finishing.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify all media and chat routes through inference plugins
         run: python3 -B scripts/smoke_inference_plugins.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify governed web retrieval, citations, and scoped receipt replay
+        run: |
+          npm --prefix plugins/providers/inference/exa-search test
+          python3 -B scripts/smoke_web_search.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_web_fetch.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify provider-native chat batch and receipt recovery
+        run: |
+          npm --prefix plugins/providers/inference/openai-batch test
+          python3 -B scripts/smoke_provider_chat_batch.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped live PNG previews on one durable image receipt
+        run: |
+          npm --prefix plugins/providers/inference/openai-images test
+          python3 -B scripts/smoke_image_previews.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify editable SVG generation and static artifact validation
+        run: python3 -B scripts/smoke_svg_images.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify JPEG and WebP compression, usage, and exact artifact verification
+        run: python3 -B scripts/smoke_compressed_image_outputs.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify managed GPT Image edits with scoped source and mask receipts
+        run: python3 -B scripts/smoke_openai_image_edits.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify buffered GIF output and exact animation terms
+        run: python3 -B scripts/smoke_animated_gif.py target/debug/api-gateway target/debug/admin-cli
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -200,6 +369,30 @@ jobs:
           node-version: "22"
       - run: npm ci --ignore-scripts
       - run: npm test
+
+  python-sdk:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.13"]
+    defaults:
+      run:
+        working-directory: sdk/python
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build and verify the Python wheel
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/tokencraft-wheel" .
+          python -B tests/verify_wheel.py "$RUNNER_TEMP"/tokencraft-wheel/*.whl
+          cmp LICENSE ../../LICENSE
+          python -m pip install --no-deps --no-index "$RUNNER_TEMP"/tokencraft-wheel/*.whl
+      - name: Test the installed client against a loopback gateway
+        run: python -B -m unittest discover -s tests -v
 
   frontend:
     runs-on: ubuntu-24.04

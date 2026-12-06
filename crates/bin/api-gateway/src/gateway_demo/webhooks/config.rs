@@ -16,11 +16,15 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    #[serde(default)]
     destinations: BTreeMap<String, String>,
+    #[serde(default)]
+    trace_destinations: BTreeMap<String, String>,
 }
 
 pub struct WebhookConfig {
     destinations: BTreeMap<String, Url>,
+    trace_destinations: BTreeMap<String, Url>,
     root_key: [u8; 32],
     pub client: Client,
 }
@@ -48,17 +52,13 @@ impl WebhookConfig {
         let config: FileConfig = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow!("invalid TokenCraft webhook configuration"))?;
         ensure!(
-            (1..=64).contains(&config.destinations.len()),
+            (1..=64).contains(&(config.destinations.len() + config.trace_destinations.len())),
             "configure 1 to 64 webhook destinations"
         );
-        let destinations = config
-            .destinations
-            .into_iter()
-            .map(|(id, raw_url)| {
-                ensure!(valid_identifier(&id), "invalid webhook destination name");
-                Ok((id, parse_destination(&raw_url, hosted)?))
-            })
-            .collect::<anyhow::Result<_>>()?;
+        ensure!(config.destinations.keys().all(|id| !config.trace_destinations.contains_key(id)),
+            "webhook and trace destination names must be distinct");
+        let destinations = parse_destinations(config.destinations, hosted)?;
+        let trace_destinations = parse_destinations(config.trace_destinations, hosted)?;
         let mut root_key = [0; 32];
         let secret = std::env::var("TOKENCRAFT_DEMO_WEBHOOK_KEY")
             .context("set TOKENCRAFT_DEMO_WEBHOOK_KEY to a persistent 32-byte hex key")?;
@@ -84,6 +84,7 @@ impl WebhookConfig {
         }
         Ok(Some(Self {
             destinations,
+            trace_destinations,
             root_key,
             client: client.build()?,
         }))
@@ -93,15 +94,22 @@ impl WebhookConfig {
         self.destinations.keys().map(String::as_str)
     }
 
+    pub(super) fn trace_destination_ids(&self) -> impl Iterator<Item = &str> {
+        self.trace_destinations.keys().map(String::as_str)
+    }
+
     pub(super) fn destination_registry(&self) -> serde_json::Value {
+        // The underscore prefix cannot collide with a validated destination name.
         serde_json::Value::Object(self.destinations.iter().map(|(id, url)| {
             (id.clone(), serde_json::Value::from(url.as_str()))
-        }).collect())
+        }).chain(self.trace_destinations.iter().map(|(id, url)| {
+            (format!("_otlp:{id}"), serde_json::Value::from(url.as_str()))
+        })).collect())
     }
 
     pub(super) fn destinations_by_origin(&self) -> HashMap<String, Vec<String>> {
         let mut groups = HashMap::<String, Vec<String>>::new();
-        for (id, url) in &self.destinations {
+        for (id, url) in self.destinations.iter().chain(&self.trace_destinations) {
             groups
                 .entry(url.origin().ascii_serialization())
                 .or_default()
@@ -114,8 +122,24 @@ impl WebhookConfig {
         self.destinations.get(id)
     }
 
+    pub(super) fn trace_destination(&self, id: &str) -> Option<&Url> {
+        self.trace_destinations.get(id)
+    }
+
     pub fn matches_destination(&self, id: &str, saved_url: &str) -> Option<&Url> {
         self.destination(id).filter(|url| url.as_str() == saved_url)
+    }
+
+    pub(super) fn delivery_destination(&self, claim: &db_queries::gateway_webhooks::Claim) -> Option<&Url> {
+        self.configured_destination(&claim.format, &claim.destination_id, &claim.destination_url)
+    }
+
+    pub(super) fn configured_destination(&self, format: &str, id: &str, saved_url: &str) -> Option<&Url> {
+        if format == "otlp" {
+            self.trace_destination(id).filter(|url| url.as_str() == saved_url)
+        } else {
+            self.matches_destination(id, saved_url)
+        }
     }
 
     pub fn signing_secret(&self, subscription: &str, version: i32) -> String {
@@ -166,6 +190,13 @@ impl WebhookConfig {
             current
         }
     }
+}
+
+fn parse_destinations(raw: BTreeMap<String, String>, hosted: bool) -> anyhow::Result<BTreeMap<String, Url>> {
+    raw.into_iter().map(|(id, raw_url)| {
+        ensure!(valid_identifier(&id), "invalid webhook destination name");
+        Ok((id, parse_destination(&raw_url, hosted)?))
+    }).collect()
 }
 
 fn parse_destination(raw: &str, hosted: bool) -> anyhow::Result<Url> {

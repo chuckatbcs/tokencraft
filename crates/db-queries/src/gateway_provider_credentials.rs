@@ -26,12 +26,13 @@ pub struct Version {
     pub revoked_at: Option<DateTime<Utc>>,
     pub has_key: bool,
     pub inherits_organization: bool,
+    pub allowed_models: Option<Vec<String>>,
 }
 
 pub async fn versions(conn: &mut PgConnection, scope: Scope<'_>, limit: i64) -> sqlx::Result<Vec<Version>> {
     sqlx::query_as(
         "SELECT version, binding_digest, created_at, retired_at, revoked_at,
-                encrypted_key IS NOT NULL AS has_key, inherits_organization
+                encrypted_key IS NOT NULL AS has_key, inherits_organization, allowed_models
          FROM gateway_provider_credentials
          WHERE account_id = $1 AND scope_id = $2 AND adapter = $4
            AND binding_slot = $3
@@ -48,6 +49,7 @@ pub struct Effective {
     pub organization: bool,
     pub usable: bool,
     pub version: i32,
+    pub allowed_models: Option<Vec<String>>,
 }
 
 pub async fn effective(conn: &mut PgConnection, scope: RequestScope<'_>, bindings: &[(String, String)]) -> sqlx::Result<Vec<Effective>> {
@@ -61,7 +63,7 @@ pub async fn effective(conn: &mut PgConnection, scope: RequestScope<'_>, binding
            WHERE c.account_id = $1 AND c.scope_id IN ($1, $2)
            ORDER BY c.adapter, c.binding_slot, c.scope_id, c.version DESC
          )
-         SELECT DISTINCT ON (adapter, binding_slot) adapter, binding_slot AS binding, binding_digest, version,
+         SELECT DISTINCT ON (adapter, binding_slot) adapter, binding_slot AS binding, binding_digest, version, allowed_models,
            scope_id = $1 AS organization,
            encrypted_key IS NOT NULL AND revoked_at IS NULL AND retired_at IS NULL AS usable
          FROM latest WHERE NOT inherits_organization
@@ -70,7 +72,10 @@ pub async fn effective(conn: &mut PgConnection, scope: RequestScope<'_>, binding
         .fetch_all(conn).await
 }
 
-pub async fn save(conn: &mut PgConnection, scope: Scope<'_>, version: i32, digest: &str, key: Option<&[u8]>) -> sqlx::Result<()> {
+pub async fn save(
+    conn: &mut PgConnection, scope: Scope<'_>, version: i32, digest: &str, key: Option<&[u8]>,
+    allowed_models: Option<&[String]>,
+) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE gateway_provider_credentials SET retired_at = clock_timestamp()
          WHERE account_id = $1 AND scope_id = $2 AND adapter = $4
@@ -78,10 +83,10 @@ pub async fn save(conn: &mut PgConnection, scope: Scope<'_>, version: i32, diges
     ).bind(scope.account.as_str()).bind(scope.id()).bind(scope.binding).bind(scope.adapter).execute(&mut *conn).await?;
     sqlx::query(
         "INSERT INTO gateway_provider_credentials
-            (account_id, project_id, adapter, binding_slot, version, binding_digest, encrypted_key, inherits_organization)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7::bytea IS NULL)",
+            (account_id, project_id, adapter, binding_slot, version, binding_digest, encrypted_key, inherits_organization, allowed_models)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $7::bytea IS NULL, $8)",
     ).bind(scope.account.as_str()).bind(scope.project.map(GatewayProjectId::as_str))
-        .bind(scope.adapter).bind(scope.binding).bind(version).bind(digest).bind(key).execute(conn).await?;
+        .bind(scope.adapter).bind(scope.binding).bind(version).bind(digest).bind(key).bind(allowed_models).execute(conn).await?;
     Ok(())
 }
 
@@ -126,11 +131,12 @@ pub struct Pinned {
     pub binding_slot: String,
     pub version: i32,
     pub encrypted_key: Vec<u8>,
+    pub allowed_models: Option<Vec<String>>,
 }
 
 pub async fn pinned(pool: &PgPool, request: &str, binding: &str) -> sqlx::Result<Option<Pinned>> {
     sqlx::query_as(
-        "SELECT c.adapter, c.account_id, c.scope_id, c.binding_slot, c.version, c.encrypted_key
+        "SELECT c.adapter, c.account_id, c.scope_id, c.binding_slot, c.version, c.encrypted_key, c.allowed_models
          FROM gateway_requests r
          JOIN gateway_provider_credentials c
            ON (c.account_id, c.scope_id, c.adapter, c.binding_slot, c.version) =
@@ -139,6 +145,32 @@ pub async fn pinned(pool: &PgPool, request: &str, binding: &str) -> sqlx::Result
          WHERE r.id = $1 AND c.adapter IN ('connector_queue', 'openai_compatible_chat') AND c.binding_digest = $2
            AND c.encrypted_key IS NOT NULL AND c.revoked_at IS NULL",
     ).bind(request).bind(binding).fetch_optional(pool).await
+}
+
+/// Check the original key version and the latest restriction of that same slot
+/// while holding the account routing lock that serializes credential writes.
+pub async fn allows_dispatch_model(
+    conn: &mut PgConnection, request: &str, binding: &str, model: Option<&str>,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM gateway_requests r
+            JOIN gateway_provider_credentials admitted
+              ON (admitted.account_id, admitted.scope_id, admitted.adapter, admitted.binding_slot, admitted.version) =
+                 (r.account_id, r.provider_credential_scope_id, r.adapter,
+                  r.provider_credential_binding_slot, r.provider_credential_version)
+            JOIN LATERAL (
+                SELECT candidate.allowed_models
+                FROM gateway_provider_credentials candidate
+                WHERE (candidate.account_id, candidate.scope_id, candidate.adapter, candidate.binding_slot) =
+                      (admitted.account_id, admitted.scope_id, admitted.adapter, admitted.binding_slot)
+                ORDER BY candidate.version DESC LIMIT 1
+            ) latest ON true
+            WHERE r.id = $1 AND admitted.binding_digest = $2 AND $3::text IS NOT NULL
+              AND (admitted.allowed_models IS NULL OR $3 = ANY(admitted.allowed_models))
+              AND (latest.allowed_models IS NULL OR $3 = ANY(latest.allowed_models))
+        )",
+    ).bind(request).bind(binding).bind(model).fetch_one(conn).await
 }
 
 pub async fn clear_retired(pool: &PgPool) -> sqlx::Result<()> {

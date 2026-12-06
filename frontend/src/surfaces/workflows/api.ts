@@ -1,6 +1,6 @@
 import { ApiError } from "@/lib/api";
 import { gatewayRequest, lookupGatewayReceipt, withProject, type ProjectScope } from "@/lib/gateway";
-import type { AppKey, Capabilities, DraftInvocationInput, Graph, InvocationInput, IssuedKey, Permission, ProposedStep, Receipt, Release, Run, RunSummary, ToolBinding, UploadReference, Workflow, WorkflowRequestParent, WorkflowSummary } from "./types";
+import type { AppKey, Capabilities, DraftInvocationInput, Graph, InvocationInput, IssuedKey, Permission, ProposedStep, Receipt, Release, Run, RunReview, RunSummary, ToolBinding, UploadReference, Workflow, WorkflowRequestParent, WorkflowSummary } from "./types";
 
 const scopeSuffix = (scope: ProjectScope) => `?account_id=${encodeURIComponent(scope.account_id)}`;
 const projectRoot = (scope: ProjectScope) => `/v1/projects/${encodeURIComponent(scope.project_id)}`;
@@ -88,6 +88,9 @@ export const workflowApi = {
   cancel: (scope: ProjectScope, workflow: string, run: string, signal: AbortSignal) =>
     gatewayRequest<void>(`${workflowEndpoint(scope, workflow)}/runs/${encodeURIComponent(run)}/cancel${scopeSuffix(scope)}`,
       { method: "POST", signal, redirect: "error" }),
+  decideReview: (scope: ProjectScope, workflow: string, run: string, node: string, approved: boolean, signal: AbortSignal) =>
+    gatewayRequest<RunReview>(`${consoleRoot(scope, workflow)}/runs/${encodeURIComponent(run)}/reviews/${encodeURIComponent(node)}${scopeSuffix(scope)}`,
+      { ...write({ approved }), signal, redirect: "error", cache: "no-store" }),
   openApi: (scope: ProjectScope, workflow: string) =>
     gatewayRequest<{ "x-workflow-example-inputs"?: Record<string, InvocationInput>; "x-workflow-upload-inputs"?: Record<string, string> }>(`${workflowEndpoint(scope, workflow)}/openapi.json${scopeSuffix(scope)}`),
   keys: (scope: ProjectScope, id: string, signal?: AbortSignal) =>

@@ -325,7 +325,7 @@ function ScopedComparison() {
       const clientRef = record.client_ref;
       const validClient = clientRef === null
         || (typeof clientRef === "string" && clientRef !== "" && parseClientReference(clientRef) === clientRef);
-      setWebhook(record.id === webhookId && !record.revoked_at && !record.workflow_app_id && validClient
+      setWebhook(record.id === webhookId && !record.revoked_at && !record.workflow_app_id && !record.format && validClient
         ? { key: webhookKey, clientRef }
         : { key: webhookKey, error: "This subscription is unavailable for request delivery." });
     }).catch((error) => {

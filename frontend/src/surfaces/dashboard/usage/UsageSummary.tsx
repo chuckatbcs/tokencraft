@@ -37,6 +37,11 @@ export function UsageSummary({ report }: { report: UsageReport }) {
           </dt>
           <dd className="mt-2 wrap-break-word font-display text-base font-bold tabular-nums tracking-tight sm:text-2xl">{value}</dd>
           <dd className="mt-1 wrap-break-word text-xs leading-4 text-muted sm:leading-5">{detail}</dd>
+          {Icon === CircleDollarSign && total.provider_reasoning_tokens != null && (
+            <dd className="mt-1 wrap-break-word text-xs leading-4 text-muted sm:leading-5">
+              {total.provider_reasoning_tokens.toLocaleString()} provider-reported reasoning tokens
+            </dd>
+          )}
         </Card>
       ))}
     </dl>
@@ -44,6 +49,23 @@ export function UsageSummary({ report }: { report: UsageReport }) {
 }
 
 const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+
+export function PromptCacheUsage({ report }: { report: UsageReport }) {
+  const cache = report.totals.prompt_cache;
+  if (!cache) return null;
+  return <Card className="min-w-0 space-y-3 p-4 sm:p-5">
+    <div>
+      <h2 className="font-display text-lg font-semibold">Provider prompt cache</h2>
+      <p className="text-sm text-muted">Reported for {cache.requests.toLocaleString()} of {report.totals.provider_requests.toLocaleString()} provider requests.</p>
+    </div>
+    <dl className="grid grid-cols-2 gap-4">
+      <ChargeItem label="Cached input tokens" value={cache.cached_input_tokens?.toLocaleString() ?? "—"}
+        detail={cache.cached_input_tokens === null ? "No read count reported" : "Read from the provider cache"} />
+      <ChargeItem label="Cache-write input tokens" value={cache.cache_write_input_tokens?.toLocaleString() ?? "—"}
+        detail={cache.cache_write_input_tokens === null ? "No write count reported" : "Written to the provider cache"} />
+    </dl>
+  </Card>;
+}
 
 export function UsageCharges({ report }: { report: UsageReport }) {
   const { totals, source } = report;

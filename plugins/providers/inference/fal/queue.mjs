@@ -12,6 +12,7 @@ const identifier = /^[A-Za-z0-9_-]{1,128}$/;
 const hexToken = /^[a-f0-9]{64}$/;
 const baseHeaders = { 'cache-control': 'no-store' };
 const maxBackoffMs = 60_000;
+const videoSeedHeader = 'x-tokencraft-video-seed';
 // Allow the source's base64 expansion, six bytes per escaped prompt byte, and the job metadata.
 const maxSubmissionBytes = 2 * Math.ceil(imageEditSourceLimit / 3) * 4 + imagePromptByteLimit * 6 + 8 * 1024;
 
@@ -249,7 +250,7 @@ export async function queueServer({ state: statePath, journal, token, provider, 
     const model = provider.model(job.model ?? legacyModel);
     if (!model) throw new Error('unknown persisted fal model');
     const poll = () => provider.poll(model, job.outcome.handle, delegated, { includeFiles: slot !== undefined });
-    const observed = job.terminal === 'failed'
+    let observed = job.terminal === 'failed'
       ? { status: 'failed' }
       : await poll();
     if (slot === undefined) {
@@ -258,7 +259,10 @@ export async function queueServer({ state: statePath, journal, token, provider, 
     const artifact = observed.files?.[slot];
     if (observed.status !== 'succeeded' || !artifact) return send(response, 404, { error: 'artifact unavailable' });
     const fetched = await fetchArtifactLink({ link: artifact, allowedOrigins: provider.artifactOrigins, upstream,
-      refresh: async () => (await poll()).files?.[slot] });
+      refresh: async () => {
+        observed = await poll();
+        return observed.files?.[slot];
+      } });
     if (fetched.error === 'provider_artifact_expired') return send(response, 410, { error: fetched.error });
     if (fetched.error) return send(response, 502, { error: 'unrecognized artifact origin' });
     const upstreamResponse = fetched.response;
@@ -271,7 +275,10 @@ export async function queueServer({ state: statePath, journal, token, provider, 
       return send(response, 502, { error: 'invalid upstream artifact' });
     }
     let bytes = 0;
-    response.writeHead(200, { ...baseHeaders, 'content-type': model.mediaType });
+    const reportSeed = slot === '0' && !tenantKeys && request.headers[videoSeedHeader] === '1'
+      && model.reportsSeed && observed.reportedSeed !== undefined;
+    response.writeHead(200, { ...baseHeaders, 'content-type': model.mediaType,
+      ...(reportSeed && { [videoSeedHeader]: String(observed.reportedSeed) }) });
     await pipeline(Readable.fromWeb(upstreamResponse.body), async function* (chunks) {
       for await (const chunk of chunks) {
         bytes += chunk.length;

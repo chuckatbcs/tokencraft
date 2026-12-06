@@ -9,12 +9,12 @@ use axum::Json;
 use serde::Deserialize;
 use utoipa::ToSchema;
 
-use super::access::{self, GatewayCaller, Permission, ScopeQuery};
+use super::access::{self, Access, GatewayCaller, Permission, ScopeQuery};
 use crate::middleware::api_caller::project_bearer;
 use super::adaptive::{self, AdvisorRoute, AdvisorSelection, AdvisorSource};
 use super::availability::{AvailabilityInput, RouteAvailability};
 use super::capabilities::{OperationInput, OperationKind};
-use super::catalog::Provider;
+use super::catalog::{ModelQuote, Provider};
 use super::catalog_refresh::CatalogStore;
 use super::data_handling::DataRequirements;
 use super::handlers::{idempotency_key, receipt, single_header};
@@ -222,6 +222,10 @@ impl MediaRequest {
             pinned_offer_id: None,
             selection,
             input: QuoteInput {
+                service_tier: Default::default(),
+                reasoning_effort: None,
+                reasoning_max_tokens: None,
+                coding_benchmark: None,
                 data_requirements: self.data_requirements,
                 operation: self.operation,
                 min_quality: self.min_quality,
@@ -290,7 +294,7 @@ async fn run(gateway: &MediaGateway, request: Request) -> ApiResult<Response> {
     let invalid = || ApiError::BadRequest("invalid media request body or upload size".into());
     let body = tokio::time::timeout(std::time::Duration::from_secs(30), to_bytes(body, limit))
         .await.map_err(|_| invalid())?.map_err(|_| invalid())?;
-    let (mut admission, dry_run, _edit_slot) = if let Some(slot) = edit_slot {
+    let (admission, dry_run, _edit_slot) = if let Some(slot) = edit_slot {
         let (admission, dry_run, slot) = image_edits::parse(body, parts.headers.clone(), slot).await?;
         (admission, dry_run, Some(slot))
     } else {
@@ -301,49 +305,11 @@ async fn run(gateway: &MediaGateway, request: Request) -> ApiResult<Response> {
         }
         (body.into_admission(path, &parts.headers)?, dry_run, None)
     };
-    let pool = &gateway.app.pool;
     if dry_run {
-        let catalog = gateway.catalog.current();
-        admission.validate_prompts()?;
-        let scope = access.for_client(admission.client_ref.as_deref())?;
-        admission.input.normalize()?;
-        let providers = gateway.providers.as_deref();
-        let mut quote = gateway.read_capacity.routing(pool, async |connection| {
-            super::operation_assets::verify_in(&mut *connection, scope, &access, admission.input.operation.as_mut()).await?;
-            let policies = Policies::load(&mut *connection, scope).await?;
-            if let QuoteSelection::Advised(selection) = &admission.selection {
-                selection.validate_policy(&policies)?;
-            }
-            let availability = RouteAvailability::load(&mut *connection, AvailabilityInput {
-                scope, catalog: &catalog, providers, quote: &admission.input, policies: &policies,
-            }).await?;
-            let quote = requests::media_quote(
-                &catalog, admission.input, scope, &policies, providers, &availability, editing,
-            )?;
-            let ranked = super::route_performance::for_comparison(
-                &mut *connection, scope, &catalog, providers, quote, access.can_read_requests,
-            ).await?;
-            match admission.selection {
-                QuoteSelection::Advised(selection) => adaptive::concrete_quote(connection, AdvisorRoute {
-                    scope, catalog: &catalog, providers, policies: &policies, availability: &availability,
-                }, ranked, selection.source).await,
-                QuoteSelection::ImageEdit { source, .. } => {
-                    let mut quote = ranked;
-                    source.bind_quote(&mut quote);
-                    Ok(quote)
-                }
-                _ => Ok(ranked),
-            }
-        }).await?;
-        quote.include_model_rating(pool, &catalog).await;
-        access::ReadRecheck { state: &gateway.app, headers: parts.headers }
-            .confirm_quote(scope, access.can_read_requests).await?;
-        gateway.quote_seals.seal(&mut quote, scope)?;
-        super::route_performance::apply_visibility(&access, &mut quote);
-        return Ok(Json(catalog.model_quote(quote)).into_response());
+        return Ok(Json(preview(gateway, &access, admission, parts.headers).await?).into_response());
     }
     let (mut accepted, replay) = requests::submit(
-        pool,
+        &gateway.app.pool,
         &gateway.catalog,
         gateway.webhooks.as_deref(),
         gateway.providers.as_deref(),
@@ -355,6 +321,53 @@ async fn run(gateway: &MediaGateway, request: Request) -> ApiResult<Response> {
     .await?;
     accepted.status_url = format!("/v1/model-requests/{}", accepted.id);
     Ok(receipt(accepted, replay)?.into_response())
+}
+
+pub(super) async fn preview(
+    gateway: &MediaGateway,
+    access: &Access,
+    mut admission: AdmissionInput,
+    headers: HeaderMap,
+) -> ApiResult<ModelQuote> {
+    let pool = &gateway.app.pool;
+    let catalog = gateway.catalog.current();
+    admission.validate_prompts()?;
+    let scope = access.for_client(admission.client_ref.as_deref())?;
+    admission.input.normalize()?;
+    let providers = gateway.providers.as_deref();
+    let mut quote = gateway.read_capacity.routing(pool, async |connection| {
+        super::operation_assets::verify_in(&mut *connection, scope, access, admission.input.operation.as_mut()).await?;
+        let policies = Policies::load_for(&mut *connection, scope, access).await?;
+        if let QuoteSelection::Advised(selection) = &admission.selection {
+            selection.validate_policy(&policies)?;
+        }
+        let availability = RouteAvailability::load(&mut *connection, AvailabilityInput {
+            scope, catalog: &catalog, providers, quote: &admission.input, policies: &policies,
+        }).await?;
+        let legacy_edit = matches!(admission.selection, QuoteSelection::ImageEdit { .. });
+        let quote = requests::media_quote(
+            &catalog, admission.input, scope, &policies, providers, &availability, legacy_edit,
+        )?;
+        let ranked = super::route_performance::for_comparison(
+            &mut *connection, scope, &catalog, providers, quote, access.can_read_requests,
+        ).await?;
+        match admission.selection {
+            QuoteSelection::Advised(selection) => adaptive::concrete_quote(connection, AdvisorRoute {
+                scope, catalog: &catalog, providers, policies: &policies, availability: &availability,
+            }, ranked, selection.source).await,
+            QuoteSelection::ImageEdit { source, .. } => {
+                let mut quote = ranked;
+                source.bind_quote(&mut quote);
+                Ok(quote)
+            }
+            _ => Ok(ranked),
+        }
+    }).await?;
+    quote.include_model_rating(pool, &catalog).await;
+    access::ReadRecheck { state: &gateway.app, headers }.confirm_quote(scope, access.can_read_requests).await?;
+    gateway.quote_seals.seal(&mut quote, scope)?;
+    super::route_performance::apply_visibility(access, &mut quote);
+    Ok(catalog.model_quote(quote))
 }
 
 #[cfg(test)]

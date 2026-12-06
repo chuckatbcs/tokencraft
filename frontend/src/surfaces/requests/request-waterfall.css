@@ -264,3 +264,20 @@
   .tc-debug-row { grid-template-columns: minmax(84px, 0.8fr) minmax(0, 1fr) 3.15rem; }
   .tc-debug-axis .tc-debug-track span:nth-child(2) { display: none; }
 }
+.tc-trace-lifecycle {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  border-bottom: 1px solid hsl(var(--border));
+  background: hsl(var(--border));
+}
+
+.tc-trace-lifecycle > div { background: hsl(var(--surface)); }
+.tc-trace-lifecycle[data-has-routing] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); }
+.tc-trace-baseline { background: hsl(var(--surface-2) / 0.35); }
+
+.tc-trace-baseline-table :is(th, td) {
+  border-bottom: 1px solid hsl(var(--border));
+  padding: 0.375rem 0.5rem;
+  vertical-align: top;
+}

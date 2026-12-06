@@ -66,7 +66,7 @@ pub(super) fn selectable(kind: ValueType) -> bool {
     kind.file()
         || matches!(
             kind,
-            ValueType::Text | ValueType::Boolean | ValueType::Metadata | ValueType::Archive
+            ValueType::Text | ValueType::Boolean | ValueType::Integer | ValueType::Metadata | ValueType::Archive
         )
 }
 
@@ -208,6 +208,7 @@ pub(super) fn action(
         return match node.resolve(slot, inputs, outputs)? {
             Some(Value::Text(text)) => Ok(Action::Save(Output::Text { text })),
             Some(Value::Boolean(value)) => Ok(Action::Save(Output::Boolean { value })),
+            Some(Value::Integer(value)) => Ok(Action::Save(Output::Integer { value })),
             _ => Err("Selected value is unavailable."),
         };
     }

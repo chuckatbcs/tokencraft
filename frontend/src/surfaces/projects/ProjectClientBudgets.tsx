@@ -1,18 +1,16 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Button, Card, Input } from "@/components/ui";
 import { errorMessage, gatewayRequest, type ProjectScope } from "@/lib/gateway";
-import { dollarText, maxMonthlyBudget, parseDollarCap } from "@/lib/routing-policy";
-import { formatNanoUsd, usd } from "@/surfaces/comparison/api";
+import { usd } from "@/surfaces/comparison/api";
+import { additionalClientPeriods, clientBudgetPeriods, type ClientBudgetLimits } from "./clientBudgetPeriods";
+import { MonthlyBudgetEditor } from "./MonthlyBudgetEditor";
 
-type BudgetSetting = {
+type BudgetSetting = ClientBudgetLimits & {
   client_ref: string;
   revision: number;
   limit_usd_nanos: number | null;
 };
 type BudgetPage = { budgets: BudgetSetting[]; next_after: string | null };
-type Budget = BudgetSetting & { reserved_usd_nanos: string; resets_at: string };
-
-const date = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" });
 const label = "block min-w-0 space-y-1 text-sm font-medium";
 const errorClass = "text-sm text-rose-600 dark:text-rose-300";
 const clientRefPattern = "[A-Za-z0-9][A-Za-z0-9_.:\\-]{0,63}";
@@ -59,8 +57,8 @@ export function ProjectClientBudgets({ scope }: { scope: ProjectScope }) {
   return (
     <Card className="space-y-4 p-4 sm:p-5">
       <div>
-        <h2 className="font-display text-xl font-semibold">Client monthly budgets</h2>
-        <p className="mt-1 text-sm text-muted">Cap monthly estimates for an exact client reference across this project’s keys.</p>
+        <h2 className="font-display text-xl font-semibold">Client budgets</h2>
+        <p className="mt-1 text-sm text-muted">Cap estimated spend for an exact client reference across this project’s keys.</p>
       </div>
       <form onSubmit={open} className="flex flex-wrap items-end gap-3">
         <label className={`${label} w-full max-w-xs`}>Client reference
@@ -77,7 +75,13 @@ export function ProjectClientBudgets({ scope }: { scope: ProjectScope }) {
             <li key={budget.client_ref} className="min-w-0">
               <Button type="button" size="sm" variant="outline" aria-pressed={client === budget.client_ref}
                 className="h-auto max-w-full flex-wrap whitespace-normal break-all" onClick={() => select(budget.client_ref)}>
-                {budget.client_ref} · {usd(budget.limit_usd_nanos)}
+                {budget.client_ref}
+                {budget.limit_usd_nanos !== null && <span>Monthly {usd(budget.limit_usd_nanos)}</span>}
+                {additionalClientPeriods.map((period) => {
+                  const { label, field } = clientBudgetPeriods[period];
+                  const cap = budget[field];
+                  return cap == null ? null : <span key={period}>{label} {usd(cap)}</span>;
+                })}
               </Button>
             </li>
           ))}
@@ -89,92 +93,8 @@ export function ProjectClientBudgets({ scope }: { scope: ProjectScope }) {
           {page?.next_after && <Button type="button" size="sm" variant="outline" onClick={() => paginate(page.next_after!)}>More budgets</Button>}
         </div>
       )}
-      {client && <BudgetEditor key={client} client={client} path={`${path}/${encodeURIComponent(client)}?${organization}`}
-        onSave={() => setReload((value) => value + 1)} />}
+      {client && <div className="border-t border-border pt-4"><MonthlyBudgetEditor key={client} title={client} target="client" path={`${path}/${encodeURIComponent(client)}?${organization}`}
+        onSave={() => setReload((value) => value + 1)} /></div>}
     </Card>
-  );
-}
-
-function BudgetEditor({ client, path, onSave }: { client: string; path: string; onSave: () => void }) {
-  const [budget, setBudget] = useState<Budget>();
-  const [draft, setDraft] = useState("");
-  const [issue, setIssue] = useState("");
-  const [saved, setSaved] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [reload, setReload] = useState(0);
-  const [lifetime, setLifetime] = useState<AbortController>();
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setLifetime(controller);
-    gatewayRequest<Budget>(path, { signal: controller.signal }).then((result) => {
-      setBudget(result);
-      setDraft(dollarText(result.limit_usd_nanos));
-    }).catch((error) => {
-      if (!controller.signal.aborted) setIssue(errorMessage(error));
-    });
-    return () => controller.abort();
-  }, [path, reload]);
-
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!budget || busy || !lifetime) return;
-    const limit = parseDollarCap(draft, maxMonthlyBudget);
-    setSaved(false);
-    if (limit === undefined) {
-      setIssue("Enter a budget from $0 to $1,000,000 with up to nine decimal places.");
-      return;
-    }
-    setIssue("");
-    setBusy(true);
-    try {
-      const result = await gatewayRequest<Budget>(path, {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ expected_revision: budget.revision, limit_usd_nanos: limit }),
-        signal: lifetime.signal,
-      });
-      if (lifetime.signal.aborted) return;
-      setBudget(result);
-      setDraft(dollarText(result.limit_usd_nanos));
-      setSaved(true);
-      onSave();
-    } catch (error) {
-      if (!lifetime.signal.aborted) setIssue(errorMessage(error));
-    } finally {
-      if (!lifetime.signal.aborted) setBusy(false);
-    }
-  }
-
-  function refresh() {
-    setIssue("");
-    setSaved(false);
-    setBudget(undefined);
-    setReload((value) => value + 1);
-  }
-
-  return (
-    <div className="space-y-3 border-t border-border pt-4">
-      <h3 className="break-all text-sm font-semibold">{client}</h3>
-      {!budget && !issue && <p role="status" className="text-sm text-muted">Loading budget…</p>}
-      {budget && <>
-        <p className="text-sm text-muted">
-          {formatNanoUsd(budget.reserved_usd_nanos)} reserved{budget.limit_usd_nanos !== null && ` of ${usd(budget.limit_usd_nanos)}`}
-          {" · Resets "}{date.format(new Date(budget.resets_at))} UTC
-        </p>
-        <form onSubmit={save} className="flex flex-wrap items-end gap-3">
-          <label className={`${label} w-full max-w-xs`}>Monthly budget (USD)
-            <Input inputMode="decimal" maxLength={17} value={draft} placeholder="Unlimited" disabled={busy}
-              onChange={(event) => { setDraft(event.target.value); setSaved(false); }} />
-          </label>
-          <Button type="submit" disabled={busy}>{busy ? "Saving…" : "Save client budget"}</Button>
-        </form>
-        <p className="text-xs text-muted">A blank amount clears the limit. Zero blocks positive estimates.</p>
-      </>}
-      {issue && <div className="flex flex-wrap items-center gap-3">
-        <p role="alert" className={errorClass}>{issue}</p>
-        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={refresh}>Reload budget</Button>
-      </div>}
-      {saved && <p role="status" className="text-sm text-muted">Client budget saved.</p>}
-    </div>
   );
 }

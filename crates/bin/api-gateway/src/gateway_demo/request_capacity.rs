@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use super::{catalog::Provider, routing_policy::Policies};
 use crate::error::{ApiError, ApiResult};
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct ActiveRequestLimits {
     #[serde(skip_serializing_if = "Option::is_none")]

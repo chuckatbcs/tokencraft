@@ -3,11 +3,31 @@ import { Badge, Button, Card, Checkbox } from "@/components/ui";
 import { errorMessage, gatewayRequest, type Provider } from "@/lib/gateway";
 import { providerChoices, providerLabel } from "@/surfaces/comparison/api";
 import { providerOnboarding } from "@/surfaces/projects/providers/provider-onboarding";
+import type { Project } from "@/surfaces/projects/api";
+import { OfferDispatchHolds } from "./OfferDispatchHolds";
+import { ProviderImpact } from "./ProviderImpact";
 
 type Selection = { pause_all: boolean; paused_providers: Provider[] };
 type DispatchState = Selection & { revision: number };
 
-export function DispatchControls({ accountId }: { accountId: string }) {
+export function DispatchControls({ accountId, projects }: { accountId: string; projects: Project[] }) {
+  const [view, setView] = useState<"providers" | "offers" | "impact">("providers");
+  return <div className="space-y-4">
+    <div className="flex flex-wrap gap-2" aria-label="Dispatch policy views">
+      <Button type="button" size="sm" aria-pressed={view === "providers"} variant={view === "providers" ? "primary" : "outline"}
+        onClick={() => setView("providers")}>Provider pauses</Button>
+      <Button type="button" size="sm" aria-pressed={view === "offers"} variant={view === "offers" ? "primary" : "outline"}
+        onClick={() => setView("offers")}>Offer holds</Button>
+      <Button type="button" size="sm" aria-pressed={view === "impact"} variant={view === "impact" ? "primary" : "outline"}
+        onClick={() => setView("impact")}>Provider impact</Button>
+    </div>
+    {view === "providers" ? <ProviderDispatchControls accountId={accountId} />
+      : view === "offers" ? <OfferDispatchHolds accountId={accountId} projects={projects} />
+        : <ProviderImpact accountId={accountId} projects={projects} />}
+  </div>;
+}
+
+function ProviderDispatchControls({ accountId }: { accountId: string }) {
   const path = `/v1/operations/dispatch?${new URLSearchParams({ account_id: accountId })}`;
   const [saved, setSaved] = useState<DispatchState>();
   const [draft, setDraft] = useState<Selection>();

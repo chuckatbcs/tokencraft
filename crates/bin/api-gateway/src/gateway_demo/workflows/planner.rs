@@ -8,7 +8,7 @@ use super::super::capabilities::{Feature, InputKind, InputMetadata, OperationCap
 use super::super::chat_input;
 use super::super::catalog::{public_model_id, Adapter, Catalog, Offer, Pricing};
 use super::super::providers::ProviderRuntime;
-use super::super::quote::{QuoteInput, Workload};
+use super::super::quote::{QuoteInput, QuoteTarget, Workload};
 use super::super::routing_policy::Policies;
 use super::graph::{Binding, Graph, InputField, Kind, Node, Setting, Value, ValueType};
 
@@ -27,6 +27,10 @@ pub(super) fn primitives() -> Vec<Primitive> {
         (Kind::Video, "Generate video"),
         (Kind::SpeechSynthesis, "Synthesize speech"),
         (Kind::Transcription, "Transcribe audio"),
+        (Kind::WebSearch, "Web search"),
+        (Kind::WebFetch, "Web fetch"),
+        (Kind::Decision, "Decision"),
+        (Kind::Rerank, "Rerank"),
     ]
     .into_iter()
     .map(|(kind, label)| Primitive {
@@ -48,6 +52,14 @@ pub(super) struct Model {
     pub resolutions: BTreeSet<String>,
     pub accepts_first_frame: bool,
     pub asset_inputs: BTreeSet<Vec<InputKind>>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub search_offer_ids: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub fetch_offer_ids: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub decision_offer_ids: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub rerank_offer_ids: BTreeSet<String>,
     #[serde(skip)]
     accepts_speech_wav: bool,
 }
@@ -56,9 +68,12 @@ pub(super) fn available_offers<'a>(
     catalog: &'a Catalog,
     scope: Option<(&'a Policies, RequestScope<'a>)>,
 ) -> impl Iterator<Item = &'a Offer> {
-    catalog.offers.iter().filter(move |offer| match scope {
-        Some((policies, scope)) => policies.allows_offer(catalog, offer, scope),
-        None => catalog.visible_to(offer, None),
+    let now = chrono::Utc::now();
+    catalog.offers.iter().filter(move |offer| {
+        catalog.inside_cell(offer) && !catalog.model_retired(&offer.model, now) && match scope {
+            Some((policies, scope)) => policies.allows_offer(catalog, offer, scope),
+            None => catalog.visible_to(offer, None),
+        }
     })
 }
 
@@ -71,6 +86,12 @@ pub(super) fn offer_kind(offer: &Offer) -> Option<Kind> {
             Some(Kind::SpeechSynthesis),
         (Pricing::Inference { operation: OperationKind::Transcription, .. }, Adapter::ConnectorQueue) =>
             Some(Kind::Transcription),
+        (Pricing::Inference { operation: OperationKind::WebSearch, .. }, Adapter::ConnectorQueue) =>
+            Some(Kind::WebSearch),
+        (Pricing::Inference { operation: OperationKind::WebFetch, .. }, Adapter::ConnectorQueue) =>
+            Some(Kind::WebFetch),
+        (Pricing::Inference { operation: OperationKind::Rerank, .. }, Adapter::ConnectorQueue) =>
+            Some(Kind::Rerank),
         _ => None,
     }
 }
@@ -143,7 +164,7 @@ pub(super) fn transcription_accepts_speech_wav(offer: &Offer) -> bool {
 }
 
 fn asset_choices(offer: &Offer, kind: Kind, runtime: Option<&ProviderRuntime>) -> Vec<Vec<InputKind>> {
-    if matches!(kind, Kind::SpeechSynthesis | Kind::Transcription) {
+    if matches!(kind, Kind::SpeechSynthesis | Kind::Transcription | Kind::Rerank) || kind.is_web_retrieval() {
         let roles = if kind == Kind::Transcription { vec![InputKind::ReferenceAudio] } else { Vec::new() };
         return if runtime.is_some_and(|value| value.queue_offer_binding(offer).is_some())
             && media_roles_supported(offer, &roles)
@@ -185,8 +206,16 @@ pub(super) fn models(
     scope: Option<(&Policies, RequestScope<'_>)>,
 ) -> Vec<Model> {
     let mut entries = BTreeMap::new();
-    for offer in available_offers(catalog, scope) {
-        let Some(kind) = offer_kind(offer) else { continue };
+    let offers = available_offers(catalog, scope).flat_map(|offer| {
+        let decision = super::decision::eligible_offer(offer) && runtime.is_some_and(|runtime| runtime.chat_offer(offer).is_some());
+        [offer_kind(offer), decision.then_some(Kind::Decision)].into_iter().flatten().map(move |kind| (offer, kind))
+    });
+    for (offer, kind) in offers {
+        if kind.retained_typed_output() && scope.is_some_and(|(policies, _)| {
+            policies.data_requirements_in_cell(catalog, None).mismatch(offer.data_handling.as_ref()).is_some()
+        }) {
+            continue;
+        }
         let choices = asset_choices(offer, kind, runtime);
         if choices.is_empty() {
             continue;
@@ -202,6 +231,10 @@ pub(super) fn models(
                 resolutions: BTreeSet::new(),
                 accepts_first_frame: false,
                 asset_inputs: BTreeSet::new(),
+                search_offer_ids: BTreeSet::new(),
+                fetch_offer_ids: BTreeSet::new(),
+                decision_offer_ids: BTreeSet::new(),
+                rerank_offer_ids: BTreeSet::new(),
                 accepts_speech_wav: false,
             }, true)
         });
@@ -209,6 +242,13 @@ pub(super) fn models(
         entry.asset_inputs.extend(choices);
         entry.accepts_speech_wav |= transcription_accepts_speech_wav(offer);
         entry.providers.insert(offer.provider.as_str().to_owned());
+        match kind {
+            Kind::WebSearch => { entry.search_offer_ids.insert(offer.id.clone()); }
+            Kind::WebFetch => { entry.fetch_offer_ids.insert(offer.id.clone()); }
+            Kind::Decision => { entry.decision_offer_ids.insert(offer.id.clone()); }
+            Kind::Rerank => { entry.rerank_offer_ids.insert(offer.id.clone()); }
+            _ => {}
+        }
         match &offer.pricing {
             Pricing::Image { aspect_ratios, .. } => {
                 entry.aspect_ratios.extend(aspect_ratios.iter().cloned())
@@ -321,7 +361,7 @@ pub(super) fn validate_models(
 ) -> Result<(), String> {
     let models = models(catalog, runtime, Some((policies, scope)));
     for node in &graph.nodes {
-        if node.kind == Kind::Tool || node.kind.is_logic() {
+        if matches!(node.kind, Kind::Tool | Kind::DateTime) || node.kind.is_logic() {
             continue;
         }
         let model = models
@@ -337,6 +377,26 @@ pub(super) fn validate_models(
         let roles = asset_roles(node);
         if !model.asset_inputs.contains(&roles) {
             return Err(format!("{} needs a model configured for its connected media inputs.", node.title));
+        }
+        if node.kind.retained_typed_output() {
+            let (options, terms) = match node.kind {
+                Kind::WebFetch => (&model.fetch_offer_ids, Some(super::web_fetch::terms(node.model.clone(), node.max_usd_nanos))),
+                Kind::Decision => (&model.decision_offer_ids, Some(super::decision::preview(node)?)),
+                Kind::Rerank => (&model.rerank_offer_ids, super::rerank::counts(node)
+                    .map(|(count, top_n)| super::rerank::terms(node.model.clone(), count, top_n, node.max_usd_nanos))),
+                _ => (&model.search_offer_ids, super::web_search::result_limit(node)
+                    .map(|count| super::web_search::terms(node.model.clone(), count, node.max_usd_nanos))),
+            };
+            let target = node.pinned_offer_id.as_deref().filter(|id| options.contains(*id));
+            let available = target.zip(terms).is_some_and(|(offer, terms)| {
+                catalog.scoped_quote(
+                    terms,
+                    scope, policies, &RouteAvailability::default(), QuoteTarget::Offer(offer),
+                ).is_ok_and(|quote| quote.selected_offer_id.as_deref() == Some(offer))
+            });
+            if !available {
+                return Err(format!("{} needs an eligible reviewed {} offer within its spending cap.", node.title, label(node.kind)));
+            }
         }
         if node.kind == Kind::Transcription && !model.accepts_speech_wav
             && matches!(node.settings.get("reference_audio"), Some(Binding::Step { step })
@@ -405,6 +465,10 @@ fn supports_workflow_output(
         preview_workloads(&offer.pricing, fixed_text("aspect_ratio"), duration, fixed_text("resolution"))
             .into_iter().any(|workload| {
                 let input = QuoteInput {
+                    service_tier: Default::default(),
+                    reasoning_effort: None,
+                    reasoning_max_tokens: None,
+                    coding_benchmark: None,
                     model: node.model.clone(), workload, provider: None, preferred_providers: None,
                     fallback_offer_ids: Vec::new(), offer_thresholds: None,
                     max_total_usd_nanos: Some(node.max_usd_nanos), min_quality: None,
@@ -444,7 +508,8 @@ pub(super) fn plan(input: PlanInput, models: &[Model]) -> Graph {
             (1..=8).contains(&steps.len())
                 && steps
                     .iter()
-                    .all(|step| !step.kind.is_logic() && !step.title.trim().is_empty() && step.title.len() <= 80)
+                    .all(|step| !step.kind.is_logic() && step.kind != Kind::DateTime && !step.kind.retained_typed_output()
+                        && !step.title.trim().is_empty() && step.title.len() <= 80)
         })
         .unwrap_or_else(|| local_steps(&input.intent));
     let mut nodes: Vec<Node> = Vec::new();
@@ -529,10 +594,11 @@ pub(super) fn plan(input: PlanInput, models: &[Model]) -> Graph {
             kind: step.kind,
             model: selected.map(|model| model.id.clone()).unwrap_or_default(),
             max_usd_nanos: match step.kind {
-                Kind::Text | Kind::SpeechSynthesis | Kind::Transcription => 50_000_000,
+                Kind::Text | Kind::SpeechSynthesis | Kind::Transcription | Kind::WebSearch | Kind::WebFetch
+                    | Kind::Decision | Kind::Rerank => 50_000_000,
                 Kind::Image => 250_000_000,
                 Kind::Video => 1_000_000_000,
-                Kind::Tool | Kind::Condition | Kind::Select => 0,
+                Kind::Tool | Kind::Condition | Kind::Select | Kind::Approval | Kind::DateTime => 0,
             },
             settings,
             output: None,
@@ -540,6 +606,8 @@ pub(super) fn plan(input: PlanInput, models: &[Model]) -> Graph {
             when: None,
             condition: None,
             select_type: None,
+            pinned_offer_id: None,
+            decision_answer: None,
         });
     }
     let title = if nodes.len() == 1 {
@@ -572,9 +640,15 @@ fn label(kind: Kind) -> &'static str {
         Kind::Video => "video",
         Kind::SpeechSynthesis => "speech_synthesis",
         Kind::Transcription => "transcription",
+        Kind::WebSearch => "web search",
+        Kind::WebFetch => "web fetch",
+        Kind::Decision => "decision",
+        Kind::Rerank => "rerank",
         Kind::Tool => "tool",
         Kind::Condition => "condition",
+        Kind::Approval => "human approval",
         Kind::Select => "select",
+        Kind::DateTime => "date and time",
     }
 }
 

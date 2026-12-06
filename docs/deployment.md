@@ -8,7 +8,8 @@ Start a PostgreSQL server and the connector services for the offers you intend t
 | `FOUNDATION_ENV`, `API_GATEWAY_PORT` | Use `development` and `4000` for a manual local run |
 | `APP_BASE_URL`, `COOKIE_DOMAIN`, `COOKIE_SECURE` | For local Vite, use `http://localhost:3000`, `localhost`, and `false` |
 | `SESSION_SECRET`, `TOKENCRAFT_DEMO_PAYLOAD_KEY` | Independently generated secrets. For local use run `openssl rand -hex 32` for each. Reuse the payload key for the same database. |
-| `TOKENCRAFT_CORE_CATALOG` | Path to version 1 catalog JSON |
+| `TOKENCRAFT_CORE_CATALOG` | Path to version 1 catalog JSON. Supports [model release aliases](provider-connectors.md#promote-a-model-release-alias) and an optional [cell processing boundary](#restrict-provider-processing-to-a-cell). |
+| `TOKENCRAFT_WORKLOAD_TRUST` | Optional API-side path to the public JWKS and exact OIDC workload bindings. [Workload identity](api-contracts.md#exchange-an-oidc-workload-assertion). |
 | `TOKENCRAFT_CONNECTORS` | Path to queue connector bindings if the catalog contains queue offers |
 | `TOKENCRAFT_LOCAL_CHAT_BINDINGS` | Path to chat bindings if the catalog contains compatible chat offers |
 | `TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS` | Set to `true` to disable BYOK and the Workflows API and console. Restart each API replica to apply the setting. Defaults to enabled features in local gateway runs. |
@@ -16,6 +17,14 @@ Start a PostgreSQL server and the connector services for the offers you intend t
 | `TOKENCRAFT_DEMO_ARTIFACT_DIR` | Persistent local artifact directory for a single-host media setup |
 
 The queue protocol accepts a loopback HTTP origin for local development or a configured HTTPS origin. A local chat endpoint uses loopback HTTP and the path `/v1/chat/completions`. Run an OpenRouter plugin on the same host as its gateway worker or configure a supported private compute binding.
+
+### Restrict provider processing to a cell
+
+Add `"cell_processing_regions": ["eu-west"]` at the root of the cell's version 1 catalog. Use one to sixteen distinct catalog region IDs. An offer qualifies only when its exact binding declares processing regions entirely inside that list. Review every compute target and downstream hop, including vendor aggregators. An absent declaration or one that includes a region outside the cell makes the offer ineligible.
+
+For a regional rollout, pause admissions and stop older gateways and workers. Install the same reviewed boundary on every API and worker in the cell before resuming. Check the catalog with `api-gateway catalog check-bindings`. A boundary change creates a new catalog revision. Rebase any attached rate feed and use a separate release channel for independently operated catalogs. Withdrawing region evidence can stop new sends from queued work. Previously accepted provider jobs retain their status and result reconciliation. External workflow tools are unavailable for new submissions in regional cells because their bindings do not declare processing locations.
+
+Use a dedicated ingress and protected network to direct traffic to the regional cell. Configure TLS termination, PostgreSQL, object storage, backups, and the vendor network in the jurisdiction you require. The catalog boundary limits provider routes using reviewed declarations. Regional residency for the full deployment depends on those infrastructure choices. [Provider data handling API](api-schema.md#provider-data-handling)
 
 With those settings, apply migrations before compiling the gateway. SQLx checks queries against that schema.
 
@@ -36,6 +45,32 @@ Use the target build's migration CLI. Apply additive migrations during a rolling
 
 A gateway needs a writable PostgreSQL primary and a compatible schema. If either check fails after startup, workers pause new background work while work already started can finish under its existing lease. Operational API requests return `503` with `Retry-After: 5` until the checks pass again. Retry submissions with the same body and idempotency key. Health, readiness, and contract endpoints remain reachable for diagnosis.
 
+Migration 0179 adds optional conversation grouping and three partial indexes on `gateway_requests`. The transactional `ALTER TABLE` takes an exclusive lock that lasts until the index builds and migration commit complete. Rehearse on a production-sized copy to measure the lock hold and available disk space. On a busy deployment, pause admissions at ingress, drain active requests and workers, and schedule the migration during a maintenance window. Verify schema status and a scoped Sessions read before restoring traffic. Prior-schema binaries remain compatible and omit grouping on new receipts they admit during rollout.
+
+Migration 0180 adds encrypted request labels and a trigger tied to existing content erasure. Apply the migration and refresh runtime grants before sending labeled requests. The API uses the existing payload key and a one-hour read deadline, and updated workers remove expired encrypted rows. Schema-179 binaries can continue processing older request shapes during rollout. Use schema-180 or newer API replicas to admit and read labels.
+
+Before submitting chat batch rows with private metadata, finish upgrading every API replica that can accept or resume chat batches. An earlier replica records those rows as failed, and replay preserves any outcome already recorded for the original batch.
+
+Migration 0181 adds short-lived encrypted Responses context. Apply the migration, refresh runtime grants, and upgrade all API and provider workers before submitting `store: true` or `previous_response_id`. Older replicas continue to serve stateless requests. A worker needs the new continuation payload decoder and pre-send retention check before it can accept queued continuations. Disable stateful submissions and drain continuations before rolling back those workers.
+
+Migration 0183 adds an immutable purpose to project management keys. Apply it before starting the updated API replicas and refresh runtime grants as usual. Existing inference management keys keep their original credential hashes and permissions. Issue preset-purpose keys after all API replicas behind the management origin support the new purpose. Those bearers use a separate verification domain, and a rolled-back replica rejects their authentication. Administrators can still revoke them through the existing browser route.
+
+Migration 0182 adds nullable input token breakdowns to existing image usage observations. Apply it before rolling out the API and workers. Schema-181 builds can continue processing jobs against the migrated database. Workers that know the new protocol request measured usage when fetching the final PNG. The existing usage table grants cover the added columns. The migration adds no index or backfill.
+
+Migration 0185 adds a bounded table of active and elapsed offer-level dispatch holds. Apply the migration and refresh runtime grants before deploying the API and workers. Finish upgrading every dispatch worker before adding a hold. Clear active holds before rolling back to a build that only enforces provider-wide pauses. [Use exact offer holds](api-schema.md#hold-an-exact-provider-offer)
+
+A rolling upgrade from schema 182 applies 0183, 0184, and 0185 in order, with the corresponding gateway rollout between migrations. Use a coordinated stop and restart when applying the three together. Schema 185 accepts schema-184 binaries during the last rollout step.
+
+Migration 0194 requires a coordinated cutover so every subscription creation API can validate the original sampling intent during replay. Pause ingress, drain and stop the old API and worker processes, then apply the migration, refresh runtime grants, and verify readiness on the updated fleet before restoring traffic. Existing trace subscriptions receive the 100% default. The database chooses whether to enqueue traces inside each terminal request write, including any earlier in-flight statements that execute after migration commit. Before restoring a pre-0194 database or removing the sampling trigger, revoke sampled subscriptions and reconcile pending deliveries with the operators. Restoring earlier schema and data can lose the sampling boundary. [Trace sampling](request-diagnostics.md#send-traces-to-a-collector)
+
+Migration 0195 requires a coordinated cutover because older API and worker processes enforce outbound chat content policy only at the project layer. Drain and stop those processes before applying the migration. Verify readiness on schema-195 or newer processes before saving organization rules or custom redaction actions. Existing block rules continue to use the same rule IDs and serialized forms. [Outbound chat policy](api-schema.md#protect-outbound-chat-text)
+
+Migration 0198 requires a coordinated cutover so all deployed gateways enforce the organization's maximum key lifetime. Verify readiness on the updated fleet before enabling a limit. Existing keys keep their stored expiry, and the policy is disabled until an administrator sets a maximum. [Organization key lifetime](api-schema.md#configure-the-organization-maximum-api-key-lifetime)
+
+Migration 0199 requires a coordinated cutover so all processes use the same storage lock and separate quotas for temporary and retained inputs. Drain and stop older API and worker processes, apply the migration, refresh the runtime grants, and verify readiness on the updated fleet before resuming uploads. Existing assets remain temporary and keep their deadlines. [Private input assets](api-schema.md#quote-with-a-private-input-asset)
+
+Migration 0203 requires a coordinated cutover because earlier API builds do not enforce credential network restrictions. Apply the migration and refresh runtime grants after draining the old fleet. Verify each API replica's source detection before administrators enable a network allowlist. Existing organizations start with the network policy disabled. [Organization key network policy](api-schema.md#restrict-api-credentials-by-network)
+
 ### Check the database before rollout
 
 Run `admin-cli schema-status` from the target build using the gateway runtime role and the deployment's verified database connection. It reads the migration ledger and reports the binary schema, the database schema when present, and any pending versions. It exits successfully for compatible states. Recheck after applying migrations and runtime grants.
@@ -51,6 +86,20 @@ Run `admin-cli schema-status` from the target build using the gateway runtime ro
 | `unmanaged` | The public schema has objects without a TokenCraft ledger. Verify the database connection before proceeding. |
 
 ### Cut over without schema overlap
+
+Migration 0155 introduces service principal estimate budgets and requires this cutover. Older gateways can admit requests without checking an enabled principal cap. Pause new admissions and stop all older API processes before applying this migration. Resume admissions only when every writer is on a build that enforces the cap. A rollback to an earlier build requires the prior database recovery point and reconciliation of writes accepted after that backup.
+
+Migration 0160 also requires a coordinated cutover. Older workers omit the effort from queued reasoning requests. Stop every older API and worker before migrating and publish reasoning declarations after the new fleet is ready. Roll back against the prior recovery point and reconcile any requests accepted after that backup before resuming admissions.
+
+Migration 0169 extends client caps to daily, weekly, and lifetime windows. Pause admissions and stop all older API and worker processes before applying the migration. Resume only after every writer enforces all configured windows. Restore the prior recovery point and reconcile intervening writes before resuming admissions on an earlier release.
+
+Migration 0172 adds exact inference credential budgets. Pause admissions and stop older API and worker processes before migration. Resume only after every writer enforces those budgets. Restore the pre-migration recovery point and reconcile intervening writes before resuming on an earlier release.
+
+Migration 0175 adds synthetic webhook and OTLP verification. Stop all older API and delivery workers before migration. An older worker can select a queued test and then fail its subject check without advancing the queue. Resume with every delivery worker on schema 175 or newer. Roll back using the prior database recovery point and reconcile activity after that backup before restarting the older fleet.
+
+Migration 0177 adds input asset retirement and an inventory index. Pause new admissions and stop every older API and worker before migration. Resume after every admission writer uses schema 177 or newer and checks asset retirement before committing a new receipt. Prepare a recovery point before migration and reconcile writes after that point before restarting an older release.
+
+Migration 0178 permits precision and unit-price settings on saved chat preset revisions. Upgrade workers before enabling new capped requests on API replicas. A schema-177 worker rejects the constrained payload before sending it upstream. A schema-177 API rejects a preset's unknown price rules when resolving its revision. Keep all admission and dispatch processes on 178 or newer while issuing the new controls.
 
 1. Pause submissions at ingress and use [cell admission control](#pause-new-admissions-in-a-cell) while the old API still serves status and results. Drain active work and deliveries, then stop the API and workers before taking a backup.
 2. Retain the old image and deployment configuration. Back up PostgreSQL and record the corresponding recovery points for artifact storage, connector state, and retained keys. Verify that the backup can be restored to a separate database.
@@ -544,6 +593,10 @@ With the revision set, both modes check a fresh, non-storable readiness response
 
 To deliver signed customer webhooks, set `TOKENCRAFT_DEMO_WEBHOOK_CONFIG` to an operator-maintained JSON registry such as `{"destinations":{"customer_updates":"https://events.example.com/tokencraft"}}`. Give the API and workers the same independent 32-byte hex `TOKENCRAFT_DEMO_WEBHOOK_KEY`. Hosts use the standard public certificate roots by default. Set `TOKENCRAFT_WEBHOOK_CA_FILE` to an operator-managed PEM bundle to use a private trust store for all webhook destinations. Tenants select a registry entry by ID. Register reviewed HTTPS destinations and set egress policy for the hosts you allow. TLS verifies the destination hostname and the client rejects redirects.
 
+Add a `trace_destinations` map such as `{"trace_destinations":{"collector":"https://telemetry.example.com/v1/traces"}}` for OTLP/HTTP JSON. Destination IDs are unique across both maps. Use a collector or relay that accepts signed JSON requests over HTTPS and can verify the subscription signing secret. Apply migration 152 and roll every API and worker to the supporting build before adding `trace_destinations` or activating trace subscriptions. Review the replacement delivery index builds for write-lock impact. Before rolling back to an event-only build, revoke trace subscriptions, let outstanding attempts settle, and remove `trace_destinations` from the registry. [Trace subscriptions](request-diagnostics.md#send-traces-to-a-collector)
+
+Migration 0201 adds signed catalog release subscriptions. Stop older API and delivery workers before applying it. An older claim query can select the new format without resolving its subject. Restart the fleet with migration 0201 or later and the same reviewed catalog publication and webhook registry on API and workers. A worker with a different publication can still send synthetic destination tests and close expired or revoked deliveries. Use the coordinated database rollback procedure and its recovery point if an older build is required. [Catalog release API and subscriptions](api-schema.md#send-catalog-release-webhooks)
+
 A worker can send only when its registry contains the subscription's saved destination ID and URL. During a registry rollout, a matching worker can pick up queued deliveries within their original retry window. A worker with a different registry can still close expired or revoked deliveries. Roll out this worker behavior across the cell before changing registry entries, then keep the original destinations available until their pending deliveries drain.
 
 When the queue head is unavailable, the worker checks a bounded set of due deliveries. If that probe fills, it searches all active subscriptions so a large paused backlog cannot hide independent deliveries.
@@ -555,6 +608,12 @@ An acknowledgement can still settle the current attempt after its lease expires.
 To retry a failed delivery with a recoverable receipt, send `POST /v1/projects/{project}/webhook-deliveries/{delivery}/redrives` with the account scope, a fresh `Idempotency-Key`, and `expected_version` set to the delivery’s current `redrive_version`. The same administrator can repeat that key and version to confirm the latest retry after a lost response. Only a new retry advances the version, and each retry delivers the original event.
 
 For retryable responses, the worker honors `Retry-After` in seconds or as an HTTP date, up to 60 seconds. It waits at least the normal backoff and retains the scheduled retry in PostgreSQL. HTTP `429` and `503` also pause new claims for the saved receiver URL across workers. The shared pause uses the positive `Retry-After` delay when supplied and lasts two seconds otherwise. Destination aliases sharing the exact URL observe the same pause. Workers skip the URL while a cooldown write is in progress. Work already leased can finish, and other URLs can keep receiving events. [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after)
+
+### Enable inference app authorization
+
+Apply migration `0171` and reapply runtime grants. Set `TOKENCRAFT_INFERENCE_OAUTH_ORIGIN` on the scoped API processes that serve this feature. Use the public HTTPS API origin without a trailing slash, for example `https://api.example.com`. Development can use an exact loopback HTTP origin. Expose `/inference/oauth/authorize` and `/v1/auth/inference/token` through that origin. The gateway sends signed-out browsers to the login page at `APP_BASE_URL`.
+
+Use the same issuer origin and session signing configuration across the API replicas serving consent and exchange. Preserve POST bodies through the ingress and exclude them from proxy and application logging. Upgrade the console and API before linking users to app approval. When the origin setting is absent, older or disabled API processes continue to serve existing inference project keys. Revoking an app in Project Settings also revokes its issued keys. [Register an inference app](api-contracts.md#connect-an-inference-app-with-pkce)
 
 ### Separate migration and runtime roles
 
@@ -644,6 +703,12 @@ For a workflow tool, a `drain_only` binding remains eligible for admitted runs. 
 
 Provider preferences take the first configured value from the request, project, or organization. They apply to named models and to `model: "auto"`. Eligible offers are ranked by provider preference first and then by the configured ranking within that group. Send `preferred_providers: []` to rank by the lowest estimate. Automatic model selection also resolves minimum community quality and recent usage from the request, project, or organization. Hard budgets, provider allowlists, and data-handling requirements still apply.
 
+Set **Require declared exclusion from training** in the organization, project, or service-principal data policy. Any applicable requirement stays in effect. Set `data_requirements.require_no_training` explicitly to `false` to clear the requirement at that layer. An update from a client that omits the property keeps the active training requirement. An empty object still explicitly clears a service-principal guardrail. Workers recheck current policy before provider submission, and a fallback must satisfy the approved and current requirements. [Catalog declarations](provider-connectors.md#declare-upstream-training-use)
+
+Deploy the named-routing-guardrails gateway and worker version throughout the cell before saving the first named policy. The existing routing revision store holds definitions and assignments. Older binaries reject a revision containing the new managed field, including an unassigned definition. A rollback to an older binary requires explicitly unassigning and deleting all named guardrails before switching versions. Copy any required restrictions to direct principal guardrails first to keep them in effect. [Named routing guardrails](api-schema.md#assign-named-routing-guardrails)
+
+Upgrade all API and worker replicas before creating the first exact project credential assignment. Builds that only support principal assignments reject the stored key assignment field. Clear exact assignments before rolling back to those builds. Workers evaluate the credential ID saved on the admitted request. Historical requests without that ID continue under the applicable principal, project, and organization policies. [Credential guardrail assignment and rotation](api-schema.md#assign-named-routing-guardrails)
+
 Reliability and settled-cost ranking use up to 100 matching outcomes per offer from the previous seven days in the same project and client scope. They match the workload, accepted binding, upstream model, served offer, and saved output shape. Both strategies require 20 samples per eligible offer in the group. Settled-cost ranking uses completed UTC days and compares outcomes served on the originally quoted offer at the current estimate. It requires a settlement for each sample, comparable output shapes, and at least one completion in the group.
 
 On scoped media endpoints, set `model: "advise"` to choose a concrete model using the gateway's catalog, eligibility policy, and scoped ranking. The project or organization can also enable this path when callers omit the model. To submit an advised preview, use the model returned in `input.model` and its `quote_id`.
@@ -661,6 +726,8 @@ Client → HTTPS ingress → optional organization router → cell HAProxy → r
 ### Configure the private proxy
 
 The HTTPS ingress must replace incoming `X-Forwarded-For` with one client IP it verified, preserve the original Host and application headers, and stream responses without buffering. Configure any intermediate organization router to preserve that single verified address. Restrict the proxy listener to trusted ingress peers at the network boundary and restrict API listeners to the cell’s proxy peers. The proxy also checks the source allowlist. Use a private resolver that returns only API-role backends belonging to this cell. Keep every replica on the cell’s PostgreSQL database and shared artifact storage with matching session and payload keys.
+
+To use organization key network policies behind the cell proxy, set `TOKENCRAFT_KEY_TRUSTED_PROXY_IPS=10.20.1.10,10.20.1.11` on every API replica, substituting the exact socket peer addresses of the proxies that connect to it. The gateway accepts a single IP in `X-Forwarded-For` only from those peers. A missing address, duplicate header, or forwarding chain from a configured peer cannot satisfy an enabled policy. With no configured proxy peers, the gateway uses the immediate socket address. Verify the source shown in Credential inventory from an actual client network before enabling enforcement. [Organization key network policy](api-schema.md#restrict-api-credentials-by-network)
 
 | Setting | Example or meaning |
 | --- | --- |

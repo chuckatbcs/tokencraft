@@ -8,6 +8,7 @@ pub struct FallbackState {
     pub quote: serde_json::Value,
     pub client_ref: Option<String>,
     pub previously_used_bindings: Vec<String>,
+    pub previously_used_offers: Vec<String>,
     pub approved_fallback_targets: serde_json::Value,
 }
 
@@ -43,7 +44,11 @@ pub async fn lock_state(
              SELECT retry#>>'{decision,binding_digest}'
              FROM jsonb_array_elements(p.route_retries) AS retry
              WHERE retry->>'kind' = 'offer_fallback'
-         ) AS previously_used_bindings, p.approved_fallback_targets
+         ) AS previously_used_bindings, ARRAY(
+             SELECT retry#>>'{decision,offer_id}'
+             FROM jsonb_array_elements(p.route_retries) AS retry
+             WHERE retry->>'kind' = 'offer_fallback'
+         ) AS previously_used_offers, p.approved_fallback_targets
          FROM gateway_requests r JOIN gateway_provider_runs p ON p.request_id = r.id
          WHERE r.id = $1 AND p.lease_until = $2 AND p.lease_until > clock_timestamp()
            AND r.dispatched_at IS NOT NULL AND p.binding_digest = $3
@@ -67,6 +72,7 @@ pub struct NextOffer<'a> {
     pub provider: &'a str,
     pub binding_digest: &'a str,
     pub upstream_model: &'a str,
+    pub model: Option<&'a str>,
     pub estimated_usd_nanos: i64,
     pub credential: Option<&'a Effective>,
 }
@@ -92,6 +98,7 @@ pub async fn reschedule(
     let changed = sqlx::query(
         "WITH active AS (
             UPDATE gateway_requests r SET provider = $4, estimated_usd_nanos = $7,
+                model = coalesce($12::text, r.model),
                 dispatched_at = NULL, guarded_dispatch_at = NULL, connector_submit_started_at = NULL,
                 provider_submit_started_at = NULL, chat_submission_pending = false,
                 dispatch_after = clock_timestamp(),
@@ -109,6 +116,10 @@ pub async fn reschedule(
               AND NOT EXISTS (SELECT 1 FROM gateway_dispatch_controls control
                               WHERE control.account_id = r.account_id
                                 AND (control.pause_all OR $4 = ANY(control.paused_providers)))
+              AND NOT EXISTS (SELECT 1 FROM gateway_dispatch_offer_holds h
+                              WHERE h.account_id = r.account_id AND h.offer_id = $13
+                                AND (h.project_id IS NULL OR h.project_id = r.project_id)
+                                AND h.resume_at > clock_timestamp())
             RETURNING r.id
         )
         UPDATE gateway_provider_runs p SET binding_digest = $5, upstream_model = $6,
@@ -131,6 +142,8 @@ pub async fn reschedule(
     .bind(next.credential.map(|key| key.binding.as_str()))
     .bind(next.credential.map(|key| key.version))
     .bind(decision)
+    .bind(next.model)
+    .bind(next.offer_id)
     .execute(conn)
     .await?;
     Ok(changed.rows_affected() == 1)

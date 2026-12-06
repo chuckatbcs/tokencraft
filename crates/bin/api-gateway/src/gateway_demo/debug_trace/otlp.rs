@@ -6,11 +6,14 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use chrono::{DateTime, Utc};
+use db_queries::gateway_requests::RequestScope;
+use ids::GatewayRequestId;
 use serde_json::{json, Value};
 
 use super::{
     access::{GatewayCaller, ScopeQuery},
-    load_authorized, Snapshot, Timing, Tone,
+    load_authorized, load_scoped, Snapshot, Timing, Tone,
 };
 use crate::{
     error::{ApiError, ApiResult},
@@ -39,7 +42,7 @@ pub(in crate::gateway_demo) async fn download(
     let snapshot = load_authorized(&state, caller, scope, &raw, headers).await?;
     let id = &snapshot.evidence.request_id;
     let filename = format!("attachment; filename=\"tokencraft-{id}-otel.json\"");
-    let payload = encode(&snapshot)?;
+    let payload = encode(&snapshot, false)?;
     Ok((
         [
             (header::CONTENT_DISPOSITION, filename),
@@ -49,13 +52,35 @@ pub(in crate::gateway_demo) async fn download(
     ))
 }
 
+pub(in crate::gateway_demo) async fn broadcast_payload(
+    pool: &db::PgPool,
+    scope: RequestScope<'_>,
+    id: GatewayRequestId,
+    terminal_at: DateTime<Utc>,
+) -> ApiResult<String> {
+    let (mut snapshot, _) = load_scoped(pool, scope, id, false, false).await?;
+    if !matches!(snapshot.evidence.status, "succeeded" | "canceled" | "failed") {
+        return Err(ApiError::Conflict("trace broadcast requires a terminal request".into()));
+    }
+    snapshot.evidence.steps.retain(|step| {
+        step.started_at <= terminal_at && step.ended_at.is_none_or(|end| end <= terminal_at)
+            && step.id != "content-removal"
+    });
+    let payload = serde_json::to_string(&encode(&snapshot, true)?)
+        .map_err(|_| ApiError::Internal("could not encode outbound trace".into()))?;
+    if payload.len() > 1_048_576 {
+        return Err(ApiError::Conflict("outbound trace exceeds 1 MiB".into()));
+    }
+    Ok(payload)
+}
+
 fn valid_span_id(id: &str) -> bool {
     id.len() == 16
         && id.bytes().all(|byte| byte.is_ascii_hexdigit())
         && id.bytes().any(|byte| byte != b'0')
 }
 
-fn encode(snapshot: &Snapshot) -> ApiResult<Value> {
+fn encode(snapshot: &Snapshot, broadcast: bool) -> ApiResult<Value> {
     let evidence = &snapshot.evidence;
     let trace_id = snapshot
         .correlation
@@ -108,20 +133,25 @@ fn encode(snapshot: &Snapshot) -> ApiResult<Value> {
             .filter(|id| valid_span_id(id))?;
         Some(json!({"traceId": trace, "spanId": span}))
     });
+    let mut attributes = vec![
+        json!({"key": "tokencraft.request.id", "value": {"stringValue": evidence.request_id.as_str()}}),
+        json!({"key": "tokencraft.request.status", "value": {"stringValue": evidence.status}}),
+    ];
+    if !broadcast {
+        attributes.push(json!({"key": "tokencraft.evidence.revision", "value": {"stringValue": snapshot.revision}}));
+    }
+    attributes.push(json!({"key": "tokencraft.evidence.omitted_steps",
+        "value": {"intValue": (evidence.steps.len() - observed.len()).to_string()}}));
+    if !broadcast {
+        attributes.push(json!({"key": "tokencraft.evidence.omitted_webhook_attempts",
+            "value": {"intValue": evidence.delivery_attempts_omitted.to_string()}}));
+    }
     let mut spans = vec![json!({
         "traceId": trace_id, "spanId": root_id, "name": "TokenCraft request evidence", "kind": 1,
         "startTimeUnixNano": start.to_string(), "endTimeUnixNano": end.to_string(),
         "status": {"code": if evidence.status == "failed" { 2 } else { 0 }},
         "links": caller.into_iter().collect::<Vec<_>>(),
-        "attributes": [
-            {"key": "tokencraft.request.id", "value": {"stringValue": evidence.request_id.as_str()}},
-            {"key": "tokencraft.request.status", "value": {"stringValue": evidence.status}},
-            {"key": "tokencraft.evidence.revision", "value": {"stringValue": snapshot.revision}},
-            {"key": "tokencraft.evidence.omitted_steps",
-             "value": {"intValue": (evidence.steps.len() - observed.len()).to_string()}},
-            {"key": "tokencraft.evidence.omitted_webhook_attempts",
-             "value": {"intValue": evidence.delivery_attempts_omitted.to_string()}},
-        ],
+        "attributes": attributes,
     })];
 
     for (step, start, end) in observed {

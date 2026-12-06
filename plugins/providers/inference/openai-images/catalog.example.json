@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "openai_image_preview_example",
+      "model": "openai-image-preview",
+      "provider": "openai",
+      "adapter": "connector_queue",
+      "local_binding": "openai-images",
+      "upstream_model": "gpt-image-2-2026-04-21",
+      "pricing": { "kind": "image", "usd_nanos_per_image": 150000000, "aspect_ratios": ["1:1", "3:2", "2:3"] },
+      "capabilities": [
+        {
+          "kind": "text_to_image",
+          "features": ["image_previews"],
+          "output": { "formats": ["png"] },
+          "max_output_count": 1
+        }
+      ]
+    }
+  ]
+}

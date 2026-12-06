@@ -69,6 +69,10 @@ impl Generation {
         }
         self.model = public_model_id(&self.model).to_owned();
         let mut input = QuoteInput {
+            service_tier: Default::default(),
+            reasoning_effort: None,
+            reasoning_max_tokens: None,
+            coding_benchmark: None,
             data_requirements: None,
             operation: None,
             min_quality: None,
@@ -213,7 +217,8 @@ impl Gateway {
 
     pub fn models<'a>(&self, catalog: &'a Catalog) -> Models<'a> {
         let mut models = std::collections::BTreeMap::<&str, Vec<Capability<'a>>>::new();
-        for offer in catalog.offers.iter().filter(|offer| self.runnable_offer(offer)) {
+        let now = Utc::now();
+        for offer in catalog.offers.iter().filter(|offer| self.runnable_offer(offer) && !catalog.model_retired(&offer.model, now)) {
             let capability = match &offer.pricing {
                 Pricing::Image { aspect_ratios, .. } => Capability::Image { aspect_ratios },
                 Pricing::Video { durations_seconds, aspect_ratios, resolution, .. } => {
@@ -246,7 +251,7 @@ impl Gateway {
         let request = input.normalize()?;
         let catalog = self.catalog.current();
         let mut quote = self.read_capacity.routing(&self.state.pool, async |connection| {
-            let policies = Policies::load(&mut *connection, access.scope()).await?;
+            let policies = Policies::load_for(&mut *connection, access.scope(), &access).await?;
             let availability = super::super::availability::RouteAvailability::load(
               &mut *connection, super::super::availability::AvailabilityInput {
                 scope: access.scope(), catalog: &catalog, providers: self.providers.as_deref(),
@@ -392,7 +397,7 @@ impl Gateway {
 
     pub async fn usage(&self, grant: &Grant, input: usage::UsageQuery) -> ApiResult<usage::UsageReport> {
         let access = self.access(grant, Permission::ReadUsage).await?;
-        usage::report_for(&self.state.pool, &self.read_capacity, &access, input).await
+        usage::report_for(&self.state.pool, &self.read_capacity, &access, input, None).await
     }
 
     pub async fn access(&self, grant: &Grant, permission: Permission) -> ApiResult<Access> {

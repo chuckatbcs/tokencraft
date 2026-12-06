@@ -268,6 +268,9 @@ async fn admit(runtime: &Runtime, row: &db::Run, state: &State, node: &Node, bin
     if let Some(handle) = lookup(binding, &id).await? {
         return Ok(handle);
     }
+    if state.cell_processing_regions.is_some() || runtime.catalog.current().cell_processing_regions.is_some() {
+        return Err(ApiError::BadRequest("external workflow tools are unavailable in this processing-region cell".into()));
+    }
     let call = node.tool.as_ref().ok_or_else(runner::unavailable)?;
     let parameters = tool.resolve_parameters(call, &state.inputs)?;
     let inputs = stage(runtime, row, state, node, tool, binding, &id).await?;

@@ -18,8 +18,9 @@ export const keyScopes = {
   "exports:read": "Export project data",
 };
 export type KeyScope = keyof typeof keyScopes;
+export type InitialCredentialBudget = { limit_usd_nanos: number; period: "daily" | "weekly" | "monthly" | "lifetime" };
 type Principal = { id: string; name: string; scopes: KeyScope[]; client_ref: string | null; revoked_at: string | null };
-type KeyMetadata = { id: string; principal_id: string; key_prefix: string; expires_at: string; revoked_at: string | null };
+type KeyMetadata = { id: string; principal_id: string; key_prefix: string; expires_at: string; revoked_at: string | null; workload_binding?: string; lifetime_policy_blocked?: boolean };
 export type Credentials = { attached_principal_id?: string | null; principals: Principal[]; keys: KeyMetadata[] };
 export type IssuedKey = { id: string; token: string; expires_at: string };
 export const providerKeyNames = {
@@ -32,12 +33,14 @@ type ProviderKeyVersion = {
   version: number;
   created_at: string;
   status: "active" | "retiring" | "retired" | "revoked" | "unavailable" | "inheriting";
+  allowed_models?: string[] | null;
 };
 export type ProviderKeyList = {
   enabled: boolean;
   mode?: "live";
   versions: ProviderKeyVersion[];
-  organization_default?: Pick<ProviderKeyVersion, "version" | "status"> | null;
+  organization_default?: Pick<ProviderKeyVersion, "version" | "status" | "allowed_models"> | null;
+  available_models?: string[];
 };
 
 function path(accountId: string, rest = "") {
@@ -82,8 +85,8 @@ export const projectsApi = {
   providerKeys: (scope: ProviderKeyTarget, signal: AbortSignal) => gatewayRequest<ProviderKeyList>(
     providerKeyPath(scope), { signal },
   ),
-  saveProviderKey: (scope: ProviderKeyTarget, expectedVersion: number, key: string) => gatewayRequest<void>(
-    providerKeyPath(scope), write("PUT", { expected_version: expectedVersion, key }),
+  saveProviderKey: (scope: ProviderKeyTarget, expectedVersion: number, key: string, allowedModels?: string[] | null) => gatewayRequest<void>(
+    providerKeyPath(scope), write("PUT", { expected_version: expectedVersion, key, allowed_models: allowedModels }),
   ),
   inheritProviderKey: (scope: ProviderKeyTarget, expectedVersion: number) => gatewayRequest<void>(
     providerKeyPath(scope), write("PUT", { expected_version: expectedVersion, inherit: true }),
@@ -93,15 +96,16 @@ export const projectsApi = {
   ),
   createPrincipal: (scope: ProjectScope, input: {
     name: string; scopes: KeyScope[]; client_ref: string | null; expires_in_days: number; attach?: boolean; bootstrap_default?: boolean;
+    budget?: InitialCredentialBudget;
   }, signal?: AbortSignal) => gatewayRequest<IssuedKey>(
     inProject(scope, "/service-principals"), { ...write("POST", input), signal },
   ),
   attachKey: (scope: ProjectScope, principalId: string, signal: AbortSignal) => gatewayRequest<void>(
     inProject(scope, "/credentials/attached"), { ...write("PUT", { principal_id: principalId }), signal },
   ),
-  rotateKey: (scope: ProjectScope, principalId: string, expiresInDays: number, signal: AbortSignal) => gatewayRequest<IssuedKey>(
+  rotateKey: (scope: ProjectScope, principalId: string, expiresInDays: number, signal: AbortSignal, sourceKeyId?: string) => gatewayRequest<IssuedKey>(
     inProject(scope, `/service-principals/${encodeURIComponent(principalId)}/keys`),
-    { ...write("POST", { expires_in_days: expiresInDays }), signal },
+    { ...write("POST", { expires_in_days: expiresInDays, source_key_id: sourceKeyId }), signal },
   ),
   revokeKey: (scope: ProjectScope, keyId: string, signal: AbortSignal) => gatewayRequest<void>(
     inProject(scope, `/keys/${encodeURIComponent(keyId)}`), { method: "DELETE", signal },
@@ -113,24 +117,34 @@ export const projectsApi = {
 
 export type WebhookSubscription = {
   id: string; name: string; destination_id: string; client_ref: string | null;
+  format?: "otlp" | "budget" | "catalog";
+  sampling_basis_points?: number;
   workflow_app_id?: string;
   signing_version: number; signing_rotated_at: string | null; revoked_at: string | null;
 };
 export type WebhookDelivery = {
-  id: string; request_id?: string; workflow_run_id?: string; subscription_id: string; event_type: string;
+  id: string; request_id?: string; workflow_run_id?: string; budget_alert_id?: string; subscription_id: string; event_type: string;
+  format?: "otlp" | "budget" | "catalog";
+  catalog_sequence?: number;
   state: "pending" | "sending" | "delivered" | "dead"; occurred_at: string;
   available_at: string; attempt_count: number; last_error: string | null;
   receiver_available_after?: string | null;
   next_attempt_at?: string | null;
   redrive_version?: number;
+  synthetic?: boolean;
+  requested_signing_version?: number;
 };
-type WebhookAttempt = { number: number; started_at: string; outcome: string | null; http_status: number | null };
+type WebhookAttempt = {
+  number: number; started_at: string; outcome: string | null; http_status: number | null;
+  signing_version?: number; signed_with_previous?: boolean;
+};
 export type WebhookDetail = { delivery: WebhookDelivery; attempts: WebhookAttempt[] };
 export type WebhookPage<T> = { items: T[]; next_before: string | null };
 export type IssuedWebhook = WebhookSubscription & { signing_secret: string };
 
 export const webhooksApi = {
   destinations: (scope: ProjectScope, signal: AbortSignal) => gatewayRequest<string[]>(inProject(scope, "/webhook-destinations"), { signal }),
+  traceDestinations: (scope: ProjectScope, signal: AbortSignal) => gatewayRequest<string[]>(inProject(scope, "/trace-destinations"), { signal, cache: "no-store" }),
   subscriptions: (scope: ProjectScope, before: string | undefined, signal: AbortSignal) =>
     gatewayRequest<WebhookPage<WebhookSubscription>>(inProject(scope, "/webhooks", before), { signal }),
   subscription: (scope: ProjectScope, id: string, signal: AbortSignal) =>
@@ -152,6 +166,12 @@ export const webhooksApi = {
     }),
   revoke: (scope: ProjectScope, id: string, signal: AbortSignal) =>
     gatewayRequest<void>(inProject(scope, `/webhooks/${encodeURIComponent(id)}`), { method: "DELETE", signal }),
+  sendTest: (scope: ProjectScope, id: string, key: string, expectedVersion: number, signal: AbortSignal) =>
+    gatewayRequest<{ delivery_id: string }>(inProject(scope, `/webhooks/${encodeURIComponent(id)}/tests`), {
+      method: "POST", redirect: "error", cache: "no-store", signal,
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify({ expected_signing_version: expectedVersion }),
+    }),
   deliveries: (scope: ProjectScope, before: string | undefined, signal: AbortSignal) =>
     gatewayRequest<WebhookPage<WebhookDelivery>>(inProject(scope, "/webhook-deliveries", before), { signal }),
   detail: (scope: ProjectScope, id: string, signal: AbortSignal) =>

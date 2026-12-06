@@ -14,7 +14,8 @@ use crate::gateway_demo::{
     capabilities::{OperationKind, OutputOptions},
     catalog::{public_model_id, Adapter, Catalog, Offer, Pricing},
     chat_input::input_bound_from_message_lengths,
-    quote::{QuoteInput, Workload},
+    decisions::AnswerSpec,
+    quote::{QuoteInput, QuoteTarget, Workload},
     routing_policy::Policies,
 };
 
@@ -28,6 +29,8 @@ pub(in crate::gateway_demo) struct Report<'a> {
 pub(in crate::gateway_demo) struct Blocker<'a> {
     model: &'a str,
     kind: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_offer_id: Option<&'a str>,
     first_frame: bool,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     asset_roles: &'a [String],
@@ -76,6 +79,7 @@ pub(in crate::gateway_demo) async fn check<'a>(
             let key = (
                 dependency.model.as_str(),
                 dependency.kind.as_str(),
+                dependency.pinned_offer_id.as_deref(),
                 dependency.first_frame,
                 dependency.asset_roles.as_slice(),
             );
@@ -84,9 +88,10 @@ pub(in crate::gateway_demo) async fn check<'a>(
     }
     let workflow_generation_blockers = blocked
         .into_iter()
-        .map(|((model, kind, first_frame, asset_roles), references)| Blocker {
+        .map(|((model, kind, pinned_offer_id, first_frame, asset_roles), references)| Blocker {
             model,
             kind,
+            pinned_offer_id,
             first_frame,
             asset_roles,
             references,
@@ -112,6 +117,10 @@ fn has_route(
         "video" => Kind::Video,
         "speech_synthesis" => Kind::SpeechSynthesis,
         "transcription" => Kind::Transcription,
+        "web_search" => Kind::WebSearch,
+        "web_fetch" => Kind::WebFetch,
+        "decision" => Kind::Decision,
+        "rerank" => Kind::Rerank,
         _ => return false,
     };
     let Ok(output) = dependency.output_options.clone().map(serde_json::from_value::<OutputOptions>).transpose()
@@ -120,7 +129,10 @@ fn has_route(
     let roles = planner::select_asset_roles(|name| dependency.asset_roles.iter().any(|value| value == name));
     let offers: Vec<_> = planner::available_offers(catalog, Some((policies, scope)))
         .filter(|offer| {
-            public_model_id(&offer.model) == dependency.model && planner::offer_kind(offer) == Some(kind)
+            let supports_kind = if kind == Kind::Decision { super::decision::eligible_offer(offer) }
+                else { planner::offer_kind(offer) == Some(kind) };
+            public_model_id(&offer.model) == dependency.model && supports_kind
+                && (!kind.retained_typed_output() || dependency.pinned_offer_id.as_deref() == Some(offer.id.as_str()))
                 && planner::media_roles_supported(offer, &roles)
                 && (!dependency.transcribes_speech_wav || planner::transcription_accepts_speech_wav(offer))
         })
@@ -137,6 +149,34 @@ fn has_route(
         if !eligible {
             return false;
         }
+        if kind == Kind::Decision {
+            let Ok(spec) = dependency.decision_answer.clone().map(serde_json::from_value::<AnswerSpec>).transpose()
+                else { return false; };
+            return super::decision::minimum_quote(dependency.model.clone(), dependency.max_usd_nanos, spec.unwrap_or(AnswerSpec::Boolean))
+                .and_then(|input| catalog.scoped_quote(input, scope, policies, &availability, QuoteTarget::Offer(&offer.id)))
+                .is_ok_and(|quote| quote.selected_offer_id.as_deref() == Some(offer.id.as_str()));
+        }
+        if kind == Kind::Rerank {
+            let Some(count) = dependency.rerank_document_count.and_then(|count| u16::try_from(count).ok()).filter(|count| (1..=8).contains(count))
+                else { return false; };
+            let Ok(top_n) = u16::try_from(dependency.rerank_top_n.unwrap_or(i32::from(count.min(3)))) else { return false; };
+            if !(1..=count).contains(&top_n) {
+                return false;
+            }
+            let input = super::rerank::terms(dependency.model.clone(), count, top_n, dependency.max_usd_nanos);
+            return catalog.scoped_quote(input, scope, policies, &availability, QuoteTarget::Offer(&offer.id))
+                .is_ok_and(|quote| quote.selected_offer_id.as_deref() == Some(offer.id.as_str()));
+        }
+        if kind.is_web_retrieval() {
+            let input = if kind == Kind::WebFetch {
+                super::web_fetch::terms(dependency.model.clone(), dependency.max_usd_nanos)
+            } else {
+                let Ok(count) = u16::try_from(dependency.search_max_results.unwrap_or(super::web_search::DEFAULT_RESULTS as i32)) else { return false; };
+                super::web_search::terms(dependency.model.clone(), count, dependency.max_usd_nanos)
+            };
+            return catalog.scoped_quote(input, scope, policies, &availability, QuoteTarget::Offer(&offer.id))
+                .is_ok_and(|quote| quote.selected_offer_id.as_deref() == Some(offer.id.as_str()));
+        }
         let workloads = if output.is_some() {
             let duration = dependency.duration_seconds.and_then(|duration| u16::try_from(duration).ok());
             planner::preview_workloads(&offer.pricing, dependency.aspect_ratio.as_deref(), duration, dependency.resolution.as_deref())
@@ -150,6 +190,10 @@ fn has_route(
         };
         workloads.into_iter().any(|workload| {
             let input = QuoteInput {
+                service_tier: Default::default(),
+                reasoning_effort: None,
+                reasoning_max_tokens: None,
+                coding_benchmark: None,
                 model: dependency.model.clone(),
                 workload,
                 provider: None,
@@ -210,12 +254,12 @@ fn smallest_workload(dependency: &GenerationDependency, pricing: &Pricing) -> Op
         Pricing::Inference { operation: OperationKind::SpeechSynthesis, .. } => Some(Workload::Inference {
             operation: OperationKind::SpeechSynthesis,
             units: u32::try_from(dependency.speech_characters?).ok()?,
-            results: None, dimensions: None,
+            results: None, dimensions: None, timestamp_granularities: None, batch_order_sha256: None,
         }),
         Pricing::Inference { operation: OperationKind::Transcription, .. } => Some(Workload::Inference {
             operation: OperationKind::Transcription,
             units: 1,
-            results: None, dimensions: None,
+            results: None, dimensions: None, timestamp_granularities: None, batch_order_sha256: None,
         }),
         _ => None,
     }

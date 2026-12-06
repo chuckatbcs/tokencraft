@@ -5,13 +5,16 @@ import { ChoicePicker } from "@/components/ChoicePicker";
 import { ModelIcon } from "@/components/ModelArt";
 import { Card, Checkbox, Container, Popover, ToggleChips, selectTrigger } from "@/components/ui";
 import { cn } from "@/lib/cn";
-import { MODALITY_LABEL, type Model, type Modality } from "@/lib/catalog";
+import { MODALITY_LABEL, priceLabel, type Model, type Modality } from "@/lib/catalog";
+import { gatewayEnabled } from "@/lib/gateway";
 import {
   comparisonExamples, comparisonModalities, comparisonModelsFor, defaultComparisonModels,
   modelComparisonUrl, selectedComparisonModels,
   suggestedExample, type ComparisonExample,
 } from "@/lib/model-comparison";
 import { loadPublishedResults, resultForPrompt, type PublishedResults } from "@/lib/model-examples";
+import { ProjectModelComparison } from "./ProjectModelComparison";
+import { ModelBenchmarks } from "./ModelBenchmarks";
 
 const modalityIcons = { image: Image, video: Clapperboard, "3d": Box, world: Box, chat: FileText };
 const modalityLabels: Record<Modality, string> = { ...MODALITY_LABEL, "3d": "3D", world: "World", chat: "Text" };
@@ -31,6 +34,7 @@ export default function CompareModelsPage() {
     ?? examples.find(({ id }) => id === fallback?.id) ?? examples[0];
   const choices = comparisonModelsFor(modality);
   const ExampleIcon = modalityIcons[modality];
+  const comparingProject = gatewayEnabled && params.get("view") === "project";
 
   useEffect(() => {
     const title = document.title;
@@ -40,7 +44,13 @@ export default function CompareModelsPage() {
 
   function changeSelection(next: readonly Model[], nextExample?: ComparisonExample) {
     const search = modelComparisonUrl(next, nextExample).split("?")[1] ?? "";
-    setParams(new URLSearchParams(search));
+    setParams((current) => {
+      const result = new URLSearchParams(current);
+      result.delete("models");
+      result.delete("example");
+      for (const [key, value] of new URLSearchParams(search)) result.set(key, value);
+      return result;
+    });
   }
 
   function toggleModel(model: Model) {
@@ -54,9 +64,19 @@ export default function CompareModelsPage() {
     <Container className="space-y-6 pb-14 pt-7 sm:pt-10">
       <header className="space-y-2 border-b border-border pb-5">
         <h1 className="font-display text-4xl font-extrabold tracking-tighter sm:text-5xl">Compare models</h1>
-        <p className="text-sm text-muted sm:text-base">Compare recorded outputs from the same input across models.</p>
+        <p className="text-sm text-muted sm:text-base">{comparingProject ? "Compare the live routes and estimates available to your project."
+          : "Compare recorded outputs from the same input across models."}</p>
       </header>
 
+      {gatewayEnabled && <ToggleChips label="Comparison view" value={comparingProject ? "project" : "recorded"}
+        items={[{ value: "recorded", label: "Recorded examples" }, { value: "project", label: "Project offers" }]}
+        onValueChange={(value) => setParams((current) => {
+          const next = new URLSearchParams(current);
+          if (value === "project") next.set("view", value);
+          else next.delete("view");
+          return next;
+        })} />}
+      {comparingProject ? <ProjectModelComparison preferredKind={modality === "chat" ? "text" : modality === "image" || modality === "video" ? modality : "mesh"} /> : <>
       <ToggleChips label="Comparison modality" value={modality} onValueChange={(item) => changeSelection(defaultComparisonModels(item))}
         items={comparisonModalities.map((item) => {
           const Icon = modalityIcons[item];
@@ -107,6 +127,9 @@ export default function CompareModelsPage() {
       </section>
 
       <ComparisonResults modelList={models} example={example} />
+      <ModelBenchmarks models={models.map(({ slug }) => slug)}
+        modelName={(slug) => models.find((model) => model.slug === slug)?.name ?? slug} />
+      </>}
     </Container>
   );
 }
@@ -162,6 +185,11 @@ function ModelResult({ model, asset, pending }: { model: Model; asset?: string; 
         <ArrowUpRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
       </div>
       {asset ? <OutputAsset key={asset} model={model} asset={asset} /> : <UnavailableOutput pending={pending} />}
+      {(Boolean(model.contextTokens) || model.pricing.length > 0) && <dl className="space-y-2 p-4 text-xs">
+        {model.contextTokens && <div><dt className="text-muted">Published context window</dt><dd>{model.contextTokens.toLocaleString()} tokens</dd></div>}
+        {model.pricing.length > 0 && <div><dt className="text-muted">Published list pricing</dt>
+          {model.pricing.map((price) => <dd key={price.unit}>{priceLabel(price)}</dd>)}</div>}
+      </dl>}
     </Card>
   );
 }

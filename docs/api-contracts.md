@@ -36,6 +36,157 @@ Verification and recovery each allow five link issuances per user per rolling ho
 
 To poll `GET /v1/requests/{id}/trace`, send the `ETag` from the previous response as `If-None-Match` with the same request and scope. An authorized `304` lets the client keep its trace evidence. Use the new `TokenCraft-Trace-Observed-At` timestamp to advance the clock for any open intervals. When evidence changes, the gateway returns `200` with the new snapshot. Responses remain private and non-storable.
 
+## Exchange an OIDC workload assertion
+
+An operator can bind a CI job or workload identity to an existing project service principal. Set `TOKENCRAFT_WORKLOAD_TRUST` to a version 1 JSON registry on every API replica after migration `0161`. Put public verification keys from the issuer in `issuers[].jwks`. Use HTTPS issuer identifiers and signing keys with distinct `kid` values in `RS256` or `ES256` format. Publish updated public keys to each API replica and restart those replicas when the issuer rotates its signing keys.
+
+Each entry in `bindings` uses an `id`, a registry `issuer` ID, the exact `audience` and `subject` expected in the assertion, and the target `account_id`, `project_id`, and `principal_id`. Assign a dedicated audience from the identity provider for each trust boundary. Optional `required_claims` adds exact string matches such as a repository ID. The assertion needs a valid signature, `iat`, and `exp`. `max_token_age_seconds` defaults to 600 and accepts 30 through 900. The exchanged token expires at the earlier of the assertion's expiry or its issuance time plus this maximum age.
+
+The example below builds a registry from the operator's public JWKS file and selected principal IDs. Set `TC_WORKLOAD_ISSUER`, `TC_WORKLOAD_AUDIENCE`, `TC_WORKLOAD_SUBJECT`, `TC_ACCOUNT_ID`, `TC_PROJECT_ID`, and `TC_PRINCIPAL_ID` to their corresponding values.
+
+```sh
+jq -n --slurpfile jwks "$TC_WORKLOAD_PUBLIC_JWKS" \
+  --arg issuer "$TC_WORKLOAD_ISSUER" --arg audience "$TC_WORKLOAD_AUDIENCE" --arg subject "$TC_WORKLOAD_SUBJECT" \
+  --arg account "$TC_ACCOUNT_ID" --arg project "$TC_PROJECT_ID" --arg principal "$TC_PRINCIPAL_ID" \
+  '{version:1,issuers:[{id:"ci",issuer:$issuer,jwks:$jwks[0]}],
+    bindings:[{id:"ci-build",issuer:"ci",audience:$audience,subject:$subject,
+               account_id:$account,project_id:$project,principal_id:$principal}]}' > "$TOKENCRAFT_WORKLOAD_TRUST"
+```
+
+Call `POST /v1/auth/workload-exchange` with JSON `{"binding":"ci-build","subject_token":"<signed assertion>"}`. Use the returned `access_token` as `Authorization: Bearer` on project APIs. The response includes `expires_at`, `expires_in`, and the scoped principal and credential IDs. Retrying the same assertion returns its existing active credential without extending its expiry. The credential uses the principal's scopes, client reference, and budget. **Projects → API keys** lists active workload tokens under the principal's token history, where an administrator can revoke an individual token or the principal. Exchange credentials are limited to 128 per principal until they expire.
+
+## Manage project chat presets
+
+Use `/v1/projects/{project}/presets` to store reusable chat configuration. An organization administrator creates a preset with a browser session and `account_id`. Read access requires `requests:read` through a project session or bearer key with access to the project. Access requires a credential without a client binding. Account API keys use the organization's default project.
+
+Send `POST` with a `slug` and a `config` object. A config contains a TokenCraft `model` alias and can include `system_message`, `temperature`, and `top_p`. The slug uses 1–48 lowercase letters or digits with single hyphens between groups. A system message can contain up to 4096 UTF-8 bytes. Save shared instructions in this field and keep credentials in your secret store.
+
+For routed presets, add `fallback_models` with up to three additional distinct concrete model aliases in attempt order. Add `provider` with any of `only`, `ignore`, `order`, `sort`, `quantizations`, or `max_price`. Provider lists accept up to 32 distinct catalog IDs. `order` and `sort` are mutually exclusive. The supported sorts are `price`, `latency`, `throughput`, and `balanced`. **Projects → Presets → Provider routing** accepts allowed quantizations and prompt and completion rate ceilings in USD per million tokens. The gateway applies these preferences to the full model chain under current project routing and eligibility rules. If a revision saves `provider`, requests using that revision must omit the compatibility provider object and legacy provider selection headers.
+
+During a rolling upgrade, an older gateway replica rejects a run that references a routed revision. Complete the gateway upgrade before relying on routed presets in callers.
+
+Use `GET /v1/projects/{project}/presets/{slug}` to read the latest revision. Provide `expected_revision` and the full replacement `config` with `PUT` to append a new revision. A stale revision returns `409`.
+
+In **Projects → Chat presets → Revision history**, choose **Restore as current**, review the earlier configuration, and explicitly publish it as a new revision. The direct organization administrator session calls `POST /v1/projects/{project}/presets/{slug}/versions/{revision}/restore?account_id={account}` with `{"expected_revision": 3}` using the current revision it reviewed. The source revision must be earlier. The gateway copies the exact saved configuration, publishes the next revision, and audits the actor and source revision. The unpinned alias resolves to the restored configuration after publication. Pinned aliases continue to resolve to their own immutable revisions, and normal model availability, routing policies, and request limits apply when they are used.
+
+Successful publication returns `201` with `preset`, `restored_from_revision`, and `current_revision`. If the response is lost, repeat the same path and `expected_revision` as the same administrator to recover the original `preset` with `200`. A later edit can make `current_revision` newer than the restored `preset.revision`. An unrelated concurrent change returns `409`. Read current and review before making a new restore attempt.
+
+Each preset response includes `slug`, `revision`, `config`, and `created_at`. `GET /v1/projects/{project}/presets` lists up to 25 current revisions by slug. Send `next_after` as `after` to continue. `GET /v1/projects/{project}/presets/{slug}/versions` lists up to 25 revisions, newest first. Send `next_before` as `before` to continue. Use the same account and project for each page.
+
+## Inspect provider data handling
+
+Open **Providers → Provider data handling** to compare the offers visible in the active project. Each provider summary reflects the displayed offers. Expand a provider to review the declared region set, retention bound, and execution lane for each exact offer. Model offer details link to the same scoped view. Unknown values indicate a missing catalog declaration. Mixed offer declarations appear as **Varies**. The directory currently shows **Unknown** for training policies.
+
+Use `GET /v1/catalog/providers/scoped?account_id={account}&project_id={project}` with an authorized project session or key with `requests:submit`. The response includes the effective scope, catalog revision, policy requirements, and visible offer IDs. Offers inherit the scoped catalog's sharing, connection, provider, and principal rules. Each offer's `data_policy` evaluates the configured region and retention requirements. Use a scoped quote to check a workload's eligibility and current availability.
+
+The data-handling declarations describe the configured upstream offer path, including downstream aggregators. TokenCraft's own [content retention settings](chat-history.md) apply separately.
+
+## Connect an inference app with PKCE
+
+The project **Inference apps** settings let an organization owner or administrator register a fixed application without issuing a credential. The registration specifies its exact callback, client reference, project permissions, and key lifetime. A callback must use canonical HTTPS with a path, or an exact HTTP URL using the literal `127.0.0.1` or `[::1]` address and a registered port. Query strings, fragments, and user information are rejected. Register a CLI callback with a fixed port and have the CLI bind that port before opening the browser.
+
+Use `POST /v1/projects/{project}/inference-apps?account_id={account}` with the administrator's browser session:
+
+```json
+{"name":"Studio Runner","redirect_uri":"https://app.example/oauth/callback","client_ref":"studio:primary","scopes":["requests:submit","requests:read"],"key_ttl_hours":24}
+```
+
+The registration returns a public `client_id`. A key lifetime is required and can range from 1 to 720 hours. The submit scope is required. Requests stay within the selected project and any fixed client reference, and its routing and spend guardrails apply.
+
+1. Generate a fresh random PKCE `code_verifier` and an independent random `state`. Keep them in the app until the callback. Compute `code_challenge` as the unpadded base64url encoding of the verifier's SHA-256 digest.
+2. Open the gateway's `/inference/oauth/authorize` in a browser with `response_type=code`, the `client_id`, registered `redirect_uri`, `code_challenge_method=S256`, `code_challenge`, and `state`. The signed-in administrator reviews the fixed permissions, project, client, callback, and key lifetime.
+3. Accept a browser form POST at the exact registered callback. Validate the returned `state` and `iss` against the app's pending request and the expected gateway origin. The POST carries either `code` or `error=access_denied`. Configure the callback to accept an `application/x-www-form-urlencoded` POST and keep its body out of logs.
+4. From the application's backend or CLI, exchange the code within five minutes with a JSON POST to the gateway's `/v1/auth/inference/token`. Send `grant_type` with value `authorization_code`, `client_id`, `redirect_uri`, `code`, and `code_verifier`. The `access_token` is a project API key returned once with its `key_id`, `expires_in`, and `expires_at`. Store it in the app's secret store and send it as a bearer token on inference requests.
+
+Exchange rechecks the original session and current administrator role. A missing response after exchange requires fresh consent. The app starts with an unattached service principal. Project credential administrators and delegated management keys with the matching client and permissions can rotate or revoke its ordinary project keys. Those credentials use the authorized rotation path's expiration rules. Use `DELETE /v1/projects/{project}/inference-apps/{client_id}?account_id={account}` to revoke the registration and every credential for its principal, including rotations. The revoked principal cannot issue more keys or become attached. [Gateway configuration](deployment.md#enable-inference-app-authorization)
+
+## Limit one inference credential's estimated spend
+
+In **Projects → API keys**, set a **Token budget** when issuing a key or open **Token history and revocation → Token spending limit** for an active token. The amount applies to the exact bearer credential. The existing **Spending limit** at the principal level applies across its tokens. Organization, project, client, principal, and token caps each apply to new admissions.
+
+An organization owner or administrator can read or set the cap using `GET` or `PUT /v1/projects/{project}/keys/{key}/budget?account_id={account}`. For a legacy account key, use `/v1/accounts/{account_id}/api_keys/{key_id}/budget`. The cap applies to that key's gateway inference in the account's default project. Other inputs or client tags on an unbound key share its allowance.
+
+Use the current `revision` as `expected_revision` in a budget update. For example, `{"expected_revision":0,"limit_usd_nanos":5000000000,"period":"daily"}` sets a $5 daily cap. Supported periods are `daily`, `weekly`, `monthly`, and `lifetime`. Calendar resets are at midnight UTC on the next day, Monday, or the first of the month. Lifetime caps have a null `resets_at`. A null amount clears the cap, a zero amount blocks positive reservations, and omitting the period preserves the schedule.
+
+To configure the first project token atomically at issuance, include `"budget":{"limit_usd_nanos":5000000000,"period":"daily"}` when creating the service principal. A scoped management writer can send the same optional field to `POST /v1/management/inference-keys`. Include it unchanged on an issuance retry with the same idempotency key. **Rotate token** copies the selected token's cap and period to the replacement. Use `source_key_id` when posting to `/v1/projects/{project}/service-principals/{principal}/keys` for the same behavior. Management API rotations also copy their source token's policy. The replacement has a fresh balance and a distinct identity. **Issue another token** creates an independent sibling.
+
+`GET /v1/key` includes the authenticated key's configured `budget`. Exact decimal `reserved_usd_nanos` and `remaining_usd_nanos` require `usage:read`. Accounting follows recorded credential attribution, including approved fallback reservations. A new request above its allowance returns `409 credential_budget_exceeded`. Tightening the cap affects new admissions. Eligible cancellations release their reservation, and an authorized replay returns the stored receipt without another reservation. [Migration and rollout](deployment.md#cut-over-without-schema-overlap)
+
+## Limit a service principal's estimated spend
+
+In the console, open **Projects → API keys** and expand **Spending limit** for the key’s service principal.
+
+With an organization owner or administrator session, call `GET /v1/projects/{project}/service-principals/{principal}/budget?account_id={account}`. It returns the principal ID, current `revision`, `limit_usd_nanos`, exact decimal `reserved_usd_nanos`, `period`, and the next UTC `resets_at` timestamp. Set a $5 weekly estimated budget with `PUT` on the same path and `{"expected_revision":0,"limit_usd_nanos":5000000000,"period":"weekly"}`. Use the revision from the read for subsequent changes. Omit `period` to preserve the current schedule. A `null` amount clears the cap and `0` denies positive reservations. A stale revision returns `409 conflict`.
+
+Budgets cover every token issued to the principal and include requests already admitted in the selected period. Daily windows start at midnight UTC, weekly windows start each Monday at midnight UTC, and monthly windows start on the first. A lifetime budget includes the principal's full reservation history and returns `null` for `resets_at`. New inference requests reserve their estimated USD cost, including approved fallback capacity and in-flight work. A request canceled before dispatch can release its reservation. Admission checks the principal cap alongside organization, project, and client caps. An exceeded monthly limit returns `409 monthly_budget_exceeded`. Other principal limits return `409 principal_budget_exceeded`. An authorized retry of an accepted request returns its original receipt without a new reservation.
+
+Use the coordinated schema cutover for migration `0159`. The API and workers must enforce the selected period before accepting new admissions. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
+
+## Limit a client's estimated spend
+
+In **Projects → Routing**, expand **Per-client spending**. One exact client reference can have daily, weekly, monthly, and lifetime caps in the same project. All configured caps apply across the project's keys. An organization owner or administrator can use `GET /v1/projects/{project}/client-budgets/{client_ref}?account_id={account}`, then `PUT` to the same path with the returned `expected_revision`. The required `limit_usd_nanos` field still configures the monthly cap. Add `daily_limit_usd_nanos`, `weekly_limit_usd_nanos`, or `lifetime_limit_usd_nanos` to configure those caps in the same update. Omitted additional fields keep their values. A null amount clears its cap, and zero blocks positive reservations.
+
+The top-level `reserved_usd_nanos` and `resets_at` still describe the UTC month. The `periods` array shows exact decimal reservations and reset times for the configured daily, weekly, and lifetime caps. Daily and weekly windows reset at midnight UTC, with weeks starting Monday. Lifetime reservations have no reset. Budget Watch shows the same windows when an exact client filter is applied. A nonmonthly client denial returns `409 client_budget_exceeded`.
+
+The limits include native requests, authorized workflow application and customer attribution, and approved fallback estimates. Daily and weekly windows count workflow children when admitted and include outstanding workflow reservations until the work consumes or releases them. Monthly workflow reservations stay in the original admission month. Canceling work before dispatch and replaying an admitted receipt use the same reservation rules across periods.
+
+## Limit organization and project spend
+
+Open **Routing and access → Spending limits** at the organization or project level. Set daily, weekly, monthly, or lifetime estimated reservation caps in USD. All configured windows apply at admission. The organization totals include all of its projects, and each project can set narrower limits. The console shows each active window in **Usage → Budget Watch**. [OpenRouter workspace controls](https://openrouter.ai/docs/guides/features/workspaces/overview)
+
+Read `GET /v1/routing-policy?account_id={account}` as an organization owner or administrator. Add `project_id={project}` to select a project. Write to the same route using `PUT`, the current `expected_revision`, and the full `policy` body. The monthly limit still uses `monthly_estimated_budget_usd_nanos`. Set `"periodic_estimated_budgets_usd_nanos":{"daily":1000000000,"weekly":5000000000,"lifetime":100000000000}` to add other windows. Omit the object to preserve its current caps. Sending the object replaces all its limits, and an empty object clears them. Values are integer nano-USD from zero through one quadrillion. Zero is a valid cap.
+
+`monthly_budget` describes the configured monthly window. `budget_windows` lists configured daily, weekly, and lifetime windows with exact decimal reservations and UTC reset times. Weeks start Monday and the lifetime value has a null reset. Requests that exceed an organization or project daily, weekly, or lifetime cap return `409 scope_budget_exceeded`. Monthly caps retain `409 monthly_budget_exceeded`. Retrying an accepted request with its original idempotency key recovers the receipt without repeating reservation.
+
+Daily and weekly totals count workflow child requests when admitted. Outstanding workflow reservations continue to count across resets until transferred to a child or released. Monthly workflow reservations retain their original month. Cancellation before dispatch releases eligible reservations. The same thresholds record alerts for positive limits in each window. Upgrade the gateway and workers through migration `0192` before configuring the new caps. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
+
+## Read budget alert history
+
+Expand **Budget alert history** under **Usage → Budget Watch** to see which positive reservation limits reached 80% or 100%. Each alert records the first successful admission observed at or above that threshold in its budget window, together with the reserved amount and cap at that time. An admission can reach both thresholds. Replays, later cancellations, and cap changes leave earlier alerts intact. A new UTC window can record its own alerts. A shared lifetime budget records each threshold once.
+
+An organization owner or administrator can call `GET /v1/usage/budget-alerts?account_id={account}&project_id={project}`. The page includes organization alerts and the selected project's project, client, and principal alerts. A direct administrator session also sees exact-key alerts for that project. Omit `project_id` to read organization alerts only. Read older alerts by copying `next_before` to the `before` parameter with the same scope. Alert amounts refer to estimated reservations. They remain visible when the current Budget Watch values change.
+
+From **Credential inventory**, open **Budget alerts** on an organization API key or project inference key. The same direct administrator session can add `credential_id={key}` to the history API to read only that key, including alerts recorded before rotation or revocation. Supply its exact `project_id` for project inference keys. For an organization key, omit `project_id` to include its alerts from the default project in effect at each admission. Each exact row has `scope: "credential"`, the exact key ID in `subject_ref`, `budget_revision`, and `credential_client_ref` for a client-bound key. A positive reservation can record 80% and 100% once per cap revision and UTC window. Rejected requests, replays and a zero cap do not generate new alerts. History starts with successful admissions after the schema 200 cutover. Exact-key alerts stay in the private console and history API.
+
+Apply migration `0162` and reapply runtime grants before upgrading the gateway and workers. The new table starts empty. Thresholds are recorded as successful admissions are checked by upgraded processes. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
+
+## Promote project routing preferences
+
+In a target project's **Routing and access** settings, choose **Promote routing preferences**, select a source project, and review the before-and-after values. Promotion transfers project aspect ratio tolerance defaults, media output defaults, route ranking, chat provider ranking, model quality and usage floors, and the routing advisor preference. Use the corresponding settings for provider access, offer overrides, spending limits, capacity, privacy, credentials, grants, and organization policy.
+
+As an organization administrator with a browser session, post `{ "source_project_id": "proj_…" }` to `/v1/projects/{target}/routing-policy/promotion/preview?account_id=…`. The source must be a different project in the same organization with a saved project policy. The response includes the two project revisions and a list of changes. Matching settings return an empty list and a null review token. A review with changes includes a single-session token valid for five minutes.
+
+To apply the reviewed changes, put `source_project_id`, `expected_source_revision`, `expected_target_revision`, and `review_token` at `/v1/projects/{target}/routing-policy/promotion?account_id=…`. The operation validates the reviewed values and saves one new revision and audit entry in the target. A changed source or target revision returns `409`, and a new preview is required. After an interrupted apply, review again to see which changes still need to be saved.
+
+## Set a service principal's routing guardrail
+
+In **Projects → API keys**, expand **Routing guardrail** for a service principal. The panel shows the concrete models and providers whose current offers satisfy the organization, project, and principal policies.
+
+With an organization owner or administrator session, read `GET /v1/projects/{project}/service-principals/{principal}/guardrail?account_id={account}`. Use its project routing `revision` to save changes with `PUT` on the same path. A stale revision returns `409 conflict`.
+
+```json
+{
+  "expected_revision": 4,
+  "guardrail": {
+    "allowed_models": ["studio_text_chat"],
+    "allowed_providers": ["self_hosted"],
+    "data_requirements": {"allowed_regions": ["us-east"], "max_retention_seconds": 0}
+  }
+}
+```
+
+Model allowlists use concrete public catalog IDs. A request made through a moving alias must satisfy the allowlist at its resolved target. Omit a field to inherit that restriction from the parent policies. An empty model or provider array blocks every route for that principal. Send `"guardrail": {}` to remove the principal's additional restrictions.
+
+Every credential issued to the principal shares its guardrail, including workload identity tokens. The gateway applies the rule to scoped catalog discovery, quotes, admission, and provider fallback. Before sending a queued request, the worker checks the current guardrail along with the request's admitted data restrictions. An authorized retry retains its original receipt. Changes appear in the organization audit log with the service principal as the target. Upgrade the API and worker processes together before saving guardrails for the first time.
+
+## Manage saved Usage reports
+
+Saved reports require a dashboard session with Usage access. List them at `GET /v1/analytics/reports` in the active account and project. Follow `next_after` with `after` to page. Open a report at `GET /v1/analytics/reports/{id}`. Each report stores configuration and a revision. The underlying observations always come from authorized Usage reads.
+
+To create a report, generate `report_` followed by 32 lowercase hexadecimal digits and send `PUT /v1/analytics/reports/{id}` with `expected_revision: 0`, a label, a specification, and `visibility: "private"` or `"project"`. Project sharing requires an unbound client scope, and project readers can copy a shared report. The creator can edit or remove it. Supply the current revision when saving or deleting. Retrying the same write with its original ID and revision recovers the committed result while that revision is current. A stale change returns `409`. Removal clears the saved configuration and reserves the retired ID.
+
+Apply migration `0165` and reapply runtime database grants before deploying the API for saved reports. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
+
 ## Manage project webhooks
 
 Rotate using `POST /v1/projects/{project}/webhooks/{subscription}/rotations?account_id=…` with an administrator session, a fresh random `Idempotency-Key` of 32 to 128 allowed characters, and JSON `{"expected_signing_version":1}` using the current version. If the response is lost, the same administrator can repeat that exact request to recover the new signing key during the original 24-hour overlap. Normal subscription reads return metadata. Save the returned key in the receiver's secret store. The console keeps the rotation intent in the current browser tab while recovery is available.
@@ -49,7 +200,25 @@ The subscription and delivery lists return up to 50 items. Send the returned `ne
 
 Retrieve one subscription with `GET /v1/projects/{project}/webhooks/{subscription}?account_id={account}`. This administrator read returns the same metadata as the list, including the client reference and revocation status. A **Try in comparison** link uses that metadata to apply the subscription's client scope on both the quote and the submission. Ordinary Compare requests without an entered client reference remain unattributed.
 
-Delivery records identify their subject with `request_id` or `workflow_run_id`. App subscriptions only receive terminal events for the assigned app.
+List OTLP destination IDs with `GET /v1/projects/{project}/trace-destinations?account_id={account}`. Create an automatic trace subscription through the same creation endpoint using its destination ID and `format: "otlp"`. Set `client_ref` to scope delivery to one client. Each project can have four active trace subscriptions, and each destination and client pair can have one active subscription. Trace deliveries appear in the normal delivery list with `format: "otlp"` and use the same rotation, retry, redrive, and revocation operations. [Trace delivery](request-diagnostics.md#send-traces-to-a-collector)
+
+For OTLP creation, `sampling_basis_points` accepts an integer from `0` through `10000`. Omit it to deliver all matching traces. List and detail responses include the effective value for OTLP subscriptions. The rate is fixed for the subscription and must match on creation replay. Disable the subscription and create a new one to change its rate. The replacement has its own sampling selection. Skipped requests produce no delivery row. Synthetic tests, already enqueued delivery retries and redrives, budget alerts, and explicitly attached webhooks continue on their own delivery paths.
+
+In **Projects → Routing → Delivery**, choose **Budget alert webhook** to forward new project, client, and service principal budget alerts to a registered event destination. The creation API accepts `format: "budget"`. Use `client_ref` to receive only that client's budget alerts. Each project can have four active budget subscriptions, with one per destination and client pair. Organization thresholds appear in Budget Watch. Existing alert history stays available after subscription changes.
+
+Signed `budget.threshold_reached` events include `data.budget_alert_id`, `project_id`, `scope`, `subject_ref`, `period`, `resets_at`, `threshold_percent`, and the exact decimal strings `reserved_usd_nanos` and `limit_usd_nanos`. Deduplicate repeated delivery using the event ID. The same alert has a distinct event ID for each subscription. The worker keeps the same signed body through retries and redrive. Project and client events can use any configured period. Upgrade receivers to the current SDK verifier before configuring daily, weekly, or lifetime caps. [Rust verifier](../sdk/rust/README.md#verify-budget-alerts) · [TypeScript verifier](../sdk/typescript/README.md#verify-budget-alerts)
+
+Apply migration `0163` and upgrade API and delivery workers before activating budget subscriptions. The migration adds indexes to the webhook tables. Allow time for those index builds on installations with a large delivery history. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
+
+Delivery records identify their subject with `request_id`, `workflow_run_id`, or `budget_alert_id` when present. App subscriptions receive terminal events for the assigned app.
+
+### Verify a delivery destination
+
+Use **Send synthetic test** in **Projects → Routing → Delivery**. An organization administrator can also send `POST /v1/projects/{project}/webhooks/{subscription}/tests?account_id=…` with a browser session, a fresh random `Idempotency-Key` of 32 to 128 allowed characters, and JSON `{"expected_signing_version":1}` using the subscription's current version. The gateway returns `202` and `{ "delivery_id": "whd_…" }` for a newly queued test. Repeat the same key and version as the same administrator to recover that ID with `200`. Use a fresh key for a new test. The route accepts one test per subscription and six per project per minute. A rate-limited request returns `429` with `Retry-After`.
+
+The worker uses the subscription's registered destination and signing secret. Event and budget destinations receive `type: "webhook.test"` with `data: { "synthetic": true }`. OTLP destinations receive one `tokencraft.webhook.test` span with the `tokencraft.synthetic` attribute set to true. Test payloads contain no request, workflow, budget alert, or client data. Retries reuse the same body and `webhook-id`. A changed signing version or revoked subscription closes a test before the next attempt. An attempt already leased may finish. Synthetic deliveries use automatic retries and require a fresh test to start another delivery cycle.
+
+Test rows include `synthetic: true` and `requested_signing_version`. Delivery details show `signing_version` and `signed_with_previous` when the worker generated the HTTP signature. An HTTP response, receiver timeout, and network failure have distinct attempt records. A `2xx` means the receiver acknowledged the HTTP request. Confirm signature verification in the receiver. [Rust verifiers](../sdk/rust/README.md#verify-synthetic-delivery-tests) · [TypeScript verifiers](../sdk/typescript/README.md#verify-synthetic-delivery-tests) · [Worker rollout](deployment.md#cut-over-without-schema-overlap)
 
 Pending deliveries report `next_attempt_at` as the earliest time the worker may try again. A null value indicates that the delivery has no eligible attempt in its retry window. During a shared pause for the receiver, `receiver_available_after` shows when that pause ends. The existing `available_at` field holds the delivery's own retry time or active lease deadline. Request traces show the effective schedule on the webhook step.
 
