@@ -44,8 +44,13 @@
 !deploy/monitoring/tokencraft-monitor.service
 !deploy/monitoring/web/console.css
 !deploy/monitoring/web/console.js
+!deploy/monitoring/web/figtree-latin-wght-normal.woff2
+!deploy/monitoring/web/figtree-OFL.txt
 !deploy/monitoring/web/index.html
+!deploy/monitoring/web/jetbrains-mono-latin-wght-normal.woff2
+!deploy/monitoring/web/jetbrains-mono-OFL.txt
 !deploy/monitoring/web/logs.js
+!deploy/monitoring/web/lucide-LICENSE.txt
 !deploy/monitoring/web/tokencraft-mark.svg
 !deploy/postgres/grant-runtime.sql
 !deploy/postgres/grant-checkout.sql

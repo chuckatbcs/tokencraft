@@ -82,7 +82,7 @@ function showView(fromNavigation = false) {
   if (view && !Object.hasOwn(viewTitles, view)) return;
   activeView = view || "compute";
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== activeView;
-  for (const link of document.querySelectorAll("nav a")) {
+  for (const link of el("operations-navigation").querySelectorAll("a")) {
     if (link.hash === "#" + activeView) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
@@ -92,6 +92,7 @@ function showView(fromNavigation = false) {
   if (activeView === "requests") loadInvestigationAudit();
   logExplorer.setVisible(activeView === "logs");
   if (fromNavigation) {
+    el("navigation-toggle").setAttribute("aria-expanded", "false");
     window.scrollTo(0, 0);
     el("page-title").focus({ preventScroll: true });
   }
@@ -666,8 +667,8 @@ function draw() {
   }
   if (segment.length) segments.push(segment);
   const fill = ctx.createLinearGradient(0, top, 0, bottom);
-  fill.addColorStop(0, brand + "31");
-  fill.addColorStop(1, brand + "03");
+  fill.addColorStop(0, theme.getPropertyValue("--brand-wash").trim());
+  fill.addColorStop(1, "transparent");
   ctx.lineWidth = 2;
   ctx.strokeStyle = brand;
   for (const group of segments) {
@@ -717,15 +718,16 @@ function toggleTheme() {
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
-  el("theme").textContent = theme === "dark" ? "Light mode" : "Dark mode";
-  el("theme").setAttribute("aria-label", "Switch to " + el("theme").textContent.toLowerCase());
+  const label = theme === "dark" ? "Switch to light mode" : "Switch to dark mode";
+  el("theme").title = label;
+  el("theme").setAttribute("aria-label", label);
   try { localStorage.setItem("theme:operations", theme); } catch { /* theme remains active for this session */ }
   draw();
 }
 
 let theme;
-try { theme = localStorage.getItem("theme:operations"); } catch { /* use the system preference */ }
-applyTheme(theme === "dark" || theme === "light" ? theme : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+try { theme = localStorage.getItem("theme:operations"); } catch { /* use the default workspace theme */ }
+applyTheme(theme === "light" ? "light" : "dark");
 
 el("cell").addEventListener("change", () => {
   clearInvestigation();
@@ -763,6 +765,19 @@ el("refresh").addEventListener("click", refresh);
 el("preflight-job").addEventListener("change", displayPreflight);
 el("preflight-run").addEventListener("click", runPreflight);
 el("theme").addEventListener("click", toggleTheme);
+const navigationToggle = el("navigation-toggle");
+navigationToggle.addEventListener("click", () => {
+  navigationToggle.setAttribute("aria-expanded", String(navigationToggle.getAttribute("aria-expanded") !== "true"));
+});
+el("operations-navigation").addEventListener("click", event => {
+  const link = event.target.closest("a");
+  if (link?.hash === location.hash && navigationToggle.getAttribute("aria-expanded") === "true") showView(true);
+});
+navigationToggle.closest(".rail").addEventListener("keydown", event => {
+  if (event.key !== "Escape" || navigationToggle.getAttribute("aria-expanded") !== "true") return;
+  navigationToggle.setAttribute("aria-expanded", "false");
+  navigationToggle.focus();
+});
 el("auto-refresh").addEventListener("click", event => {
   autoRefresh = !autoRefresh;
   event.currentTarget.setAttribute("aria-pressed", String(autoRefresh));

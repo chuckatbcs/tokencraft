@@ -55,8 +55,9 @@ OPERATIONS_FILES = (
     "README.md", "autoscaling_snapshot.py", "history.py", "install.sql", "log_explorer.py", "monitor.py",
     "plugin_traffic.py", "preflight.py", "prometheus.example.yml", "settings.compute.example.json",
     "settings.example.json", "sources.py", "tokencraft-monitor.rules.yml",
-    "tokencraft-monitor.service", "web/console.css", "web/console.js", "web/index.html", "web/logs.js",
-    "web/tokencraft-mark.svg",
+    "tokencraft-monitor.service", "web/console.css", "web/console.js", "web/figtree-latin-wght-normal.woff2",
+    "web/figtree-OFL.txt", "web/index.html", "web/jetbrains-mono-latin-wght-normal.woff2", "web/jetbrains-mono-OFL.txt",
+    "web/logs.js", "web/lucide-LICENSE.txt", "web/tokencraft-mark.svg",
 )
 SUPPORT_FILES = (
     "LICENSE", "SECURITY.md", REFERENCE_CATALOG, "contracts/openapi.json", PRIMITIVE_SOURCE,

@@ -33,6 +33,8 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/console.js": ("console.js", "text/javascript; charset=utf-8"),
     "/console.css": ("console.css", "text/css; charset=utf-8"),
+    "/figtree-latin-wght-normal.woff2": ("figtree-latin-wght-normal.woff2", "font/woff2"),
+    "/jetbrains-mono-latin-wght-normal.woff2": ("jetbrains-mono-latin-wght-normal.woff2", "font/woff2"),
     "/logs.js": ("logs.js", "text/javascript; charset=utf-8"),
     "/tokencraft-mark.svg": ("tokencraft-mark.svg", "image/svg+xml"),
 }
@@ -338,7 +340,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "private, no-store")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
