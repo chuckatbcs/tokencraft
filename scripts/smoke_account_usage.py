@@ -165,7 +165,7 @@ def verify_project_credential_authority(port, peer, owner, account, directory, s
     set_role("admin")
     blocked(acting, "GET", metadata, None, 404, "not_found",
             lock("LOCK TABLE gateway_project_keys IN ACCESS EXCLUSIVE MODE;"),
-            "FROM gateway_project_keys WHERE account_id",
+            "FROM gateway_project_keys k JOIN accounts a",
             lambda: call(peer, f"/v1/accounts/{account}/members/{admin_id}", 200, method="DELETE", headers=owner))
     print("PASS project credential writes and metadata respected current administrator access under contention")
 
