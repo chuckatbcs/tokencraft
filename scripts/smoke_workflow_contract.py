@@ -228,22 +228,28 @@ def service(name, args, directory, env, probe, *, shutdown=signal.SIGTERM):
                     child.wait()
 
 
-@contextmanager
 def setup_api(gateway, directory, settings):
+    return setup_gateway_role(gateway, directory, settings, "api")
+
+
+@contextmanager
+def setup_gateway_role(gateway, directory, settings, role):
     auth = {"Authorization": "Bearer " + settings["TOKENCRAFT_CAPACITY_TOKEN"]}
 
     def fixture_ready(port):
         if not ready(port):
             return False
         capacity, _ = call(port, "/internal/capacity", 200, headers=auth)
-        return capacity["role"] == "api" and capacity["ready"] is True
+        return capacity["role"] == role and capacity["ready"] is True
 
     with ExitStack() as stack:
         for attempt in range(3):
             port = loopback_port()
-            config = dict(settings, APP_BASE_URL=f"http://localhost:{port}", API_GATEWAY_PORT=str(port))
+            config = dict(settings, API_GATEWAY_PORT=str(port), TOKENCRAFT_PROCESS_ROLE=role)
+            if role == "api":
+                config["APP_BASE_URL"] = f"http://localhost:{port}"
             try:
-                stack.enter_context(service(f"setup-api-{port}", [gateway], directory, config, lambda: fixture_ready(port)))
+                stack.enter_context(service(f"setup-{role}-{port}", [gateway], directory, config, lambda: fixture_ready(port)))
             except StartupAddressInUse:
                 if attempt == 2:
                     raise
