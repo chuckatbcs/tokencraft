@@ -86,9 +86,9 @@ def verify(gateway, directory, settings, session, account, project):
             return call(port, path, status, method="POST", body=body, timeout=12,
                         headers={**auth, "Idempotency-Key": idem})
 
-        def cached_chat():
+        def cached_chat(ttl=300):
             return call(port, CHAT, 200, method="POST", body=chat, timeout=12,
-                        headers={**auth, "X-TokenCraft-Cache": "true"})
+                        headers={**auth, "X-TokenCraft-Cache-TTL": str(ttl)})
 
         def quote(body=quote_input):
             return call(port, "/v1/quotes/scoped", 200, method="POST", headers=auth, body=body)[0]
@@ -145,9 +145,24 @@ def verify(gateway, directory, settings, session, account, project):
             assert submit(original_quote, "release-native-first", 200) == original_native
             submit(original_quote, "release-native-stale", 409)
             assert len(provider.requests) == 4
-            cached_v2, new_headers = cached_chat()
-            assert cached_v2["model"] == V2 and new_headers["TokenCraft-Cache-Status"] == "MISS"
-            assert cached_v2["id"] != cached_v1["id"]
+            # An earlier revision can occupy the same cache slot after promotion.
+            # A different TTL gives the fresh revision another slot to try.
+            for ttl in range(300, 291, -1):
+                previous_requests = len(provider.requests)
+                cached_v2, new_headers = cached_chat(ttl)
+                cache_status = new_headers["TokenCraft-Cache-Status"]
+                assert cache_status in ("MISS", "BYPASS"), cache_status
+                assert cached_v2["model"] == V2, cached_v2["model"]
+                assert cached_v2["choices"][0]["message"]["content"] == V2
+                assert cached_v2["id"] != cached_v1["id"]
+                assert provider.requests[previous_requests:] == [V2]
+                if cache_status == "MISS":
+                    break
+            else:
+                raise AssertionError("Promoted model could not reserve a cache slot")
+            cache_hit, warm_headers = cached_chat(ttl)
+            assert cache_hit == cached_v2 and warm_headers["TokenCraft-Cache-Status"] == "HIT"
+            assert len(provider.requests) == previous_requests + 1
 
             fresh_quote = quote()
             assert fresh_quote["resolved_model"] == V2 and fresh_quote["catalog_revision"] != original_quote["catalog_revision"]
