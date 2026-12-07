@@ -124,7 +124,8 @@ pub(super) async fn list(
 fn cursor(raw: &str) -> ApiResult<(DateTime<Utc>, &str)> {
     let invalid = || ApiError::BadRequest("invalid budget alert cursor".into());
     let (at, id) = raw.split_once('~').ok_or_else(invalid)?;
-    if at.len() > 48 || id.len() != 36 || !id.bytes().all(|byte| byte == b'-' || byte.is_ascii_hexdigit()) {
+    let legacy = id.len() == 36 && id.bytes().all(|byte| byte == b'-' || byte.is_ascii_hexdigit());
+    if at.len() > 48 || (!legacy && !id_core::is_crockford_id(id, "bal")) {
         return Err(invalid());
     }
     let at = DateTime::parse_from_rfc3339(at).map_err(|_| invalid())?;

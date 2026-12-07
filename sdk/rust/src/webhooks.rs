@@ -275,6 +275,11 @@ pub fn verify_budget_webhook(
 }
 
 fn valid_budget_alert_id(value: &str) -> bool {
+    if let Some(suffix) = value.strip_prefix("bal_") {
+        return suffix.len() == 26
+            && suffix.as_bytes()[0] <= b'7'
+            && suffix.bytes().all(|byte| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&byte));
+    }
     value.len() == 36 && value.bytes().enumerate().all(|(offset, byte)| {
         if matches!(offset, 8 | 13 | 18 | 23) { byte == b'-' }
         else { byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) }

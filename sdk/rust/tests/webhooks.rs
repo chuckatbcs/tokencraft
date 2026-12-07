@@ -110,6 +110,13 @@ fn verifies_budget_webhook_threshold_evidence() {
     assert_eq!(alert.data.reserved_usd_nanos, "8000000000");
     assert_eq!(verify_webhook(&headers, &raw, &[&secret], options).unwrap_err(), VerificationError::Payload);
 
+    let alert_id = "bal_4m7q2h9x5k3d8t6way0vc1sbne";
+    event["data"]["budget_alert_id"] = alert_id.into();
+    let raw = serde_json::to_vec(&event).unwrap();
+    headers.insert("webhook-signature", sign(&key, &raw).parse().unwrap());
+    let alert = verify_budget_webhook(&headers, &raw, &[&secret], options).unwrap();
+    assert_eq!(alert.data.budget_alert_id, alert_id);
+
     let mut verify_window = |scope, subject, period, reset: Option<&str>| {
         let mut window = event.clone();
         window["data"]["scope"] = scope;
