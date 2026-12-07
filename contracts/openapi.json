@@ -2079,6 +2079,117 @@
         ]
       }
     },
+    "/v1/assets/import/storage-craft": {
+      "post": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Open the Storage Craft picker for a project",
+        "description": "Creates a single-use picker attempt for a browser session. Requires a linked ArtCraft ID and permission to submit and read requests in the project.",
+        "operationId": "startStorageCraftAssetImport",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Account ID for session callers. A bearer key already carries its account.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Project ID. Sessions without this value use their account's default project.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-TokenCraft-Client-Ref",
+            "in": "header",
+            "description": "Authorized client reference.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Storage Craft consent URL.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PickerStart"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/RequestErrorResponse"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ]
+      }
+    },
+    "/v1/assets/import/storage-craft/callback": {
+      "get": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Import the approved Storage Craft selection",
+        "description": "Exchanges a single-use picker code on the original browser session. Imports at most 16 MiB total, with all assets committed in one transaction.",
+        "operationId": "completeStorageCraftAssetImport",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Return to the TokenCraft input asset library."
+          },
+          "default": {
+            "$ref": "#/components/responses/RequestErrorResponse"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ]
+      }
+    },
     "/v1/assets/{asset_id}": {
       "get": {
         "tags": [
@@ -30461,6 +30572,12 @@
           "byok": {
             "type": "boolean"
           },
+          "storage_craft_import": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "workflows": {
             "type": "boolean"
           }
@@ -36066,6 +36183,17 @@
           "window_days": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "PickerStart": {
+        "type": "object",
+        "required": [
+          "authorization_url"
+        ],
+        "properties": {
+          "authorization_url": {
+            "type": "string"
           }
         }
       },

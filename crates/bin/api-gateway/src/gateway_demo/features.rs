@@ -14,6 +14,8 @@ pub(super) fn private_features_disabled() -> bool {
 pub(super) struct Features {
     pub(super) byok: bool,
     pub(super) workflows: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) storage_craft_import: Option<bool>,
 }
 
 #[utoipa::path(

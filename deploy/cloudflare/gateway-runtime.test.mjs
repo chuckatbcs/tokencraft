@@ -72,6 +72,22 @@ test("MCP registration reaches the gateway and selects a fresh instance", async 
   }));
 });
 
+test("Storage Craft credentials reach the gateway only when the import origin is configured", async () => {
+  const secret = "fixture-storage-app-secret";
+  const unused = { ...runtime, TOKENCRAFT_STORAGE_CRAFT_APP_SECRET: secret };
+  assert.equal(gatewayRuntime(unused).processEnv.TOKENCRAFT_STORAGE_CRAFT_APP_SECRET, undefined);
+  assert.equal(await gatewayName(unused), await gatewayName(runtime));
+  const enabled = { ...unused, TOKENCRAFT_STORAGE_CRAFT_ORIGIN: "https://storage.example.test" };
+  assert.equal(gatewayRuntime(enabled).processEnv.TOKENCRAFT_STORAGE_CRAFT_APP_SECRET, secret);
+  assert.notEqual(await gatewayName(enabled), await gatewayName(runtime));
+  assert.throws(() => gatewayRuntime({ ...enabled, TOKENCRAFT_STORAGE_CRAFT_APP_SECRET: undefined }), /app secret is missing/);
+  assert.throws(() => gatewayRuntime({ ...enabled, TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID: "fixture-access" }), /both Storage Craft Access/);
+  const access = { ...enabled, TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID: "fixture-access",
+    TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET: "fixture-access-secret" };
+  assert.equal(gatewayRuntime(access).processEnv.TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET, "fixture-access-secret");
+  assert.notEqual(await gatewayName(access), await gatewayName(enabled));
+});
+
 test("staged Stripe reaches the gateway with checkout purchases paused", async () => {
   const secrets = Object.fromEntries(stripeCheckoutSecrets.map((key) => [key, `fixture-${key}`]));
   const unconfigured = { ...runtime, ...secrets };

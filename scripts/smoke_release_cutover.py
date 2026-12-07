@@ -386,7 +386,7 @@ def rehearse(args, folder, stack):
     saved_artifact, = artifact_files(saved_artifacts, completed)
     assert saved_artifact.read_bytes() == original_artifact.read_bytes()
     run(pg / "pg_dump", "--format=custom", "--file", dump, "postgres", settings=pg_env)
-    storage_namespace = psql("SELECT id FROM public.gateway_artifact_namespace WHERE singleton") if baseline_schema < 204 else None
+    storage_namespace = psql("SELECT id FROM public.gateway_artifact_namespace WHERE singleton") if baseline_schema < 205 else None
     migration = run(args.candidate_admin, "migrate", "--pause-admissions", settings=owner)
     assert migration.endswith("\nadmissions: paused"), migration
     grant()
@@ -471,7 +471,7 @@ def rehearse(args, folder, stack):
     )
     assert versions == ",".join(map(str, expected))
     assert psql(payload) == legacy_hex
-    if latest >= 204:
+    if latest >= 205:
         assert psql("SELECT public.crockford_entity_id('usr', '550e8400-e29b-41d4-a716-446655440000')") == (
             "usr_2n1t201rmv87aae5j4csam8000")
         namespace, storage = psql(
@@ -555,7 +555,7 @@ def rehearse(args, folder, stack):
         upgraded_only, _ = smoke.call(api, "/v1/requests", 202, method="POST",
                                       headers=upgraded_headers, body=upgraded_body)
         read_image(api, upgraded_only, auth)
-        if latest >= 204:
+        if latest >= 205:
             assert re.fullmatch(r"req_[0-7][0-9a-hjkmnp-tv-z]{25}", upgraded_only["id"])
             new_session, _, _ = smoke.provision(api, email=f"crockford-{token_hex(8)}@example.test")
             identity, _ = smoke.call(api, "/v1/auth/me", 200, headers=new_session)

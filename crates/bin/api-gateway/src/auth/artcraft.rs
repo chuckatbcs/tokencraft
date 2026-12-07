@@ -15,6 +15,13 @@ pub const PROVIDER: &str = "artcraft";
 const PRODUCTION_ISSUER: &str = "https://auth.craft.ing/realms/artcraft";
 pub const CALLBACK: &str = "/v1/auth/craft/callback";
 
+/// SSO connections contain the issuer and subject verified at sign-in or link time.
+pub(crate) fn canonical_user_id(linked_subject: &str) -> Option<String> {
+  let (issuer, subject) = linked_subject.rsplit_once('#')?;
+  (issuer == PRODUCTION_ISSUER).then_some(())?;
+  id_core::encode_uuid("usr", subject)
+}
+
 pub struct ArtcraftAuth {
   http: Client,
   issuer: Url,

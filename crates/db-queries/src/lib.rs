@@ -52,6 +52,7 @@ pub mod password_resets;
 pub mod provider_calls;
 pub mod sessions;
 pub mod sso;
+pub mod storage_craft_imports;
 pub mod user_audit_logs;
 pub mod user_avatar_files;
 pub mod user_avatars;

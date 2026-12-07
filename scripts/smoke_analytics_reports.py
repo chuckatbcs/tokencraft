@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
 from smoke_account_usage import bearer, project_fixture_database
-from smoke_usage_explore import EXACT, WINDOW, seed
+from smoke_usage_explore import EXACT, WINDOW, admit_usage_donor, seed
 from smoke_workflow_contract import assert_private_response, call, provision, rehearse, setup_api
 
 
@@ -28,16 +28,11 @@ def verify(gateway, directory, settings, session, account, project):
             return call(port, f"{project_path}/service-principals{account_query}", 201, method="POST", headers=session,
                         body={"name": "Analytics fixture", "client_ref": client, "scopes": scopes, "attach": False})[0]
 
-        scoped_key = issue("client-a", ["usage:read", "requests:submit"])
+        scoped_key = issue("client-a", ["usage:read"])
         other_key = issue("client-b", ["usage:read"])
         submit_only = issue("client-a", ["requests:submit"])
-        fixture_auth = bearer(scoped_key)
-        quote, _ = call(port, "/v1/quotes/scoped?client_ref=client-a", 200, headers=fixture_auth, method="POST",
-                        body={"model": "runtime_image", "workload": {"kind": "image", "count": 1, "aspect_ratio": "4:3"}})
-        donor, _ = call(port, "/v1/requests", 202, method="POST",
-                        headers=fixture_auth | {"Idempotency-Key": "analytics-report-fixture"},
-                        body={"quote_id": quote["id"], "input": quote["input"], "client_ref": "client-a"})
-        seed(sql, account, project, other["id"], scoped_key, other_key, donor["id"])
+        donor = admit_usage_donor(port, bearer(submit_only))
+        seed(sql, account, project, other["id"], scoped_key, other_key, donor)
 
         email = f"analytics-{token_hex(8)}@example.test"
         member, _, _ = provision(port, email=email)
