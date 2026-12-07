@@ -24,7 +24,7 @@ pub(crate) mod tool_checks;
 pub(super) mod zero_rated;
 mod stream;
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use axum::extract::{rejection::JsonRejection, FromRequestParts, State};
 use axum::http::{header::AUTHORIZATION, request::Parts, HeaderMap, HeaderValue, StatusCode};
@@ -696,7 +696,20 @@ pub(super) async fn complete(
     .await
 }
 
-async fn execute(
+fn execute(
+    state: AppState,
+    catalog: Arc<CatalogStore>,
+    webhooks: Option<Arc<WebhookConfig>>,
+    providers: Option<Arc<ProviderRuntime>>,
+    access: ChatAccess,
+    headers: HeaderMap,
+    request: WireRequest,
+) -> Pin<Box<impl Future<Output = Result<Response, ChatError>> + Send>> {
+    // Keep the shared chat future out of each HTTP handler's stack frame.
+    Box::pin(execute_inner(state, catalog, webhooks, providers, access, headers, request))
+}
+
+async fn execute_inner(
     state: AppState,
     catalog: Arc<CatalogStore>,
     webhooks: Option<Arc<WebhookConfig>>,
