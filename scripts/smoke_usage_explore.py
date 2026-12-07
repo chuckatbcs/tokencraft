@@ -16,6 +16,15 @@ WINDOW = {"from": "2025-10-06", "to": "2025-10-08"}
 EXACT = "9007199254740995"
 
 
+def admit_usage_donor(port, credential):
+    quote, _ = call(port, "/v1/quotes/scoped?client_ref=client-a", 200, headers=credential, method="POST",
+                    body={"model": "runtime_image", "workload": {"kind": "image", "count": 1, "aspect_ratio": "4:3"}})
+    donor, _ = call(port, "/v1/requests", 202, method="POST",
+                    headers=credential | {"Idempotency-Key": "usage-drivers-fixture"},
+                    body={"quote_id": quote["id"], "input": quote["input"], "client_ref": "client-a"})
+    return donor["id"]
+
+
 def seed(sql, account, project, sibling, key, apostrophe_key, donor):
     sql("""
         WITH fixtures(n, project_id, client, app, keyed, estimated, day) AS (
@@ -78,12 +87,8 @@ def verify(gateway, directory, settings, session, account, project):
         apostrophe_label = "'=2+2"
         apostrophe_key = issue(apostrophe_label, ["usage:read"], "client-b")
         credential = bearer(key)
-        quote, _ = call(port, "/v1/quotes/scoped?client_ref=client-a", 200, headers=credential, method="POST",
-                        body={"model": "runtime_image", "workload": {"kind": "image", "count": 1, "aspect_ratio": "4:3"}})
-        donor, _ = call(port, "/v1/requests", 202, method="POST",
-                        headers=credential | {"Idempotency-Key": "usage-drivers-fixture"},
-                        body={"quote_id": quote["id"], "input": quote["input"], "client_ref": "client-a"})
-        seed(sql, account, project, other["id"], key, apostrophe_key, donor["id"])
+        donor = admit_usage_donor(port, credential)
+        seed(sql, account, project, other["id"], key, apostrophe_key, donor)
 
         def request(filters=None, *, expected=200, auth=session, csv_export=False, target_scope=scope):
             query = urlencode({**target_scope, **WINDOW, **(filters or {})})

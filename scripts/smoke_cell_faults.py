@@ -27,6 +27,24 @@ FORWARDED = {"X-Forwarded-For": "192.0.2.42"}
 PIXELS = square_png((35, 95, 210))
 
 
+def submit_burst_image(port, headers, body):
+    for attempt in range(3):
+        status, receipt, response = call(port, "/v1/image", (200, 202, 503), headers=headers,
+                                         method="POST", body=body, include_status=True)
+        if status in (200, 202):
+            assert isinstance(receipt, dict) and "id" in receipt, "Image admission returned no receipt"
+            return receipt
+        error = receipt.get("error", {}) if isinstance(receipt, dict) else {}
+        code = error.get("code") if isinstance(error, dict) else None
+        retry_after = response.get_all("Retry-After")
+        assert code == "database_busy" and retry_after == ["2"] and "Location" not in response, (
+            code, retry_after,
+        )
+        if attempt == 2:
+            raise RuntimeError("Image admission was still database_busy after two retries")
+        sleep(int(retry_after[0]))
+
+
 @contextmanager
 def serve(server):
     with server:
@@ -343,19 +361,20 @@ def run(gateway, directory, settings, session, account, project):
         offsets = {path: path.stat().st_size for path in logs}
         bucket.hold.set()
 
-        def image(index, model, port=forward_port):
+        def image(index, model, port=forward_port, *, burst=False):
             headers = {**media_key, "Idempotency-Key": f"stress-media-{index}"}
+            body = {"model": model, "task": "text_to_image", "prompt": "fixture pixels",
+                    "count": 1, "aspect_ratio": "1:1"}
+            if burst:
+                return submit_burst_image(port, headers, body)
             receipt, _ = call(port, "/v1/image", (200, 202), headers=headers,
-                              method="POST", body={
-                                  "model": model, "task": "text_to_image", "prompt": "fixture pixels",
-                                  "count": 1, "aspect_ratio": "1:1",
-                              })
+                              method="POST", body=body)
             return receipt
 
         slow = image(0, "slow")
         assert adapters["slow"].started.wait(5)
         with ThreadPoolExecutor(max_workers=12) as executor:
-            media = list(executor.map(lambda i: image(i, ["media-a", "media-b"][i % 2]), range(1, 13)))
+            media = list(executor.map(lambda i: image(i, ["media-a", "media-b"][i % 2], burst=True), range(1, 13)))
             eventually(lambda: bucket.stalled_uploads() >= 3, "three pending artifact uploads", 10)
             wait_for_status(forward_port, slow, media_key, "awaiting_reconciliation", 8)
             signals, _ = call(worker_port, "/internal/capacity", 200, headers=health)

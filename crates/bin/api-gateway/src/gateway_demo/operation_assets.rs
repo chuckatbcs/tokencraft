@@ -1,4 +1,4 @@
-use axum::{body::to_bytes, extract::{Path, Query, Request, State}, http::{HeaderMap, StatusCode}, Extension, Json};
+use axum::{body::{to_bytes, Bytes}, extract::{Path, Query, Request, State}, http::{HeaderMap, StatusCode}, Extension, Json};
 use chrono::{DateTime, Utc};
 use db_queries::gateway_requests::{artifacts as stored_artifacts, assets as stored_uploads, RequestScope};
 use ids::{GatewayAssetId, GatewayRequestId};
@@ -16,7 +16,7 @@ use super::read_capacity::{input_asset_read, ReadCapacity};
 use super::CLIENT_REF;
 use crate::{error::{ApiError, ApiResult}, state::AppState};
 
-const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 const CHECKSUM: &str = "x-tokencraft-content-sha256";
 static UPLOAD_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -84,7 +84,48 @@ pub(super) async fn upload(
     if bytes.len() != byte_length || digest(&bytes) != sha256 {
         return Err(invalid());
     }
-    let image_dimensions = if content_type.starts_with("image/") {
+    let asset = prepare_upload(&runtime, scope, content_type, sha256.to_owned(), bytes).await?;
+    let mut tx = state.pool.begin().await?;
+    access.lock_mutation_subject(&mut tx).await?;
+    access.lock_submission_authority(&mut tx).await?;
+    let receipt = asset.save(&mut tx, scope).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(receipt)))
+}
+
+pub(super) struct PreparedUpload {
+    id: GatewayAssetId,
+    content_type: String,
+    byte_length: i32,
+    sha256: String,
+    dimensions: Option<(i32, i32)>,
+    payload: Vec<u8>,
+}
+
+impl PreparedUpload {
+    pub(super) async fn save(self, tx: &mut sqlx::PgConnection, scope: RequestScope<'_>) -> ApiResult<UploadReceipt> {
+        let saved = stored_uploads::save(tx, stored_uploads::NewAsset {
+            scope, id: &self.id, content_type: &self.content_type, byte_length: self.byte_length,
+            sha256: &self.sha256, image_dimensions: self.dimensions, payload: &self.payload,
+        }).await?.ok_or(ApiError::ActiveRequestLimit { retry_after_seconds: None })?;
+        Ok(UploadReceipt {
+            id: saved.id, content_type: self.content_type, byte_length: self.byte_length, sha256: self.sha256,
+            expires_at: saved.expires_at, retained_at: saved.retained_at,
+            image_width: self.dimensions.map(|(width, _)| width),
+            image_height: self.dimensions.map(|(_, height)| height),
+        })
+    }
+}
+
+pub(super) async fn prepare_upload(
+    runtime: &ProviderRuntime, scope: RequestScope<'_>, content_type: &str, sha256: String, bytes: Bytes,
+) -> ApiResult<PreparedUpload> {
+    let length = bytes.len();
+    let invalid = || ApiError::BadRequest("asset bytes do not match their type, length or digest".into());
+    if !upload_type(content_type) || !(1..=MAX_UPLOAD_BYTES).contains(&length) {
+        return Err(invalid());
+    }
+    let dimensions = if content_type.starts_with("image/") {
         Some(crate::image_input::process(bytes.clone(), Some(content_type.to_owned()), |_, image| {
             Ok((image.width() as i32, image.height() as i32))
         }).await?)
@@ -94,24 +135,16 @@ pub(super) async fn upload(
         }
         None
     };
-    let asset_id = GatewayAssetId::generate();
-    let field = upload_label(scope, content_type, sha256);
-    let payload = runtime.payloads.seal(asset_id.as_str(), &field, bytes.into())
+    let id = GatewayAssetId::generate();
+    let field = upload_label(scope, content_type, &sha256);
+    let payload = runtime.payloads.seal(id.as_str(), &field, bytes.into())
         .ok_or_else(|| ApiError::Internal("could not seal the asset".into()))?;
-    let mut tx = state.pool.begin().await?;
-    access.lock_mutation_subject(&mut tx).await?;
-    access.lock_submission_authority(&mut tx).await?;
-    let byte_length = byte_length as i32;
-    let saved = stored_uploads::save(&mut tx, stored_uploads::NewAsset {
-        scope, id: &asset_id, content_type, byte_length, sha256, image_dimensions, payload: &payload,
-    }).await?.ok_or(ApiError::ActiveRequestLimit { retry_after_seconds: None })?;
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(UploadReceipt {
-        id: saved.id, content_type: content_type.into(), byte_length, sha256: sha256.into(),
-        expires_at: saved.expires_at, retained_at: saved.retained_at,
-        image_width: image_dimensions.map(|(width, _)| width),
-        image_height: image_dimensions.map(|(_, height)| height),
-    })))
+    Ok(PreparedUpload { id, content_type: content_type.into(), byte_length: length as i32, sha256, dimensions, payload })
+}
+
+pub(super) fn upload_type(mime: &str) -> bool {
+    [InputKind::SourceImage, InputKind::ReferenceAudio, InputKind::ReferenceVideo, InputKind::Document]
+        .into_iter().any(|kind| kind.accepts(mime))
 }
 
 #[utoipa::path(
@@ -150,10 +183,7 @@ pub(super) async fn metadata(
 
 fn upload_metadata(headers: &HeaderMap) -> ApiResult<(&str, usize, &str)> {
     let invalid = || ApiError::BadRequest("asset upload requires a valid content type, length and SHA-256".into());
-    let content_type = single_header(headers, "content-type")?.filter(|mime| {
-        [InputKind::SourceImage, InputKind::ReferenceAudio, InputKind::ReferenceVideo, InputKind::Document]
-            .into_iter().any(|kind| kind.accepts(mime))
-    }).ok_or_else(invalid)?;
+    let content_type = single_header(headers, "content-type")?.filter(|mime| upload_type(mime)).ok_or_else(invalid)?;
     let byte_length = single_header(headers, "content-length")?.and_then(|value| value.parse().ok())
         .filter(|size| (1..=MAX_UPLOAD_BYTES).contains(size)).ok_or_else(invalid)?;
     let sha256 = single_header(headers, CHECKSUM)?

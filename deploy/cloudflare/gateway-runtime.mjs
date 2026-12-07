@@ -14,6 +14,24 @@ export function stagesStripeCheckout(mode) {
   throw new Error("Unknown Cloudflare Stripe checkout setting");
 }
 
+function storageCraftRuntime(env) {
+  const origin = env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN;
+  if (!origin) return {};
+  const secret = env.TOKENCRAFT_STORAGE_CRAFT_APP_SECRET;
+  const accessId = env.TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID;
+  const accessSecret = env.TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET;
+  if (!secret) throw new Error("Storage Craft app secret is missing");
+  if (Boolean(accessId) !== Boolean(accessSecret)) throw new Error("Provide both Storage Craft Access bindings");
+  return {
+    TOKENCRAFT_STORAGE_CRAFT_ORIGIN: origin,
+    TOKENCRAFT_STORAGE_CRAFT_APP_SECRET: secret,
+    ...(accessId && {
+      TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID: accessId,
+      TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET: accessSecret,
+    }),
+  };
+}
+
 function stripeRuntime(env) {
   if (!stagesStripeCheckout(env.TOKENCRAFT_STRIPE_CHECKOUT)) return {};
   const secrets = {};
@@ -63,6 +81,7 @@ export function gatewayRuntime(env) {
         TOKENCRAFT_MCP_CLIENTS: env.TOKENCRAFT_MCP_CLIENTS,
       }),
       ...stripeRuntime(env),
+      ...storageCraftRuntime(env),
       ...(env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS === "true" && {
         TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: "true",
       }),

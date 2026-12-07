@@ -56,6 +56,35 @@ test("project sections keep scope and an in-progress key form when switching sec
   await expect(page.getByRole("combobox", { name: "Project", exact: true })).toContainText("Video production");
 });
 
+test("Storage Craft picker returns to the same project and input client", async ({ page }) => {
+  await mockWorkspace(page);
+  await page.route("**/v1/features", route => route.fulfill({ json: { byok: true, workflows: true, storage_craft_import: true } }));
+  await page.route("**/v1/assets?*", route => route.fulfill({ json: {
+    client_ref: route.request().headers()["x-tokencraft-client-ref"] ?? null, items: [], next_before: null,
+  } }));
+  const library = `${workspace}/requests/library?project_id=${project}&library_view=inputs`;
+  const picker = "https://storage.example.test/connect?app=tokencraft&intent=pick&state=fixture";
+  await page.route("**/v1/assets/import/storage-craft?*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    expect(request.method()).toBe("POST");
+    expect(url.searchParams.get("account_id")).toBe(account);
+    expect(url.searchParams.get("project_id")).toBe(project);
+    expect(request.headers()["x-tokencraft-client-ref"]).toBe("studio-client");
+    return route.fulfill({ json: { authorization_url: picker } });
+  });
+  await page.route(picker, route => route.fulfill({ status: 303, headers: {
+    Location: `http://127.0.0.1:4193${library}&storage_import=complete`,
+  } }));
+  await page.goto(library);
+  await page.getByLabel("Client reference").fill("studio-client");
+  await page.getByRole("button", { name: "Apply client" }).click();
+  await page.getByRole("button", { name: "Import from Storage Craft" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Storage Craft files imported." })).toBeVisible();
+  await expect(page.getByLabel("Client reference")).toHaveValue("studio-client");
+  await expect(page).toHaveURL(library);
+});
+
 test("chat presets save immutable revisions and open a pinned revision in Playground", async ({ page }) => {
   await mockWorkspace(page);
   const initial = { slug: "review-bot", revision: 1, created_at: "2026-01-01T12:00:00Z",

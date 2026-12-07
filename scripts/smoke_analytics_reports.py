@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
 from smoke_account_usage import bearer, project_fixture_database
-from smoke_usage_explore import EXACT, WINDOW, seed
+from smoke_usage_explore import EXACT, WINDOW, admit_usage_donor, seed
 from smoke_workflow_contract import assert_private_response, call, provision, rehearse, setup_api
 
 
@@ -31,7 +31,8 @@ def verify(gateway, directory, settings, session, account, project):
         scoped_key = issue("client-a", ["usage:read"])
         other_key = issue("client-b", ["usage:read"])
         submit_only = issue("client-a", ["requests:submit"])
-        seed(sql, account, project, other["id"], scoped_key, other_key)
+        donor = admit_usage_donor(port, bearer(submit_only))
+        seed(sql, account, project, other["id"], scoped_key, other_key, donor)
 
         email = f"analytics-{token_hex(8)}@example.test"
         member, _, _ = provision(port, email=email)

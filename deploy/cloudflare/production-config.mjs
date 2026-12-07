@@ -59,6 +59,7 @@ console.log(JSON.stringify({
     TOKENCRAFT_MCP_CLIENTS: JSON.stringify(mcpClients),
     TOKENCRAFT_ARTCRAFT_ISSUER: "https://auth.craft.ing/realms/artcraft",
     TOKENCRAFT_ARTCRAFT_CLIENT_ID: "craft-tokencraft",
+    TOKENCRAFT_STORAGE_CRAFT_ORIGIN: process.env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN || undefined,
   },
   triggers: { crons: busyGateway ? ["* * * * *"] : [] },
   ...(busyGateway && { observability: { enabled: true, logs: { invocation_logs: false } } }),
