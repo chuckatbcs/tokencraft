@@ -683,8 +683,7 @@ pub(super) async fn complete(
     headers: HeaderMap,
     body: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Response, ChatError> {
-    // Keep the shared admission future out of the handler's stack frame.
-    Box::pin(execute(
+    execute(
         state,
         catalog,
         webhooks,
@@ -692,7 +691,7 @@ pub(super) async fn complete(
         access,
         headers,
         WireRequest::Chat(body),
-    ))
+    )
     .await
 }
 

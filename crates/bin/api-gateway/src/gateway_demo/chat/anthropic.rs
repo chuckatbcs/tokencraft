@@ -381,7 +381,7 @@ pub(in crate::gateway_demo) async fn create(
     headers: HeaderMap,
     body: Result<Json<CreateMessage>, JsonRejection>,
 ) -> Response {
-    match Box::pin(super::execute(state, catalog, webhooks, providers, access, headers, WireRequest::Anthropic(body))).await {
+    match super::execute(state, catalog, webhooks, providers, access, headers, WireRequest::Anthropic(body)).await {
         Ok(response) => response,
         Err(error) => error.anthropic_response(),
     }
