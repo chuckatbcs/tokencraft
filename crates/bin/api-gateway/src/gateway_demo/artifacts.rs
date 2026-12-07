@@ -384,12 +384,13 @@ impl ArtifactRead {
         authority: Option<&Access>,
         query: impl AsyncFnOnce(&mut sqlx::PgConnection) -> ApiResult<T>,
     ) -> ApiResult<T> {
+        // Keep the scoped read futures out of the nested artifact admission frames.
         if matches!(self, Self::ReusableInput) {
-            input_asset_read(pool, query).await
+            Box::pin(input_asset_read(pool, query)).await
         } else if let Some(authority) = authority {
-            content_delivery(pool, authority, async |connection, _| query(connection).await).await
+            Box::pin(content_delivery(pool, authority, async |connection, _| query(connection).await)).await
         } else {
-            content_read(pool, query).await
+            Box::pin(content_read(pool, query)).await
         }
     }
 }
