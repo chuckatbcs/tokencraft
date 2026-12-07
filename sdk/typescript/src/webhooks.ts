@@ -64,7 +64,8 @@ export async function verifyBudgetWebhook(
   const reserved = budgetNanos(data.reserved_usd_nanos);
   const threshold = data.threshold_percent;
   if (type !== "budget.threshold_reached" || event.sequence !== 1 || !hasIdPrefix(data.project_id, "proj_") || !subject || !window
-      || typeof data.budget_alert_id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(data.budget_alert_id)
+      || typeof data.budget_alert_id !== "string"
+      || !/^(?:bal_[0-7][0-9a-hjkmnp-tv-z]{25}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(data.budget_alert_id)
       || limit === null || reserved === null || reserved > limit || (threshold !== 80 && threshold !== 100)
       || reserved * 100n < limit * BigInt(threshold)) {
     throw invalidPayload();

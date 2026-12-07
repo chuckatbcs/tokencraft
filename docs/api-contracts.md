@@ -8,6 +8,12 @@ The hosted console publishes its release contract at `/openapi.json` and `/docs/
 
 The [hosted release check](deployment.md#run-behind-an-https-ingress) compares all three contract URLs and confirms that the console's `/v1/` proxy reaches a protected route from the release. A passing readiness probe alone establishes service readiness. Contract and routing checks establish release alignment.
 
+## Entity IDs
+
+TokenCraft generates opaque IDs such as `usr_4m7q2h9x5k3d8t6way0vc1sbne` and `req_4m7q2h9x5k3d8t6way0vc1sbne`. The prefix identifies the entity type. The 26-character suffix encodes cryptographically random data in lowercase Crockford Base32. Store and send the exact string returned by the API. Use timestamps for chronology and the supplied cursors for pagination.
+
+Previously issued identifiers remain valid, including `user_` identifiers and the older forms of report IDs, top-up IDs, and export cursors. External identifiers and protocol-specific tokens retain their documented formats.
+
 ## Organization access
 
 Organization-scoped sessions, account and project API keys, workflow app keys, delegated MCP credentials, and invitations require an active organization. Suspended, closed, and soft-deleted organizations deny new access. Workers can finish requests and workflow runs admitted before the change. User identity routes remain available for signing in and managing sessions.
@@ -183,7 +189,7 @@ Every credential issued to the principal shares its guardrail, including workloa
 
 Saved reports require a dashboard session with Usage access. List them at `GET /v1/analytics/reports` in the active account and project. Follow `next_after` with `after` to page. Open a report at `GET /v1/analytics/reports/{id}`. Each report stores configuration and a revision. The underlying observations always come from authorized Usage reads.
 
-To create a report, generate `report_` followed by 32 lowercase hexadecimal digits and send `PUT /v1/analytics/reports/{id}` with `expected_revision: 0`, a label, a specification, and `visibility: "private"` or `"project"`. Project sharing requires an unbound client scope, and project readers can copy a shared report. The creator can edit or remove it. Supply the current revision when saving or deleting. Retrying the same write with its original ID and revision recovers the committed result while that revision is current. A stale change returns `409`. Removal clears the saved configuration and reserves the retired ID.
+To create a report, encode 16 random bytes as 26 lowercase Crockford Base32 characters and prepend `report_`. The first digit is `0` through `7`. Send `PUT /v1/analytics/reports/{id}` with `expected_revision: 0`, a label, a specification, and `visibility: "private"` or `"project"`. The API also accepts the existing 32-digit hexadecimal form. Project sharing requires an unbound client scope, and project readers can copy a shared report. The creator can edit or remove it. Supply the current revision when saving or deleting. Retrying the same write with its original ID and revision recovers the committed result while that revision is current. A stale change returns `409`. Removal clears the saved configuration and reserves the retired ID.
 
 Apply migration `0165` and reapply runtime database grants before deploying the API for saved reports. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
 

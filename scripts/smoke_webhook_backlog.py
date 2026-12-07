@@ -235,8 +235,9 @@ def verify(gateway, directory, settings, session, account, project, case):
             second, _ = call(api, base + scope + f"&before={first['next_before']}", 200, headers=session)
             assert len(second["items"]) == 3 and second.get("next_before") is None
             items = first["items"] + second["items"]
-            ids = [item["id"] for item in items]
-            assert ids == sorted(set(ids), reverse=True)
+            order = [(datetime.fromisoformat(item["occurred_at"]), item["id"]) for item in items]
+            assert order == sorted(order, reverse=True)
+            assert len({item["id"] for item in items}) == len(items)
             assert {item["request_id"] for item in items} == requests
             assert all(item["state"] == "pending" and item["next_attempt_at"] == item["available_at"]
                        for item in items)

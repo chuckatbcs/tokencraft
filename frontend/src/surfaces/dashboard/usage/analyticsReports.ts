@@ -34,9 +34,15 @@ export type SaveReport = Pick<SavedReport, "label" | "visibility" | "spec"> & { 
 type Page = { reports: SavedReport[]; next_after: string | null };
 
 const root = "/v1/analytics/reports";
-const idPattern = /^report_[a-f0-9]{32}$/;
+const idPattern = /^report_(?:[a-f0-9]{32}|[0-7][0-9a-hjkmnp-tv-z]{25})$/;
 export const validReportId = (id: string) => idPattern.test(id);
-export const newReportId = () => `report_${crypto.randomUUID().replaceAll("-", "")}`;
+
+export function newReportId() {
+  const alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
+  const random = crypto.getRandomValues(new Uint8Array(26));
+  random[0] &= 7;
+  return `report_${Array.from(random, (byte) => alphabet[byte & 31]).join("")}`;
+}
 
 function path(scope: ProjectScope, id?: string, after?: string) {
   if (id !== undefined && !validReportId(id)) {

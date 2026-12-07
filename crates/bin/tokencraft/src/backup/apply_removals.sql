@@ -8,7 +8,7 @@ CREATE TEMP TABLE content_checkpoint (
     succeeded_at timestamptz,
     failed_at timestamptz,
     canceled_at timestamptz,
-    event_id text NOT NULL UNIQUE CHECK (event_id ~ '^evt_[a-f0-9]{32}$'),
+    event_id text NOT NULL UNIQUE CHECK (event_id ~ '^evt_([0-7][0-9a-hjkmnp-tv-z]{25}|[a-f0-9]{32})$'),
     CHECK (num_nonnulls(succeeded_at, failed_at, canceled_at) = 1)
 );
 \copy content_checkpoint FROM 'removals.csv' CSV

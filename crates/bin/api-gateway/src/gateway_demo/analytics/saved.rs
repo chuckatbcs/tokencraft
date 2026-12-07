@@ -112,11 +112,11 @@ async fn session_access(
 }
 
 fn check_id(id: &str) -> ApiResult<()> {
-    let valid = id.strip_prefix("report_").is_some_and(|suffix| {
+    let valid = id_core::is_crockford_id(id, "report") || id.strip_prefix("report_").is_some_and(|suffix| {
         suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     });
     if !valid {
-        return Err(ApiError::BadRequest("use report_ followed by 32 lowercase hexadecimal digits".into()));
+        return Err(ApiError::BadRequest("use report_ followed by 26 lowercase Crockford Base32 characters or a legacy report ID".into()));
     }
     Ok(())
 }
@@ -192,7 +192,7 @@ pub(in crate::gateway_demo) async fn get(
     put, path = "/v1/analytics/reports/{id}", operation_id = "saveAnalyticsReport", tag = "analytics",
     summary = "Create or update a saved Usage configuration",
     description = "Use a client-generated report ID with expected_revision zero. Retry an interrupted save with the same ID and body. The creator can edit a report at its current revision. Sharing requires an unbound project session.",
-    security(("session_cookie" = [])), params(("id" = String, Path, description = "report_ followed by 32 lowercase hexadecimal digits."), ScopeQuery),
+    security(("session_cookie" = [])), params(("id" = String, Path, description = "report_ followed by 26 lowercase Crockford Base32 characters. Legacy report IDs are also accepted."), ScopeQuery),
     request_body = Save,
     responses((status = 200, description = "Saved revision or recovered write.", body = View),
         (status = 201, description = "Saved report created.", body = View),

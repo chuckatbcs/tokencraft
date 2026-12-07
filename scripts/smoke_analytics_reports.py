@@ -4,7 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from secrets import token_hex
+from secrets import choice, token_hex
 from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
@@ -55,7 +55,8 @@ def verify(gateway, directory, settings, session, account, project):
         body = {"spec": spec, "visibility": "private", "label": "Usage review", "expected_revision": 0}
 
         def report_id():
-            return "report_" + token_hex(16)
+            base32 = "0123456789abcdefghjkmnpqrstvwxyz"
+            return "report_" + choice(base32[:8]) + "".join(choice(base32) for _ in range(25))
 
         def write(identifier, value, status, *, headers=session, target=query):
             result, response = call(port, f"{root}/{identifier}{target}", status, method="PUT",
@@ -68,7 +69,7 @@ def verify(gateway, directory, settings, session, account, project):
             assert_private_response(response)
             return value
 
-        private_id, shared_id = report_id(), report_id()
+        private_id, shared_id = report_id(), "report_" + token_hex(16)
         private = write(private_id, body, 201)
         assert write(private_id, body, 200) == private
         assert read(private_id, 200) == private

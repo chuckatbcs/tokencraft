@@ -41,7 +41,7 @@ pub struct UserAuditLogItem {
   #[schema(value_type = String, example = "uaudit_01j9…")]
   pub id: UserAuditLogId,
   pub event: String,
-  #[schema(value_type = Option<String>, example = "user_01j9…")]
+  #[schema(value_type = Option<String>, example = "usr_4m7q2h9x5k3d8t6way0vc1sbne")]
   pub actor_user_id: Option<UserId>,
   pub target_type: Option<String>,
   pub target_id: Option<String>,
@@ -75,9 +75,9 @@ pub struct AccountAuditLogItem {
   #[schema(value_type = String, example = "aaudit_01j9…")]
   pub id: AccountAuditLogId,
   pub event: String,
-  #[schema(value_type = Option<String>, example = "user_01j9…")]
+  #[schema(value_type = Option<String>, example = "usr_4m7q2h9x5k3d8t6way0vc1sbne")]
   pub actor_user_id: Option<UserId>,
-  #[schema(value_type = Option<String>, example = "user_01j9…")]
+  #[schema(value_type = Option<String>, example = "usr_4m7q2h9x5k3d8t6way0vc1sbne")]
   pub user_id: Option<UserId>,
   pub target_type: Option<String>,
   pub target_id: Option<String>,

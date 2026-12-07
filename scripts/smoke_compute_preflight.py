@@ -16,7 +16,7 @@ from time import monotonic, sleep
 from urllib.parse import urlencode
 
 from smoke_cell_faults import serve
-from smoke_workflow_contract import HOST, MONITOR, call, loopback_port, ready, rehearse, service
+from smoke_workflow_contract import HOST, MONITOR, call, loopback_port, rehearse, service, setup_api, setup_gateway_role
 
 
 MANIFEST_HEADER = "X-TokenCraft-Deployment-Manifest-Sha256"
@@ -92,8 +92,6 @@ class InterruptedGatewayResponse(BaseHTTPRequestHandler):
 
 
 def verify(gateway, directory, settings, session, account, _project):
-    api_port, worker_port = loopback_port(), loopback_port()
-    gateway_origin = f"http://{HOST}:{api_port}"
     with ExitStack() as stack:
         servers = {}
         credentials = {}
@@ -125,12 +123,11 @@ def verify(gateway, directory, settings, session, account, _project):
         bindings.write_text(json.dumps({"version": 1, "cell": "fixture", "bindings": [{
             "name": "preflight-pool", "allowed_locations": [region], "targets": targets,
         }]}))
-        env = dict(settings, **credentials, APP_BASE_URL=f"http://localhost:{api_port}",
-                   API_GATEWAY_PORT=str(api_port), TOKENCRAFT_CORE_CATALOG=str(catalog),
-                   TOKENCRAFT_LOCAL_CHAT_BINDINGS=str(bindings))
-        stack.enter_context(service("preflight-api", [gateway], directory, env, lambda: ready(api_port)))
-        worker = dict(env, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
-        stack.enter_context(service("preflight-worker", [gateway], directory, worker, lambda: ready(worker_port)))
+        fixture = dict(settings, **credentials, TOKENCRAFT_CORE_CATALOG=str(catalog),
+                       TOKENCRAFT_LOCAL_CHAT_BINDINGS=str(bindings))
+        api_port, env = stack.enter_context(setup_api(gateway, directory, fixture))
+        stack.enter_context(setup_gateway_role(gateway, directory, env, "worker"))
+        gateway_origin = f"http://{HOST}:{api_port}"
 
         config = directory / "preflight.json"
         plan = {"version": 1, "revision": "fixture-v1", "gateway_origin": gateway_origin,

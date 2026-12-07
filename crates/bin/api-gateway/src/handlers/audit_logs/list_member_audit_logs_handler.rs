@@ -19,7 +19,7 @@ use crate::state::AppState;
   security(("session_cookie" = [])),
   params(
     ("account_id" = String, Path, description = "Account id (`acct_…`)"),
-    ("user_id" = String, Path, description = "The member's user id (`user_…`)"),
+    ("user_id" = String, Path, description = "The member's user ID"),
     PageParams
   ),
   responses(

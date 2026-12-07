@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -385,6 +386,7 @@ def rehearse(args, folder, stack):
     saved_artifact, = artifact_files(saved_artifacts, completed)
     assert saved_artifact.read_bytes() == original_artifact.read_bytes()
     run(pg / "pg_dump", "--format=custom", "--file", dump, "postgres", settings=pg_env)
+    storage_namespace = psql("SELECT id FROM public.gateway_artifact_namespace WHERE singleton") if baseline_schema < 205 else None
     migration = run(args.candidate_admin, "migrate", "--pause-admissions", settings=owner)
     assert migration.endswith("\nadmissions: paused"), migration
     grant()
@@ -469,6 +471,15 @@ def rehearse(args, folder, stack):
     )
     assert versions == ",".join(map(str, expected))
     assert psql(payload) == legacy_hex
+    if latest >= 205:
+        assert psql("SELECT public.crockford_entity_id('usr', '550e8400-e29b-41d4-a716-446655440000')") == (
+            "usr_2n1t201rmv87aae5j4csam8000")
+        namespace, storage = psql(
+            "SELECT id, legacy_storage_prefix FROM public.gateway_artifact_namespace WHERE singleton"
+        ).split("|")
+        assert re.fullmatch(r"ans_[0-7][0-9a-hjkmnp-tv-z]{25}", namespace)
+        if storage_namespace is not None:
+            assert storage == storage_namespace
     if pending is None:
         assert ledger() == before
         print("PASS the same-schema cutover preserved every migration checksum", flush=True)
@@ -544,6 +555,19 @@ def rehearse(args, folder, stack):
         upgraded_only, _ = smoke.call(api, "/v1/requests", 202, method="POST",
                                       headers=upgraded_headers, body=upgraded_body)
         read_image(api, upgraded_only, auth)
+        if latest >= 205:
+            assert re.fullmatch(r"req_[0-7][0-9a-hjkmnp-tv-z]{25}", upgraded_only["id"])
+            new_session, _, _ = smoke.provision(api, email=f"crockford-{token_hex(8)}@example.test")
+            identity, _ = smoke.call(api, "/v1/auth/me", 200, headers=new_session)
+            assert re.fullmatch(r"usr_[0-7][0-9a-hjkmnp-tv-z]{25}", identity["user"]["id"])
+            first = psql(
+                "SELECT id FROM public.gateway_export_events WHERE request_id = "
+                f"'{upgraded_only['id']}' ORDER BY published_seq NULLS LAST, sid LIMIT 1"
+            )
+            assert re.fullmatch(r"evt_[0-7][0-9a-hjkmnp-tv-z]{25}", first)
+            page_path = f"/v1/exports/events?account_id={account}&project_id={project}&after={first}"
+            export_bytes(api, page_path, session)
+            print("PASS new user, request and event IDs and the export cursor use Crockford Base32", flush=True)
         upgraded_handle = psql(handle_query + "'after-upgrade'")
         assert upgraded_handle and upgraded_handle != handle
         replay(api, upgraded_only, upgraded_headers, upgraded_body)

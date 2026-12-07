@@ -1834,6 +1834,9 @@ test("verifies original budget webhook bytes and exact thresholds", async () => 
   const body = Buffer.from(JSON.stringify(event));
   assert.deepEqual(await verifyBudgetWebhook(body, headers(body), secret, { now }), event);
   await assert.rejects(verifyWebhook(body, headers(body), secret, { now }), { code: "payload" });
+  event.data.budget_alert_id = "bal_4m7q2h9x5k3d8t6way0vc1sbne";
+  const crockford = Buffer.from(JSON.stringify(event));
+  assert.deepEqual(await verifyBudgetWebhook(crockford, headers(crockford), secret, { now }), event);
   for (const [period, resets_at] of [["daily", "2026-11-25T00:00:00Z"], ["weekly", "2026-11-30T00:00:00Z"], ["lifetime", null]]) {
     const window = { ...event, data: { ...event.data, period, resets_at } };
     const encoded = Buffer.from(JSON.stringify(window));

@@ -1,13 +1,18 @@
 //! ID minting, validation, and the [`define_id!`] macro. Concrete entity ID types live in
 //! the `ids` crate.
 //!
-//! Generated IDs use a prefix and a 26-character lowercase ULID suffix, such as `user_01j9…`.
+//! Generated IDs use a type prefix and a lowercase Crockford Base32 suffix.
 
+use rand::{rngs::OsRng, RngCore};
 use std::fmt;
 
-/// Mint a fresh id string: `{prefix}_{26-char lowercase Crockford ULID}`.
+const CROCKFORD: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
+/// Mint an opaque ID from 128 bits of operating-system randomness.
 pub fn mint(prefix: &str) -> String {
-    format!("{prefix}_{}", ulid::Ulid::new().to_string().to_lowercase())
+    let mut bytes = [0; 16];
+    OsRng.fill_bytes(&mut bytes);
+    encode(prefix, u128::from_be_bytes(bytes))
 }
 
 /// Encode an existing 128-bit identifier without minting a new identity.
@@ -36,12 +41,22 @@ pub fn encode_uuid(prefix: &str, uuid: &str) -> Option<String> {
     Some(encode(prefix, bits))
 }
 
+/// Check the canonical lowercase encoding of a 128-bit identifier.
+pub fn is_crockford_id(value: &str, prefix: &str) -> bool {
+    value.split_once('_').is_some_and(|(head, suffix)| {
+        head == prefix
+            && suffix.len() == 26
+            && suffix.as_bytes()[0] <= b'7'
+            && suffix.bytes().all(|byte| CROCKFORD.contains(&byte))
+    })
+}
+
 /// Error parsing a prefixed id from an untrusted string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseIdError {
     /// The string didn't start with `{prefix}_`.
     WrongPrefix { expected: &'static str, got: String },
-    /// The part after the prefix wasn't a 26-char Crockford ULID.
+    /// The part after the prefix wasn't a 26-character ID suffix.
     BadUlid { got: String },
 }
 
@@ -51,14 +66,14 @@ impl fmt::Display for ParseIdError {
             Self::WrongPrefix { expected, got } => {
                 write!(f, "expected id with prefix '{expected}_', got '{got}'")
             }
-            Self::BadUlid { got } => write!(f, "id '{got}' does not end in a 26-char ULID"),
+            Self::BadUlid { got } => write!(f, "id '{got}' does not end in a 26-character ID suffix"),
         }
     }
 }
 
 impl std::error::Error for ParseIdError {}
 
-/// Validate that `s` is a well-formed `{prefix}_{ulid}` id.
+/// Validate the historically accepted shape for IDs already issued by TokenCraft.
 pub fn validate(s: &str, prefix: &'static str) -> Result<(), ParseIdError> {
     let rest = s
         .strip_prefix(prefix)
@@ -68,7 +83,6 @@ pub fn validate(s: &str, prefix: &'static str) -> Result<(), ParseIdError> {
             got: s.to_string(),
         })?;
 
-    // A Crockford ULID is 26 chars of lowercase base32 (0-9 a-z after lowercasing).
     if rest.len() != 26 || !rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(ParseIdError::BadUlid { got: s.to_string() });
     }
@@ -78,7 +92,7 @@ pub fn validate(s: &str, prefix: &'static str) -> Result<(), ParseIdError> {
 /// Define a strongly-typed id newtype: `define_id!(pub struct UserId => "user");`.
 ///
 /// The generated type is a transparent newtype over `String` that:
-///   - `generate()`s a fresh `{prefix}_{ulid}`,
+///   - `generate()`s a fresh random ID,
 ///   - parses/validates via `FromStr`,
 ///   - `Display`s / `Serialize`s as the bare string,
 ///   - is a sqlx `Type` (TEXT) so it drops straight into `query_as!` column overrides
@@ -87,7 +101,7 @@ pub fn validate(s: &str, prefix: &'static str) -> Result<(), ParseIdError> {
 /// `serde` and `sqlx` must be dependencies of the crate that invokes this macro (the `ids` crate).
 #[macro_export]
 macro_rules! define_id {
-  ($(#[$doc:meta])* $vis:vis struct $name:ident => $prefix:literal) => {
+  ($(#[$doc:meta])* $vis:vis struct $name:ident => $prefix:literal $(, legacy $legacy:literal)?) => {
     $(#[$doc])*
     #[derive(
       Clone, PartialEq, Eq, PartialOrd, Ord, Hash,
@@ -101,7 +115,7 @@ macro_rules! define_id {
       /// The id prefix (e.g. `user`).
       pub const PREFIX: &'static str = $prefix;
 
-      /// Generate a fresh, time-ordered id.
+      /// Generate a fresh random ID.
       pub fn generate() -> Self {
         Self($crate::mint($prefix))
       }
@@ -126,6 +140,11 @@ macro_rules! define_id {
     impl ::std::str::FromStr for $name {
       type Err = $crate::ParseIdError;
       fn from_str(s: &str) -> ::std::result::Result<Self, Self::Err> {
+        $(
+          if $crate::validate(s, $legacy).is_ok() {
+            return Ok(Self(s.to_string()));
+          }
+        )?
         $crate::validate(s, $prefix)?;
         Ok(Self(s.to_string()))
       }
@@ -156,13 +175,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mint_has_prefix_and_26_char_ulid() {
-        let id = mint("user");
-        assert!(id.starts_with("user_"));
-        let (_, ulid) = id.split_once('_').unwrap();
-        assert_eq!(ulid.len(), 26);
-        assert_eq!(ulid, ulid.to_lowercase());
-        assert!(validate(&id, "user").is_ok());
+    fn mint_uses_the_full_crockford_range() {
+        let ids: std::collections::HashSet<_> = (0..128).map(|_| mint("usr")).collect();
+        assert_eq!(ids.len(), 128);
+        assert!(ids.iter().all(|id| is_crockford_id(id, "usr")));
+        assert!(ids.iter().any(|id| id.as_bytes()[4] > b'0'));
+    }
+
+    #[test]
+    fn canonical_crockford_rejects_ambiguous_characters_and_overflow() {
+        assert!(is_crockford_id("usr_7zzzzzzzzzzzzzzzzzzzzzzzzz", "usr"));
+        assert!(!is_crockford_id("usr_8zzzzzzzzzzzzzzzzzzzzzzzzz", "usr"));
+        assert!(!is_crockford_id("usr_0ooooooooooooooooooooooooo", "usr"));
     }
 
     #[test]

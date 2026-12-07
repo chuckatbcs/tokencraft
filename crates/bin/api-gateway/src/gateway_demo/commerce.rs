@@ -11,8 +11,8 @@ use axum::{
 use db_queries::gateway_checkout::{
     self as store, ClaimedEvent, ClaimedLink, ClaimedRefund, Event, NewTopup, RefundHold, Topup,
 };
+use ids::GatewayCheckoutTopupId;
 use payment_providers::{Attempt, Capture, Processor, RefundRequest};
-use rand::RngCore;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -651,13 +651,12 @@ pub(super) async fn create(
                 })?,
                 None => checkout.processors[0].as_ref(),
             };
-            let mut bytes = [0; 16];
-            rand::rngs::OsRng.fill_bytes(&mut bytes);
+            let id = GatewayCheckoutTopupId::generate();
             let mut tx = owner.begin_write(&checkout).await?;
             let row = store::record(
                 &mut tx,
                 NewTopup {
-                    id: &hex::encode(bytes),
+                    id: id.as_str(),
                     account,
                     intent: &intent,
                     processor: processor.provider().id,

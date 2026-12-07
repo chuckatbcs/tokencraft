@@ -9,7 +9,7 @@ pub use id_core::ParseIdError;
 
 // ── Identity & access ──
 define_id!(pub struct AccountId => "acct");
-define_id!(pub struct UserId => "user");
+define_id!(pub struct UserId => "usr", legacy "user");
 define_id!(pub struct SsoConnectionId => "sso");
 define_id!(pub struct AccountMemberId => "mem");
 define_id!(pub struct InvitationId => "inv");
@@ -32,6 +32,7 @@ define_id!(pub struct GatewayWebhookSubscriptionId => "whs");
 define_id!(pub struct GatewayWebhookDeliveryId => "whd");
 define_id!(pub struct GatewayExportId => "exp");
 define_id!(pub struct GatewayArchiveId => "arc");
+define_id!(pub struct GatewayCheckoutTopupId => "topup");
 
 define_id!(pub struct WorkflowId => "wf");
 define_id!(pub struct WorkflowRunId => "wfr");
@@ -92,9 +93,15 @@ mod tests {
 
   #[test]
   fn generate_has_prefix() {
-    assert!(UserId::generate().as_str().starts_with("user_"));
+    assert!(UserId::generate().as_str().starts_with("usr_"));
     assert!(AccountId::generate().as_str().starts_with("acct_"));
-    assert_eq!(UserId::PREFIX, "user");
+    assert_eq!(UserId::PREFIX, "usr");
+  }
+
+  #[test]
+  fn keeps_the_original_id_for_existing_users() {
+    let legacy = "user_01m881w0c8np13xfvetqsbk8m0";
+    assert_eq!(UserId::from_str(legacy).unwrap().as_str(), legacy);
   }
 
   #[test]

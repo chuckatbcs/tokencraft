@@ -29,7 +29,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-EVENT_ID = re.compile(r"evt_[a-f0-9]{32}")
+EVENT_ID = re.compile(r"evt_(?:[0-7][0-9a-hjkmnp-tv-z]{25}|[a-f0-9]{32})")
 HTTP_DATE = re.compile(
     r"(?:[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4}|[A-Z][a-z]+, [0-9]{2}-[A-Z][a-z]{2}-[0-9]{2})"
     r" [0-9]{2}:[0-9]{2}:[0-9]{2} GMT"

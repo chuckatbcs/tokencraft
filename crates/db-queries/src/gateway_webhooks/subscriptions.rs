@@ -126,8 +126,11 @@ pub async fn subscriptions<'e, E: PgExecutor<'e>>(
         Subscription,
         "SELECT id, name, destination_id, client_ref, workflow_app_id, signing_version, signing_rotated_at, created_at, revoked_at, format, sampling_basis_points
          FROM gateway_webhook_subscriptions
-         WHERE account_id = $1 AND project_id = $2 AND ($3::text IS NULL OR id < $3)
-         ORDER BY id DESC LIMIT $4",
+         WHERE account_id = $1 AND project_id = $2
+           AND ($3::text IS NULL OR (created_at, id) < (
+               SELECT cursor.created_at, cursor.id FROM gateway_webhook_subscriptions cursor
+               WHERE cursor.account_id = $1 AND cursor.project_id = $2 AND cursor.id = $3))
+         ORDER BY created_at DESC, id DESC LIMIT $4",
         scope.account.as_str(), scope.project.as_str(), before.map(GatewayWebhookSubscriptionId::as_str), limit,
     )
     .fetch_all(exec)

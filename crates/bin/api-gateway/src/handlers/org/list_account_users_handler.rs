@@ -30,7 +30,7 @@ pub struct UserInfoParams {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AccountUserInfo {
-  #[schema(value_type = String, example = "user_01j9…")]
+  #[schema(value_type = String, example = "usr_4m7q2h9x5k3d8t6way0vc1sbne")]
   pub user_id: UserId,
   pub display_name: Option<String>,
   pub email: String,
