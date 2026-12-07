@@ -96,7 +96,7 @@ test("Usage saves and reopens a shared rolling report, preserving a failed write
   await expect(page.getByRole("alert")).toContainText("The report save was interrupted.");
   await page.getByRole("button", { name: "Retry original change" }).click();
   await expect(page.getByText("Report saved.", { exact: true })).toBeVisible();
-  expect(writes[0].id).toMatch(/^report_[0-9a-f]{32}$/);
+  expect(writes[0].id).toMatch(/^report_[0-7][0-9a-hjkmnp-tv-z]{25}$/);
   expect(writes[1]).toEqual(writes[0]);
   expect(writes[0].body).toEqual({
     label: "Cache review", visibility: "project", expected_revision: 0, spec: {
