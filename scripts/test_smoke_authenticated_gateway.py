@@ -1,12 +1,12 @@
 """Verify the release smoke check withholds the project key until readiness passes."""
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from http.client import HTTPMessage
 from io import StringIO
 import os
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import smoke_authenticated_gateway as smoke
 
@@ -25,6 +25,16 @@ def readiness(*, revision=REVISION, cache_control="no-store", age=None):
 
 
 class RevisionPreflightTest(unittest.TestCase):
+    def test_fal_pilot_requires_a_revision_before_using_a_key(self):
+        args = ["smoke_authenticated_gateway.py", "--api", "https://api.example.test", "--fal-pilot"]
+        with (patch.object(sys, "argv", args), patch.object(smoke, "Gateway") as gateway,
+              redirect_stderr(StringIO()) as stderr):
+            with self.assertRaises(SystemExit) as failure:
+                smoke.main()
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn("requires HTTPS origins and an expected gateway --revision", stderr.getvalue())
+            gateway.assert_not_called()
+
     def test_an_unverified_peer_stops_the_check_before_a_key_is_used(self):
         peers = (readiness(revision="b" * 40), readiness(age="19"), readiness(cache_control=None))
         args = ["smoke_authenticated_gateway.py", "--api", "https://api.example.test",
@@ -108,6 +118,42 @@ class ScopedResponseFreshnessTest(unittest.TestCase):
                 with patch.object(smoke, "HTTPConnection") as connection:
                     connection.return_value.getresponse.return_value = response
                     self.assertEqual(gateway.request("/v1/usage"), (b"{}", headers))
+
+
+class FalPilotSubmissionTest(unittest.TestCase):
+    def test_paid_smoke_pins_cost_and_submits_one_request(self):
+        offer = smoke.FAL_PILOT
+        run = "release-smoke-fixture"
+        usage = {"totals": {"requests": 0}}
+        catalog = {"offers": [{"id": offer.id, "provider": offer.provider,
+                              "adapter": "connector_queue", "upstream_model": offer.upstream_model}]}
+        quoted_input = {"model": offer.model, "provider": offer.provider,
+                        "max_total_usd_nanos": offer.estimated_usd_nanos,
+                        "workload": {"kind": "image", "count": 1, "aspect_ratio": offer.aspect_ratio}}
+        quote = {"id": "quote_fixture", "selected_offer_id": offer.id, "pinned_offer_id": offer.id,
+                 "input": quoted_input, "candidates": [{"offer_id": offer.id, "provider": offer.provider,
+                                                        "estimated_usd_nanos": offer.estimated_usd_nanos}]}
+        receipt = {"id": "req_Fixture", "status_url": "/v1/requests/req_Fixture"}
+        trace = {"TokenCraft-Trace-Id": "test-trace"}
+        gateway = Mock()
+        gateway.json.side_effect = [(usage, {}), (catalog, {}), (quote, {}), (receipt, trace)]
+        with redirect_stdout(StringIO()):
+            smoke.admit(gateway, gateway, run, offer, replay=False)
+        self.assertEqual(gateway.json.call_args_list[-2:], [
+            call(f"/v1/quotes/scoped?pinned_offer_id={offer.id}", body=quoted_input),
+            call("/v1/requests", 202, body={
+                "quote_id": quote["id"], "pinned_offer_id": offer.id, "input": quoted_input,
+                "app_ref": run, "image_prompt": "Synthetic TokenCraft release check",
+            }, idempotency_key=run),
+        ])
+        self.assertEqual(gateway.json.call_count, 4)
+
+        gateway.reset_mock()
+        quote["candidates"][0]["estimated_usd_nanos"] += 1
+        gateway.json.side_effect = [(usage, {}), (catalog, {}), (quote, {})]
+        with self.assertRaisesRegex(RuntimeError, "expected cost"):
+            smoke.admit(gateway, gateway, run, offer, replay=False)
+        self.assertEqual(gateway.json.call_count, 3)
 
 
 if __name__ == "__main__":

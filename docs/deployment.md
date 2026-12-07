@@ -217,6 +217,14 @@ The allowances persist across restarts and releases and reserve each attempt bef
 
 Verify the bindings with the [catalog preflight](provider-connectors.md#check-catalog-bindings). Send a limited request from a scoped project key. For chat, set `model` to `gpt_41_mini`, `stream` to `true`, and `stream_options.include_usage` to `true` on `POST /v1/chat/completions`. Check for incremental text, a final usage frame, and `[DONE]`. Drain accepted jobs before disabling the pilot.
 
+For an image check, inject a dedicated project key with `requests:submit`, `requests:read`, and `usage:read` into `TOKENCRAFT_SMOKE_API_KEY`. Use the expected revision of the deployed gateway image. The check submits one request pinned to `fal_flux_schnell` at an estimated $0.003, then verifies the received PNG digest, trace, history, and usage.
+
+```sh
+python3 -B scripts/smoke_authenticated_gateway.py --fal-pilot \
+  --api https://tokencraft-console.brandon-396.workers.dev \
+  --revision "$TOKENCRAFT_GATEWAY_SOURCE_REVISION"
+```
+
 ### Enable ArtCraft inference presets
 
 To enable generation for the reviewed [fal and Kinovi presets](../deploy/cloudflare/artcraft-inference.json),
