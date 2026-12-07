@@ -56,7 +56,7 @@ def command(*args, cwd, env, stdin=None):
 
 
 def call(port, path, expected, *, method="GET", body=None, headers=None,
-         max_bytes=2 * 1024 * 1024, timeout=5):
+         max_bytes=2 * 1024 * 1024, timeout=5, include_status=False):
     statuses = (expected,) if isinstance(expected, int) else expected
     fields = {"Origin": f"http://localhost:{port}", **(headers or {})}
     if body is not None and not isinstance(body, bytes):
@@ -73,6 +73,8 @@ def call(port, path, expected, *, method="GET", body=None, headers=None,
             raise RuntimeError("The fixture response exceeded the expected size")
         if result.headers.get_content_type() == "application/json":
             data = json.loads(data)
+        if include_status:
+            return result.status, data, result.headers
         return data, result.headers
     finally:
         connection.close()
