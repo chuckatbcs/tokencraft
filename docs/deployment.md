@@ -244,6 +244,12 @@ TokenCraft creates a personal workspace for a new, verified ArtCraft identity. I
 
 For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` on the gateway and register `APP_BASE_URL` plus `/v1/auth/craft/callback` in Keycloak. Leaving all three settings unset disables the option.
 
+### Import input assets from Storage Craft
+
+Apply migration 204 and the runtime grants. Register `tokencraft` as a Storage Craft app with a dedicated app secret and the exact callback at the TokenCraft console origin followed by `/v1/assets/import/storage-craft/callback`. Set `TOKENCRAFT_STORAGE_CRAFT_ORIGIN` to the Storage Craft HTTPS origin and provision `TOKENCRAFT_STORAGE_CRAFT_APP_SECRET` through the secret store. For an Access-protected staff preview, also provision the paired `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID` and `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET`. For the Cloudflare workflow, set the origin as a repository variable and store the credentials as Worker secrets. Leave the origin unset until the preview and ArtCraft ID sign-in are available.
+
+Open **Requests → Library → Input assets** in a project as an administrator or developer with a linked ArtCraft ID. **Import from Storage Craft** lets the user approve a selection of supported files totaling up to 16 MiB. Imports become private input assets in the selected project and client scope with the normal one-hour expiry. Check that a different ArtCraft ID, a revoked project role, and retrying a consumed callback cannot import a file.
+
 ### Start one cell and scale by tier
 
 Start in one region with one API replica, one continuously running worker, one dedicated PlanetScale PostgreSQL 17 writer, and a private Standard R2 artifact bucket. Use the same immutable gateway image for the API and worker. PlanetScale Postgres keeps the existing SQLx queries, migration ledger, job leases, and idempotency state. Start with the direct writer over hostname-verified TLS. Leave runtime pooling changes until they pass transaction, reconnect, and lease tests. Keep the migration owner on the direct endpoint to preserve session-scoped migration locks. [PlanetScale connection pooling](https://planetscale.com/blog/scaling-postgres-connections-with-pgbouncer) · [Hyperdrive connection pooling](https://developers.cloudflare.com/hyperdrive/concepts/connection-pooling/)

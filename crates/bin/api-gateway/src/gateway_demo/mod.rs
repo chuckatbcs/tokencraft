@@ -78,6 +78,7 @@ mod key_networks;
 mod mcp;
 mod operations;
 mod operation_assets;
+mod storage_craft;
 mod pdf_text;
 mod pdf_ocr;
 pub(crate) mod media;
@@ -251,6 +252,8 @@ pub(crate) use process::ProcessRole;
         handlers::recover_receipt,
         image_edits::submit,
         operation_assets::upload,
+        storage_craft::start,
+        storage_craft::complete,
         operation_assets::inventory::list,
         operation_assets::inventory::retire,
         operation_assets::inventory::retain,
@@ -388,6 +391,7 @@ pub(crate) struct DemoConfig {
     catalog: Arc<CatalogStore>,
     webhooks: Option<Arc<webhooks::WebhookConfig>>,
     providers: Option<Arc<providers::ProviderRuntime>>,
+    storage_craft: Option<Arc<storage_craft::Settings>>,
     archives: Option<Arc<archive_blobs::ArchiveStorage>>,
     mcp: Option<mcp::Settings>,
     inference_apps: Option<inference_apps::Settings>,
@@ -480,6 +484,10 @@ pub(crate) fn startup_config(
             std::env::var_os("TOKENCRAFT_INFERENCE_OAUTH_ORIGIN").is_none(),
             "TokenCraft inference app authorization requires the scoped gateway profile"
         );
+        anyhow::ensure!(
+            std::env::var_os("TOKENCRAFT_STORAGE_CRAFT_ORIGIN").is_none(),
+            "Storage Craft import requires the scoped gateway profile"
+        );
         return Ok(None);
     };
     let hosted = environment.is_hosted();
@@ -510,6 +518,8 @@ pub(crate) fn startup_config(
     };
     let commerce = commerce.with_checkout(checkout.is_some());
     let providers = providers::ProviderRuntime::load(&catalog, session_secret, commerce.managed_credits())?.map(Arc::new);
+    let storage_craft = if role.serves_api() { storage_craft::Settings::load(console_origin, session_secret, hosted)? } else { None };
+    anyhow::ensure!(storage_craft.is_none() || providers.is_some(), "Storage Craft import requires encrypted input asset storage");
     if let Some(runtime) = &providers {
         runtime.pin_catalog(&mut catalog)?;
         if test_checkout {
@@ -538,6 +548,7 @@ pub(crate) fn startup_config(
         checkout,
         test_checkout,
         providers,
+        storage_craft,
         catalog: Arc::new(CatalogStore::load(Arc::new(catalog))?),
         webhooks: webhooks::WebhookConfig::load(hosted)?.map(Arc::new),
         archives: archive_blobs::ArchiveStorage::load()?.map(Arc::new),
@@ -553,6 +564,7 @@ fn router(config: DemoConfig) -> Router<AppState> {
     let features = features::Features {
         byok: enabled,
         workflows: enabled && config.workflows.is_some(),
+        storage_craft_import: config.storage_craft.as_ref().map(|_| true),
     };
     let router = Router::new()
         .route("/v1/features", get(features::capabilities))
@@ -665,6 +677,8 @@ fn router(config: DemoConfig) -> Router<AppState> {
         .route("/v1/inference/batches", post(plugin_batches::create).layer(DefaultBodyLimit::max(256 * 1024)))
         .route("/v1/inference/batches/:id", get(plugin_batches::detail))
         .route("/v1/assets", get(operation_assets::inventory::list).post(operation_assets::upload))
+        .route(storage_craft::START, post(storage_craft::start))
+        .route(storage_craft::CALLBACK, get(storage_craft::complete))
         .route("/v1/assets/:asset_id", get(operation_assets::metadata).delete(operation_assets::inventory::retire))
         .route("/v1/assets/:asset_id/retain", post(operation_assets::inventory::retain))
         .route("/v1/requests", get(handlers::list).post(handlers::submit)
@@ -822,6 +836,7 @@ fn router(config: DemoConfig) -> Router<AppState> {
         .layer(Extension(config.quote_seals))
         .layer(Extension(config.workload_trust))
         .layer(Extension(config.providers))
+        .layer(Extension(config.storage_craft))
         .layer(Extension(config.webhooks.clone()));
     let router = match config.webhooks {
         Some(webhooks) => router.merge(webhooks::router(webhooks, config.catalog)),

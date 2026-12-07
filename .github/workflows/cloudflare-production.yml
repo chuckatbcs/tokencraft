@@ -217,6 +217,7 @@ jobs:
           TOKENCRAFT_REQUIRE_SOURCE_REVISION: "1"
           VITE_API_BASE_URL: ""
           VITE_TOKENCRAFT_STATIC_PREVIEW: "false"
+          TOKENCRAFT_STORAGE_CRAFT_ORIGIN: ${{ vars.TOKENCRAFT_STORAGE_CRAFT_ORIGIN }}
           NEEDS_IMAGE: ${{ steps.plan.outputs.needs_image }}
         run: |
           set -euo pipefail

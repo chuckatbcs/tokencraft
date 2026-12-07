@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw, Upload } from "lucide-react";
+import { FolderInput, RefreshCw, Upload } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 import { Button, Card, Input } from "@/components/ui";
 import { ApiError } from "@/lib/api";
+import { useFeatures } from "@/lib/features";
 import { errorMessage, gatewayRequest, gatewayResponse, readGatewayWithBackoff, type GatewayReadBackoff, type ProjectScope } from "@/lib/gateway";
 import { comparisonApi } from "@/surfaces/comparison/api";
 import { CopyRequestId } from "./CopyRequestId";
@@ -19,6 +21,24 @@ const readTimeout = 10_000;
 const maxBytes = 16 * 1024 * 1024;
 const mediaTypes = "image/png,image/jpeg,image/webp,image/gif,audio/wav,audio/mpeg,audio/ogg,audio/flac,audio/pcm,video/mp4,video/webm,application/pdf,text/plain";
 const expiryFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+const importIssues: Record<string, string> = {
+  expired: "The Storage Craft picker expired. Start a new import.",
+  different_identity: "Use the ArtCraft ID connected to this TokenCraft account.",
+  unsupported_selection: "Choose supported input files totaling up to 16 MiB.",
+  unavailable: "Storage Craft could not complete the import. Check the file selection and try again.",
+  busy: "Storage Craft import is busy. Try again shortly.",
+};
+
+function importClientKey(scope: ProjectScope) {
+  return `storage-craft-import-client:${scope.account_id}:${scope.project_id}`;
+}
+
+function returnClient(scope: ProjectScope) {
+  try {
+    const client = sessionStorage.getItem(importClientKey(scope)) ?? "";
+    return clientReference.test(client) ? client : "";
+  } catch { return ""; }
+}
 
 function validInventory(page: InventoryPage, client: string | null, retired: boolean, retained: boolean) {
   return page && page.client_ref === client && Array.isArray(page.items) && page.items.length <= 16
@@ -37,14 +57,18 @@ function bytesLabel(bytes: number) {
 }
 
 export function InputAssetLibrary({ scope, boundClient }: { scope: ProjectScope; boundClient: string | null }) {
-  const [client, setClient] = useState(boundClient ?? "");
+  const storageImport = useFeatures()?.storage_craft_import;
+  const [params, setParams] = useSearchParams();
+  const importResult = params.get("storage_import");
+  const [client, setClient] = useState(() => boundClient ?? (importResult ? returnClient(scope) : ""));
   const [draftClient, setDraftClient] = useState(client);
   const [showRetired, setShowRetired] = useState(false);
   const [retainedOnly, setRetainedOnly] = useState(false);
   const [cursors, setCursors] = useState<string[]>([]);
   const [revision, refresh] = useState(0);
-  const [notice, setNotice] = useState("");
-  const [issue, setIssue] = useState("");
+  const [notice, setNotice] = useState(importResult === "complete" ? "Storage Craft files imported."
+    : importResult === "cancelled" ? "Storage Craft import cancelled." : "");
+  const [issue, setIssue] = useState(importResult && Object.hasOwn(importIssues, importResult) ? importIssues[importResult] : "");
   const [confirm, setConfirm] = useState<{ id: string; action: AssetChange }>();
   const [upload, setUpload] = useState<File>();
   const [busy, setBusy] = useState(false);
@@ -56,6 +80,15 @@ export function InputAssetLibrary({ scope, boundClient }: { scope: ProjectScope;
     [scope, client, showRetired, retainedOnly, before, revision]);
   const [loaded, setLoaded] = useState<{ request: typeof request; page?: InventoryPage; error?: string }>();
   useEffect(() => () => activeWrite.current?.abort(), []);
+  useEffect(() => {
+    if (!importResult) return;
+    try { sessionStorage.removeItem(importClientKey(scope)); } catch { /* Optional client selection hint. */ }
+    setParams((previous) => {
+      const clean = new URLSearchParams(previous);
+      clean.delete("storage_import");
+      return clean;
+    }, { replace: true });
+  }, [importResult, scope, setParams]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -133,6 +166,43 @@ export function InputAssetLibrary({ scope, boundClient }: { scope: ProjectScope;
     }
   }
 
+  async function startImport() {
+    if (activeWrite.current) return;
+    const controller = new AbortController();
+    activeWrite.current = controller;
+    setBusy(true);
+    setIssue("");
+    setNotice("");
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+      const { authorization_url } = await gatewayRequest<{ authorization_url: string }>(
+        `/v1/assets/import/storage-craft?${new URLSearchParams(scope)}`, {
+          method: "POST", cache: "no-store", redirect: "error", signal,
+          headers: client ? { [clientHeader]: client } : undefined,
+        },
+      );
+      const picker = new URL(authorization_url);
+      const local = picker.protocol === "http:" && location.protocol === "http:" &&
+        ["127.0.0.1", "localhost", "[::1]"].includes(picker.hostname) &&
+        ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+      if ((picker.protocol !== "https:" && !local) || picker.username || picker.password || picker.hash ||
+          picker.pathname !== "/connect" || picker.searchParams.get("app") !== "tokencraft" ||
+          picker.searchParams.get("intent") !== "pick") {
+        throw new ApiError(0, "invalid_storage_picker", "The gateway returned an invalid Storage Craft picker URL.");
+      }
+      try { sessionStorage.setItem(importClientKey(scope), client); } catch { /* The gateway already has the scope. */ }
+      signal.throwIfAborted();
+      location.assign(picker.href);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setIssue(errorMessage(error));
+        setBusy(false);
+      }
+    } finally {
+      activeWrite.current = undefined;
+    }
+  }
+
   const result = loaded?.request === request ? loaded : undefined;
   const page = result?.page;
   return <section aria-labelledby="asset-library-title" className="space-y-4">
@@ -198,6 +268,12 @@ export function InputAssetLibrary({ scope, boundClient }: { scope: ProjectScope;
         </label>
         <Button type="submit" size="sm" disabled={!upload || busy}><Upload className="h-4 w-4" aria-hidden /> Upload</Button>
       </form>
+      {storageImport && <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+        <p className="text-sm text-muted">Import up to 16 MiB total as private project inputs.</p>
+        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void startImport()}>
+          <FolderInput className="h-4 w-4" aria-hidden /> Import from Storage Craft
+        </Button>
+      </div>}
     </Card>
     {notice && <p role="status" className="text-sm text-muted">{notice}</p>}
     {issue && <p role="alert" className="text-sm text-rose-600 dark:text-rose-300">{issue}</p>}
