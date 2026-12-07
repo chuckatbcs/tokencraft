@@ -37,6 +37,9 @@ enum EndpointRange {
 
 impl EndpointRange {
     fn window(self, to: DateTime<Utc>) -> (EndpointInterval, endpoint_performance::Window) {
+        // PostgreSQL stores the cutoff and bucket edges at microsecond precision.
+        let to = to.with_nanosecond(to.nanosecond() / 1_000 * 1_000)
+            .expect("truncating to microseconds preserves a valid UTC timestamp");
         let (interval, buckets, seconds, start_hour) = match self {
             Self::Hours24 => (EndpointInterval::Hour, 24, 3600, to.hour()),
             Self::Days7 => (EndpointInterval::Day, 7, 86400, 0),
@@ -354,4 +357,22 @@ pub(super) async fn get(
         latency_basis: target.latency_basis(), sample_limit_per_bucket: SAMPLE_LIMIT, minimum_tail_samples: MINIMUM_TAIL_SAMPLES,
         buckets: rows.into_iter().map(EndpointBucket::from).collect(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_cutoffs_use_database_timestamp_precision() {
+        let observed_at = DateTime::parse_from_rfc3339("2026-12-07T13:24:56.123456789Z")
+            .unwrap()
+            .to_utc();
+
+        for range in [EndpointRange::Hours24, EndpointRange::Days7, EndpointRange::Days30] {
+            let (_, window) = range.window(observed_at);
+            assert_eq!(window.to.nanosecond(), 123_456_000);
+            assert_eq!(window.to.timestamp_micros(), observed_at.timestamp_micros());
+        }
+    }
 }
