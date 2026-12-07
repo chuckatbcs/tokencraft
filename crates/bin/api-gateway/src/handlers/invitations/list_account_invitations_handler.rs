@@ -25,7 +25,7 @@ pub struct PendingInvitationItem {
   #[schema(example = "7F3K-QT9M")]
   pub code: String,
   /// Who issued it — resolve display info via `/v1/accounts/{id}/users`.
-  #[schema(value_type = String, example = "user_01j9…")]
+  #[schema(value_type = String, example = "usr_4m7q2h9x5k3d8t6way0vc1sbne")]
   pub invited_by_user_id: UserId,
   pub created_at: DateTime<Utc>,
   pub expires_at: DateTime<Utc>,

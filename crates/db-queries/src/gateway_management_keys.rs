@@ -81,8 +81,11 @@ pub async fn list<'e>(
     sqlx::query_as(
         "SELECT id, name, access, purpose, client_ref, allowed_scopes, key_prefix, created_at, expires_at, revoked_at
          FROM gateway_management_keys WHERE account_id = $1 AND project_id = $2
-           AND ($3::text IS NULL OR id < $3) AND ($4::text IS NULL OR id = $4)
-         ORDER BY id DESC LIMIT $5",
+           AND ($3::text IS NULL OR (created_at, id) < (
+               SELECT cursor.created_at, cursor.id FROM gateway_management_keys cursor
+               WHERE cursor.account_id = $1 AND cursor.project_id = $2 AND cursor.id = $3))
+           AND ($4::text IS NULL OR id = $4)
+         ORDER BY created_at DESC, id DESC LIMIT $5",
     ).bind(account.as_str()).bind(project.as_str()).bind(before.map(GatewayManagementKeyId::as_str))
         .bind(exact.map(GatewayManagementKeyId::as_str)).bind(limit)
         .fetch_all(exec).await
@@ -167,8 +170,15 @@ pub async fn inventory<'e>(
          FROM gateway_project_keys k JOIN gateway_service_principals p
            ON (p.id, p.account_id, p.project_id) = (k.principal_id, k.account_id, k.project_id)
          WHERE (k.account_id, k.project_id) = ($1, $2) AND p.client_ref IS NOT DISTINCT FROM $3::text
-           AND k.workload_binding IS NULL AND ($4::text IS NULL OR k.id COLLATE \"C\" < $4 COLLATE \"C\")
-         ORDER BY k.id COLLATE \"C\" DESC LIMIT $5",
+           AND k.workload_binding IS NULL
+           AND ($4::text IS NULL OR (k.created_at, k.id COLLATE \"C\") < (
+               SELECT cursor.created_at, cursor.id COLLATE \"C\" FROM gateway_project_keys cursor
+               JOIN gateway_service_principals principal
+                 ON (principal.id, principal.account_id, principal.project_id) =
+                    (cursor.principal_id, cursor.account_id, cursor.project_id)
+               WHERE (cursor.account_id, cursor.project_id, cursor.id) = ($1, $2, $4)
+                 AND cursor.workload_binding IS NULL AND principal.client_ref IS NOT DISTINCT FROM $3::text))
+         ORDER BY k.created_at DESC, k.id COLLATE \"C\" DESC LIMIT $5",
     ).bind(authority.account_id.as_str()).bind(authority.project_id.as_str()).bind(authority.key.client_ref.as_deref())
         .bind(before.map(GatewayProjectKeyId::as_str)).bind(limit).fetch_all(exec).await
 }

@@ -143,7 +143,9 @@ pub(super) async fn list(
 fn parse_cursor(cursor: &str) -> ApiResult<(DateTime<Utc>, &str)> {
     let invalid = || ApiError::BadRequest("invalid provider impact cursor".into());
     let (timestamp, id) = cursor.split_once('~').filter(|_| cursor.len() <= 80).ok_or_else(invalid)?;
-    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
+    let legacy = id.len() == 32
+        && id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+    if !legacy && !id_core::is_crockford_id(id, "dsp") {
         return Err(invalid());
     }
     Ok((timestamp.parse().map_err(|_| invalid())?, id))

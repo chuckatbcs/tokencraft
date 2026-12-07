@@ -114,9 +114,14 @@ pub async fn inventory(
         r#"SELECT id AS "id: GatewayAssetId", content_type, byte_length, expires_at, retained_at, retired_at, image_width, image_height
            FROM gateway_assets
            WHERE account_id = $1 AND project_id = $2 AND client_ref IS NOT DISTINCT FROM $3
-             AND ($4::text IS NULL OR id COLLATE "C" < $4) AND ($5 OR retired_at IS NULL)
+             AND ($4::text IS NULL OR (coalesce(created_at, '-infinity'), id COLLATE "C") < (
+                 SELECT coalesce(cursor.created_at, '-infinity'), cursor.id COLLATE "C"
+                 FROM gateway_assets cursor
+                 WHERE (cursor.account_id, cursor.project_id, cursor.id) = ($1, $2, $4)
+                   AND cursor.client_ref IS NOT DISTINCT FROM $3))
+             AND ($5 OR retired_at IS NULL)
              AND (NOT $6 OR retained_at IS NOT NULL) AND expires_at > statement_timestamp()
-           ORDER BY id COLLATE "C" DESC LIMIT $7"#,
+           ORDER BY coalesce(created_at, '-infinity') DESC, id COLLATE "C" DESC LIMIT $7"#,
         scope.account.as_str(), scope.project.as_str(), scope.client_ref, before.map(GatewayAssetId::as_str), include_retired, retained_only, limit,
     )
     .fetch_all(conn)

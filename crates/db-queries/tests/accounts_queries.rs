@@ -34,7 +34,7 @@ async fn create_user_and_find_by_email_and_id() {
 
   let email = unique_email();
   let user = users::create_user(&mut *tx, new_user(&email, Some("argon2$fakehash"))).await.unwrap();
-  assert!(user.id.as_str().starts_with("user_"));
+  assert!(id_core::is_crockford_id(user.id.as_str(), "usr"));
   assert_eq!(user.email, email);
   assert_eq!(user.session_version, 0);
   assert!(!user.is_staff);

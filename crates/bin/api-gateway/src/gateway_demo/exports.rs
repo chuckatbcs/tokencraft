@@ -532,7 +532,7 @@ pub(super) async fn scoped_snapshot<'e>(
 
 pub(super) fn cursor(after: Option<&str>) -> ApiResult<Option<&str>> {
     if after.is_some_and(|cursor| {
-        !cursor
+        !id_core::is_crockford_id(cursor, "evt") && !cursor
             .strip_prefix("evt_")
             .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
     }) {

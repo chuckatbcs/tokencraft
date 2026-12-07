@@ -17,7 +17,7 @@ pub struct ApiKeyItem {
   #[schema(example = "tokencraft_api_a1b2c3")]
   pub key_prefix: String,
   /// Who minted it — resolve display info via `/v1/accounts/{id}/users`.
-  #[schema(value_type = String, example = "user_01j9…")]
+  #[schema(value_type = String, example = "usr_4m7q2h9x5k3d8t6way0vc1sbne")]
   pub created_by_user_id: UserId,
   pub created_at: DateTime<Utc>,
   pub last_used_at: Option<DateTime<Utc>>,

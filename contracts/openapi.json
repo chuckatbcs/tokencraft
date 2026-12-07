@@ -852,7 +852,7 @@
           {
             "name": "user_id",
             "in": "path",
-            "description": "The member's user id (`user_…`)",
+            "description": "The member's user ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -903,7 +903,7 @@
           {
             "name": "user_id",
             "in": "path",
-            "description": "The member's user id (`user_…`)",
+            "description": "The member's user ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -1693,7 +1693,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "report_ followed by 32 lowercase hexadecimal digits.",
+            "description": "report_ followed by 26 lowercase Crockford Base32 characters. Legacy report IDs are also accepted.",
             "required": true,
             "schema": {
               "type": "string"
@@ -20599,7 +20599,7 @@
               "string",
               "null"
             ],
-            "example": "user_01j9…"
+            "example": "usr_4m7q2h9x5k3d8t6way0vc1sbne"
           },
           "created_at": {
             "type": "string",
@@ -20646,7 +20646,7 @@
               "string",
               "null"
             ],
-            "example": "user_01j9…"
+            "example": "usr_4m7q2h9x5k3d8t6way0vc1sbne"
           }
         }
       },
@@ -20768,7 +20768,7 @@
           },
           "user_id": {
             "type": "string",
-            "example": "user_01j9…"
+            "example": "usr_4m7q2h9x5k3d8t6way0vc1sbne"
           }
         }
       },
@@ -22066,7 +22066,7 @@
           "created_by_user_id": {
             "type": "string",
             "description": "Who minted it — resolve display info via `/v1/accounts/{id}/users`.",
-            "example": "user_01j9…"
+            "example": "usr_4m7q2h9x5k3d8t6way0vc1sbne"
           },
           "description": {
             "type": [
@@ -33490,7 +33490,7 @@
           },
           "user_id": {
             "type": "string",
-            "example": "user_01j9…"
+            "example": "usr_4m7q2h9x5k3d8t6way0vc1sbne"
           }
         }
       },
@@ -36001,7 +36001,7 @@
           "invited_by_user_id": {
             "type": "string",
             "description": "Who issued it — resolve display info via `/v1/accounts/{id}/users`.",
-            "example": "user_01j9…"
+            "example": "usr_4m7q2h9x5k3d8t6way0vc1sbne"
           },
           "role": {
             "type": "string",
@@ -43646,7 +43646,7 @@
               "string",
               "null"
             ],
-            "example": "user_01j9…"
+            "example": "usr_4m7q2h9x5k3d8t6way0vc1sbne"
           },
           "created_at": {
             "type": "string",
@@ -43753,7 +43753,7 @@
           },
           "id": {
             "type": "string",
-            "example": "user_01j9…"
+            "example": "usr_4m7q2h9x5k3d8t6way0vc1sbne"
           },
           "is_staff": {
             "type": "boolean"

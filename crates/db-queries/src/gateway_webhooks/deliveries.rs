@@ -77,10 +77,13 @@ pub async fn deliveries<'e, E: PgExecutor<'e>>(
         query.push(" AND d.id = ").push_bind(id.as_str());
     }
     if let Some(before) = before {
-        query.push(" AND d.id < ").push_bind(before.as_str());
+        query.push(" AND (d.occurred_at, d.id) < (
+                       SELECT cursor.occurred_at, cursor.id FROM gateway_webhook_deliveries cursor
+                       WHERE cursor.project_id = ")
+            .push_bind(scope.project.as_str()).push(" AND cursor.id = ").push_bind(before.as_str()).push(")");
     }
     query
-        .push(" ORDER BY d.project_id, d.id DESC LIMIT ")
+        .push(" ORDER BY d.project_id, d.occurred_at DESC, d.id DESC LIMIT ")
         .push_bind(limit)
         .build_query_as()
         .fetch_all(exec)

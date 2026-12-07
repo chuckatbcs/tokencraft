@@ -234,7 +234,7 @@ async fn read_archived_scoped<'e>(
 
 pub async fn namespace(pool: &PgPool) -> sqlx::Result<String> {
     sqlx::query_scalar!(
-        r#"SELECT id::text AS "id!" FROM gateway_artifact_namespace WHERE singleton"#,
+        r#"SELECT coalesce(legacy_storage_prefix::text, id) AS "id!" FROM gateway_artifact_namespace WHERE singleton"#,
     )
     .fetch_one(pool)
     .await

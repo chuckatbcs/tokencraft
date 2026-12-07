@@ -242,8 +242,14 @@ pub async fn annotations<'e>(
            AND ($3::text IS NULL OR r.client_ref = $3) AND ($4::text IS NULL OR a.parent_id = $4)
            AND ($5::text IS NULL OR a.slug = $5) AND ($6::int IS NULL OR a.revision = $6)
            AND ($7::jsonb IS NULL OR live.labels @> $7)
-           AND ($8::text IS NULL OR a.request_id COLLATE \"C\" < $8 COLLATE \"C\")
-         ORDER BY a.request_id COLLATE \"C\" DESC LIMIT $9",
+           AND ($8::text IS NULL OR (a.created_at, a.request_id) < (
+               SELECT cursor.created_at, cursor.request_id
+               FROM gateway_classifications cursor
+               JOIN gateway_requests parent
+                 ON (parent.id, parent.account_id, parent.project_id) = (cursor.parent_id, cursor.account_id, cursor.project_id)
+               WHERE (cursor.account_id, cursor.project_id, cursor.request_id) = ($1, $2, $8)
+                 AND ($3::text IS NULL OR parent.client_ref = $3)))
+         ORDER BY a.created_at DESC, a.request_id DESC LIMIT $9",
     ).bind(scope.account.as_str()).bind(scope.project.as_str()).bind(scope.client_ref).bind(filter.parent)
         .bind(filter.slug).bind(filter.revision).bind(filter.labels).bind(filter.before).bind(filter.limit)
         .fetch_all(exec).await

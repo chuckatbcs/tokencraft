@@ -86,8 +86,12 @@ pub async fn list<'e>(
             restore_check_at, automatic, automatic_retry_at, retired_at, retirement_error_code
          FROM gateway_archives
          WHERE account_id = $1 AND project_id = $2 AND ($3::text IS NULL OR client_ref = $3)
-            AND ($4::text IS NULL OR id = $4) AND ($5::text IS NULL OR id < $5)
-         ORDER BY id DESC LIMIT $6",
+           AND ($4::text IS NULL OR id = $4)
+           AND ($5::text IS NULL OR (created_at, id) < (
+               SELECT cursor.created_at, cursor.id FROM gateway_archives cursor
+               WHERE (cursor.account_id, cursor.project_id, cursor.id) = ($1, $2, $5)
+                 AND ($3::text IS NULL OR cursor.client_ref = $3)))
+         ORDER BY created_at DESC, id DESC LIMIT $6",
     )
     .bind(scope.account.as_str())
     .bind(scope.project.as_str())

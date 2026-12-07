@@ -98,9 +98,14 @@ pub async fn snapshots<'e>(
         "SELECT id, project_id, client_ref, after_event_id, pending_at_creation, created_at, expires_at, after_seq, through_seq
          FROM gateway_export_snapshots
          WHERE account_id = $1 AND project_id = $2 AND ($3::text IS NULL OR client_ref = $3)
-           AND ($4::text IS NULL OR id = $4) AND ($5::text IS NULL OR id < $5) AND expires_at > clock_timestamp()
+           AND ($4::text IS NULL OR id = $4)
+           AND ($5::text IS NULL OR (created_at, id) < (
+               SELECT cursor.created_at, cursor.id FROM gateway_export_snapshots cursor
+               WHERE (cursor.account_id, cursor.project_id, cursor.id) = ($1, $2, $5)
+                 AND ($3::text IS NULL OR cursor.client_ref = $3) AND NOT cursor.automatic_archive))
+           AND expires_at > clock_timestamp()
            AND NOT automatic_archive
-         ORDER BY id DESC LIMIT $6",
+         ORDER BY created_at DESC, id DESC LIMIT $6",
         scope.account.as_str(), scope.project.as_str(), scope.client_ref, id.map(GatewayExportId::as_str),
         before.map(GatewayExportId::as_str), limit,
     )
