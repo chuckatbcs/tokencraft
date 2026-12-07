@@ -1,6 +1,7 @@
-"""Verify a saved TokenCraft receipt or run one bundled image request."""
+"""Verify a saved TokenCraft receipt or run one smoke image request."""
 
 import argparse
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection
@@ -13,8 +14,18 @@ from time import monotonic, sleep
 from urllib.parse import urlencode, urlsplit
 
 
-OFFER = "example_image"
-UPSTREAM_MODEL = "example-image"
+@dataclass(frozen=True)
+class ImageOffer:
+    id: str
+    provider: str
+    model: str
+    upstream_model: str
+    aspect_ratio: str
+    estimated_usd_nanos: int
+
+
+FIXTURE = ImageOffer("example_image", "self_hosted", "example_image", "example-image", "4:3", 0)
+FAL_PILOT = ImageOffer("fal_flux_schnell", "fal", "flux_schnell", "fal-ai/flux/schnell", "1:1", 3_000_000)
 MAX_RESPONSE = 2 * 1024 * 1024
 MEDIA_TYPES = {"images": "image/png", "video": "video/mp4", "audio": "audio/wav", "mesh": "model/gltf-binary"}
 
@@ -108,27 +119,27 @@ def verify_revision(address, tls, revision):
     )
 
 
-def admit(first, peer, run_id):
+def admit(first, peer, run_id, offer=FIXTURE, *, replay=True):
     query = f"?app_ref={run_id}"
     usage, _ = peer.json("/v1/usage" + query)
     require(usage["totals"]["requests"] == 0, "The usage filter did not isolate the new smoke run")
     catalog, _ = first.json("/v1/catalog/offers")
-    require(any((offer["id"], offer["provider"], offer["adapter"], offer.get("upstream_model"))
-                == (OFFER, "self_hosted", "connector_queue", UPSTREAM_MODEL)
-                for offer in catalog["offers"]), "The gateway must expose the bundled image connector")
-    quote, _ = first.json(f"/v1/quotes/scoped?pinned_offer_id={OFFER}", body={
-        "model": OFFER,
-        "provider": "self_hosted",
-        "max_total_usd_nanos": 0,
-        "workload": {"kind": "image", "count": 1, "aspect_ratio": "4:3"},
+    require(any((entry["id"], entry["provider"], entry["adapter"], entry.get("upstream_model"))
+                == (offer.id, offer.provider, "connector_queue", offer.upstream_model)
+                for entry in catalog["offers"]), "The gateway does not expose the expected image connector")
+    quote, _ = first.json(f"/v1/quotes/scoped?pinned_offer_id={offer.id}", body={
+        "model": offer.model,
+        "provider": offer.provider,
+        "max_total_usd_nanos": offer.estimated_usd_nanos,
+        "workload": {"kind": "image", "count": 1, "aspect_ratio": offer.aspect_ratio},
     })
-    require(quote["selected_offer_id"] == quote["pinned_offer_id"] == OFFER, "The bundled offer is unavailable")
-    require(quote["input"]["max_total_usd_nanos"] == 0 and any(
-        candidate["offer_id"] == OFFER and candidate["provider"] == "self_hosted"
-        and candidate["estimated_usd_nanos"] == 0 for candidate in quote["candidates"]
-    ), "The bundled offer must execute at zero estimated cost")
+    require(quote["selected_offer_id"] == quote["pinned_offer_id"] == offer.id, "The pinned offer is unavailable")
+    require(quote["input"]["max_total_usd_nanos"] == offer.estimated_usd_nanos and any(
+        candidate["offer_id"] == offer.id and candidate["provider"] == offer.provider
+        and candidate["estimated_usd_nanos"] == offer.estimated_usd_nanos for candidate in quote["candidates"]
+    ), "The pinned offer must match the expected cost")
     submission = {
-        "quote_id": quote["id"], "pinned_offer_id": OFFER, "input": quote["input"],
+        "quote_id": quote["id"], "pinned_offer_id": offer.id, "input": quote["input"],
         "app_ref": run_id, "image_prompt": "Synthetic TokenCraft release check",
     }
     receipt, headers = first.json("/v1/requests", 202, body=submission, idempotency_key=run_id)
@@ -137,10 +148,12 @@ def admit(first, peer, run_id):
     path = f"/v1/requests/{request_id}"
     require(receipt["status_url"] == path, "Unexpected receipt path")
     print(f"Accepted {request_id}", flush=True)
-    replay, replay_headers = peer.json("/v1/requests", 200, body=submission, idempotency_key=run_id)
     trace = headers.get("TokenCraft-Trace-Id")
-    require(trace and trace == replay_headers.get("TokenCraft-Trace-Id") and replay == receipt,
-            "The replay did not retain the accepted receipt and trace ID")
+    require(trace, "The accepted receipt is missing a trace ID")
+    if replay:
+        repeated, replay_headers = peer.json("/v1/requests", 200, body=submission, idempotency_key=run_id)
+        require(trace == replay_headers.get("TokenCraft-Trace-Id") and repeated == receipt,
+                "The replay did not retain the accepted receipt and trace ID")
     return request_id, path, trace
 
 
@@ -150,7 +163,8 @@ def wait_for_result(gateway, path):
         state, _ = gateway.json(path)
         if state["status"] == "succeeded":
             return
-        require(state["status"] in {"queued", "running"}, "The smoke request reached an unsuccessful terminal state")
+        require(state["status"] in {"queued", "running", "awaiting_reconciliation"},
+                "The smoke request reached an unsuccessful terminal state")
         sleep(0.3)
     raise RuntimeError("The smoke request did not complete before the deadline")
 
@@ -181,7 +195,7 @@ def verify_artifact(gateway, path):
     require(data.startswith(b"\x89PNG\r\n\x1a\n"), "The result is not a PNG")
 
 
-def verify_evidence(gateway, request_id, path, run_id, trace_id):
+def verify_evidence(gateway, request_id, path, run_id, trace_id, offer=FIXTURE):
     trace, _ = gateway.json(path + "/trace")
     require(trace["correlation"]["trace_id"] == trace_id, "The trace did not retain the receipt correlation ID")
     route = trace["provider_path"]
@@ -189,17 +203,17 @@ def verify_evidence(gateway, request_id, path, run_id, trace_id):
         (row["offer_id"], row["provider"], row["state"], row["adapter"], row["requested_model"])
         for row in route["attempts"]
     ]
-    require(route["admitted_offer_id"] == OFFER
-            and attempts == [(OFFER, "self_hosted", "succeeded", "connector_queue", UPSTREAM_MODEL)],
-            "The trace did not record one successful bundled connector attempt")
+    require(route["admitted_offer_id"] == offer.id
+            and attempts == [(offer.id, offer.provider, "succeeded", "connector_queue", offer.upstream_model)],
+            "The trace did not record one successful attempt on the pinned connector")
     query = f"?app_ref={run_id}"
     history, _ = gateway.json("/v1/requests" + query)
     require([row["id"] for row in history["requests"]] == [request_id], "History did not contain exactly one request")
     usage, _ = gateway.json("/v1/usage" + query)
     totals = usage["totals"]
-    require(usage["app_ref"] == run_id and totals["estimated_usd_nanos"] == "0"
+    require(usage["app_ref"] == run_id and totals["estimated_usd_nanos"] == str(offer.estimated_usd_nanos)
             and all(totals[name] == 1 for name in ("requests", "succeeded", "completed_outputs", "provider_requests")),
-            "Usage did not record one successful, zero-cost request and one output")
+            "Usage did not record one successful request and one output at the expected cost")
 
 
 def verify_saved_result(gateway, path):
@@ -263,12 +277,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api", required=True, type=origin)
     parser.add_argument("--peer", type=origin, help="Second trusted origin for replay or read-only verification")
-    parser.add_argument("--request-id", help="Verify an existing successful receipt using only GET requests")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--request-id", help="Verify an existing successful receipt using only GET requests")
+    mode.add_argument("--fal-pilot", action="store_true", help="Submit one pinned fal pilot image with a $0.003 estimate")
     parser.add_argument("--ca", help="PEM certificate bundle for a private HTTPS ingress")
     parser.add_argument("--revision", help="Verify this Git SHA before sending a scoped key and on every response")
     args = parser.parse_args()
     if args.revision is not None and not re.fullmatch(r"[0-9a-f]{40}", args.revision):
         parser.error("--revision must be a full lowercase Git SHA")
+    if args.fal_pilot and (args.revision is None or args.api.scheme != "https"
+                          or (args.peer is not None and args.peer.scheme != "https")):
+        parser.error("--fal-pilot requires HTTPS origins and an expected gateway --revision")
     if args.request_id is not None and not re.fullmatch(r"req_[A-Za-z0-9]{1,124}", args.request_id):
         parser.error("--request-id must be a native TokenCraft request ID")
     key = os.environ.get("TOKENCRAFT_SMOKE_API_KEY", "")
@@ -293,13 +312,17 @@ def main():
             print("Saved receipt, result, trace, scoped history, usage, and anonymous denials passed.")
             return
         run_id = "release-smoke-" + token_hex(12)
-        request_id, path, trace_id = admit(first, peer, run_id)
+        offer = FAL_PILOT if args.fal_pilot else FIXTURE
+        request_id, path, trace_id = admit(first, peer, run_id, offer, replay=not args.fal_pilot)
         wait_for_result(peer, path)
         verify_artifact(peer, path)
-        verify_evidence(peer, request_id, path, run_id, trace_id)
+        verify_evidence(peer, request_id, path, run_id, trace_id, offer)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
         parser.exit(1, f"Smoke check failed: {error}\n")
-    print("Receipt replay, PNG digest, connector trace, request history, and usage passed.")
+    if args.fal_pilot:
+        print("fal pilot receipt, PNG digest, connector trace, request history, and usage passed.")
+    else:
+        print("Receipt replay, PNG digest, connector trace, request history, and usage passed.")
 
 
 if __name__ == "__main__":
