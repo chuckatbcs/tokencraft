@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 const account = "acct_imagecompare";
 const project = "proj_imagecompare";
@@ -127,16 +127,28 @@ async function fixture(page: Page, format: "png" | "svg" = "png", modelIds = mod
   return { quotes, sends, lookups, externals: () => external, expiresAt: (value: number) => { expiration = value; } };
 }
 
+async function openListbox(trigger: Locator) {
+  await trigger.click();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  // A closing Select can retain its options while another Select opens.
+  await expect(trigger).toHaveAttribute("aria-controls", /\S+/);
+  const id = await trigger.getAttribute("aria-controls");
+  const page = trigger.page();
+  const listbox = page.getByRole("listbox").and(page.locator(`[id="${id}"]`));
+  await expect(listbox).toBeVisible();
+  return listbox;
+}
+
 async function selectOffer(page: Page, index: number, model: string) {
   const modelControl = page.getByRole("combobox", { name: `Image model ${index}` });
-  await modelControl.click();
-  await page.getByRole("option", { name: model.startsWith("recraft") ? /recraft/i : model, exact: true }).click();
+  const modelChoices = await openListbox(modelControl);
+  await modelChoices.getByRole("option", { name: model.startsWith("recraft") ? /recraft/i : model, exact: true }).click();
   const offerControl = page.getByRole("combobox", { name: `Reviewed offer ${index}` });
   await expect(offerControl).toBeEnabled();
-  await offerControl.click();
-  const option = page.getByRole("option", { name: new RegExp(offerFor(model)) });
+  const offerChoices = await openListbox(offerControl);
+  const option = offerChoices.getByRole("option", { name: new RegExp(offerFor(model)) });
   await expect(option).toBeVisible();
-  await expect(page.getByRole("option", { name: /unapproved/ })).toHaveCount(0);
+  await expect(offerChoices.getByRole("option", { name: /unapproved/ })).toHaveCount(0);
   await option.click();
   await expect(offerControl).toContainText(offerFor(model));
 }
@@ -200,8 +212,8 @@ test("image comparison offers common Recraft SVG with download-only results", as
   await expect(page.getByAltText("Generated image 1")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Open in Media comparison" })).toHaveCount(0);
   expect(mock.externals()).toBe(0);
-  await page.getByRole("combobox", { name: "Project", exact: true }).click();
-  await page.getByRole("option", { name: /Other studio/ }).click();
+  const projectChoices = await openListbox(page.getByRole("combobox", { name: "Project", exact: true }));
+  await projectChoices.getByRole("option", { name: /Other studio/ }).click();
   await expect(page.getByText("This project needs two eligible image models to compare.")).toBeVisible();
   await expect(page.getByRole("link", { name: "Open request receipt" })).toHaveCount(0);
 });
