@@ -136,7 +136,8 @@ def verify(gateway, directory, settings, session, account, project, case):
             log = directory / "webhook-idle-worker.log"
 
             def claims():
-                return log.read_text().count("WITH RECURSIVE due_head AS MATERIALIZED (")
+                # The claim statement can have other CTEs before the due-delivery scan.
+                return sum("due_head AS MATERIALIZED (" in line for line in log.read_text().splitlines())
 
             traced = dict(worker, RUST_LOG="warn,sqlx::query=debug")
             with service("webhook-idle-worker", [gateway], directory, traced, lambda: ready(worker_port)):
