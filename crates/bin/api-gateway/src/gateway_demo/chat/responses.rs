@@ -474,8 +474,7 @@ pub(in crate::gateway_demo) async fn create(
     } else {
         super::ChatAccess::authenticate(&headers, &state).await?
     };
-    // Keep the shared admission future out of the Responses handler's stack frame.
-    Box::pin(super::execute(
+    super::execute(
         state,
         catalog,
         webhooks,
@@ -483,7 +482,7 @@ pub(in crate::gateway_demo) async fn create(
         access,
         headers,
         WireRequest::Responses(body),
-    ))
+    )
     .await
 }
 
