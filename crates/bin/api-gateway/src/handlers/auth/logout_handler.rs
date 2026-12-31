@@ -47,7 +47,7 @@ pub async fn logout_handler(State(state): State<AppState>, headers: HeaderMap) -
   if shared {
     set_cookie_header(&mut resp, &craft::cookie(craft::SESSION_COOKIE, "", 0));
     // Cover the remaining lifetime of the issuer's ten-hour browser session.
-    set_cookie_header(&mut resp, &craft::cookie(craft::SIGNED_OUT_COOKIE, "1", 36_000));
+    set_cookie_header(&mut resp, &craft::cookie(craft::SIGNED_OUT_COOKIE, "1", craft::BROWSER_MAX_AGE));
   }
   Ok(resp)
 }

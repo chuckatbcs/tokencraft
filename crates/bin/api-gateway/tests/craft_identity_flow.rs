@@ -184,7 +184,7 @@ async fn identity_endpoint(
     "sessions/issue" => {
       assert_eq!(input["signIn"], handle(30 + fixture.started));
       json!({ "session": handle(40 + fixture.started), "localAccountId": fixture.linked,
-        "expiresAt": chrono::Utc::now() + chrono::Duration::hours(1) })
+        "expiresAt": chrono::Utc::now() + chrono::Duration::days(2) })
     }
     "sessions/check" => {
       if fixture.revoked || input["session"] != handle(40 + fixture.started) {
@@ -1033,6 +1033,11 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
   assert!(gateway_mcp::rotate_token(&pool,
     mcp_exchange(&new_refresh, &credential("new-access-rotated"), &credential("new-refresh-rotated")).rotation,
   ).await.unwrap().is_some());
+  let browser_age = returning.headers().get_all(header::SET_COOKIE).iter()
+    .filter_map(|v| v.to_str().ok()).find(|v| v.starts_with(&format!("{SESSION}=")))
+    .and_then(|v| v.split("; ").find_map(|field| field.strip_prefix("Max-Age=")))
+    .and_then(|v| v.parse::<i64>().ok()).unwrap();
+  assert!((172_740..=172_800).contains(&browser_age));
   let shared = get_cookie(&returning, SESSION);
   let me = request(get("/v1/auth/me", Some(&shared))).await;
   assert_eq!(me.status(), StatusCode::OK);
@@ -1079,7 +1084,7 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
       cookie.to_str().unwrap() == format!("{SESSION}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0")
     }));
     assert!(retry.headers().get_all(header::SET_COOKIE).iter().any(|cookie| {
-      cookie.to_str().unwrap() == format!("{SIGNED_OUT}=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=36000")
+      cookie.to_str().unwrap() == format!("{SIGNED_OUT}=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000")
     }));
     let marker = get_cookie(&retry, SIGNED_OUT);
     let next = request(with_origin(post("/v1/auth/craft/start",

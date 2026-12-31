@@ -812,7 +812,7 @@ async fn finish_session(
         client.revoke(prior).await?;
       }
     }
-    let age = (issued.expires_at - Utc::now()).num_seconds().min(28_800);
+    let age = (issued.expires_at - Utc::now()).num_seconds().min(craft::BROWSER_MAX_AGE);
     if age <= 0 {
       return Err(craft::invalid_session());
     }
