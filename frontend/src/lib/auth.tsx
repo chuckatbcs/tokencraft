@@ -72,7 +72,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const result = await api.me(controller.signal);
       if (sessionRead.current === controller) {
         sessionId.current = result.session_id;
-        setSession({ id: result.session_id, user: { ...result.user, craft_profile: result.craft_profile, account_manager_url: result.account_manager_url, shared_language: result.shared_language, preferred_locale: result.preferred_locale }, ssoProviders: result.sso_providers });
+        setSession({ id: result.session_id, user: { ...result.user, appearance: result.appearance, craft_profile: result.craft_profile, account_manager_url: result.account_manager_url, shared_language: result.shared_language, preferred_locale: result.preferred_locale }, ssoProviders: result.sso_providers });
       }
     } catch (error) {
       if (sessionRead.current === controller && error instanceof ApiError && error.status === 401) {

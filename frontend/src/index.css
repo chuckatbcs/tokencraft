@@ -15,23 +15,23 @@
   --radius-*: initial;
   --radius-full: 9999px;
 
-  --color-bg: hsl(var(--bg));
-  --color-surface: hsl(var(--surface));
-  --color-surface2: hsl(var(--surface-2));
-  --color-raised: hsl(var(--raised));
-  --color-sunken: hsl(var(--sunken));
-  --color-fg: hsl(var(--fg));
-  --color-muted: hsl(var(--muted));
-  --color-faint: hsl(var(--faint));
-  --color-border: hsl(var(--border));
-  --color-line-strong: hsl(var(--line-strong));
+  --color-bg: var(--craft-canvas, hsl(var(--bg)));
+  --color-surface: var(--craft-surface, hsl(var(--surface)));
+  --color-surface2: var(--craft-raised, hsl(var(--surface-2)));
+  --color-raised: var(--craft-raised, hsl(var(--raised)));
+  --color-sunken: var(--craft-sunken, hsl(var(--sunken)));
+  --color-fg: var(--craft-ink, hsl(var(--fg)));
+  --color-muted: var(--craft-muted, hsl(var(--muted)));
+  --color-faint: var(--craft-muted, hsl(var(--faint)));
+  --color-border: var(--craft-line, hsl(var(--border)));
+  --color-line-strong: var(--craft-edge, hsl(var(--line-strong)));
   --color-hover: hsl(var(--fg) / 0.05);
   --color-active: hsl(var(--fg) / 0.09);
-  --color-brand: hsl(var(--brand));
-  --color-brand2: hsl(var(--brand-2));
-  --color-brand-fill: hsl(var(--brand-fill));
-  --color-brand-hover: hsl(var(--brand-hover));
-  --color-brand-fg: hsl(var(--brand-fg));
+  --color-brand: var(--craft-link, hsl(var(--brand)));
+  --color-brand2: var(--craft-detail, hsl(var(--brand-2)));
+  --color-brand-fill: var(--craft-fill, hsl(var(--brand-fill)));
+  --color-brand-hover: var(--craft-hover, hsl(var(--brand-hover)));
+  --color-brand-fg: var(--craft-label, hsl(var(--brand-fg)));
   --color-accent: hsl(var(--accent));
   --color-scrim: hsl(var(--scrim) / 0.62);
 
@@ -84,7 +84,7 @@
 }
 /* A focused field: brand border and a soft ring instead of the outline. Use as focus-visible:field-focus. */
 @utility field-focus {
-  border-color: hsl(var(--brand));
+  border-color: var(--craft-link, hsl(var(--brand)));
   outline: 0;
   box-shadow: 0 0 0 3px hsl(var(--brand) / 0.18);
 }
@@ -189,12 +189,12 @@
 @media (min-width: 1024px) { :root { --gutter: 2rem; } }
 
 @layer base {
-  *, ::after, ::before, ::backdrop, ::file-selector-button { border-color: hsl(var(--border)); }
-  html { background: hsl(var(--bg)); scroll-behavior: smooth; scrollbar-color: hsl(var(--line-strong)) transparent; }
+  *, ::after, ::before, ::backdrop, ::file-selector-button { border-color: var(--craft-line, hsl(var(--border))); }
+  html { background: var(--craft-canvas, hsl(var(--bg))); scroll-behavior: smooth; scrollbar-color: var(--craft-edge, hsl(var(--line-strong))) transparent; }
   body {
     margin: 0;
-    background: hsl(var(--bg));
-    color: hsl(var(--fg));
+    background: var(--craft-canvas, hsl(var(--bg)));
+    color: var(--craft-ink, hsl(var(--fg)));
     font: 450 0.9375rem/1.5 var(--body);
     letter-spacing: 0.003em;
     -webkit-font-smoothing: antialiased;
@@ -204,7 +204,7 @@
   h1, h2 { letter-spacing: -0.03em; }
   p { text-wrap: pretty; }
   ::selection { background: hsl(var(--brand) / 0.3); }
-  :focus-visible { outline: 2px solid hsl(var(--brand)); outline-offset: 2px; }
+  :focus-visible { outline: 2px solid var(--craft-link, hsl(var(--brand))); outline-offset: 2px; }
   /* iOS zooms the page when a focused field's text is under 16px. */
   @media (pointer: coarse) {
     input, select, textarea { font-size: 16px; }
@@ -217,7 +217,7 @@
 
 /* Prism token colors — theme-aware (flip with .dark via the vars above) */
 .code-hl code {
-  color: hsl(var(--fg));
+  color: var(--craft-ink, hsl(var(--fg)));
   background: none;
   font-family: var(--mono);
 }
@@ -269,11 +269,11 @@
 
 /* Utilities */
 .brand-gradient {
-  background-color: hsl(var(--brand-fill));
-  color: hsl(var(--brand-fg));
+  background-color: var(--craft-fill, hsl(var(--brand-fill)));
+  color: var(--craft-label, hsl(var(--brand-fg)));
 }
 .brand-text {
-  color: hsl(var(--brand));
+  color: var(--craft-link, hsl(var(--brand)));
 }
 /* TokenCraft's signature: a fine dot grid behind heroes and empty states. */
 .grid-bg {

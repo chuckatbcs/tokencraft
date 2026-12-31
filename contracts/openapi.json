@@ -29000,6 +29000,35 @@
           }
         }
       },
+      "CraftAppearance": {
+        "type": "object",
+        "required": [
+          "artwork_style"
+        ],
+        "properties": {
+          "artwork_style": {
+            "type": "string"
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "primary_color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secondary_color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CraftAuthorization": {
         "type": "object",
         "required": [
@@ -34986,6 +35015,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "appearance": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CraftAppearance"
+              }
             ]
           },
           "craft_profile": {

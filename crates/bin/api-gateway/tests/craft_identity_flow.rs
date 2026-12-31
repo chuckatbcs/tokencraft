@@ -194,7 +194,12 @@ async fn identity_endpoint(
         )
           .into_response();
       }
-      json!({ "localAccountId": fixture.linked, "craftUserId": "usr_00000000000000000000000001" })
+      let mut checked = json!({ "localAccountId": fixture.linked, "craftUserId": "usr_00000000000000000000000001" });
+      if input["includeAppearance"] == true {
+        checked["appearance"] = json!({"artwork_style":"blueprint","primary_color":"#55aa77","secondary_color":"invalid"});
+        checked["appearanceMode"] = json!("dark");
+      }
+      checked
     }
     "sessions/revoke" => {
       fixture.revocation_calls += 1;
@@ -338,6 +343,7 @@ async fn provisions_the_invited_profile_once_and_recovers_a_lost_completion() {
   assert_eq!(body_json(recovered).await["redirect_to"], "/dashboard/organization");
   let me = body_json(app.clone().oneshot(get("/v1/auth/me", Some(&shared))).await.unwrap()).await;
   assert_eq!(me["user"]["id"], saved.id.as_str());
+  assert_eq!(me["appearance"], json!({"artwork_style":"blueprint","primary_color":"#55aa77","secondary_color":null,"mode":"dark"}));
   let accounts = body_json(app.clone().oneshot(get("/v1/accounts", Some(&shared))).await.unwrap()).await;
   assert_eq!(accounts["accounts"].as_array().unwrap().len(), 1);
   assert_eq!(accounts["accounts"][0]["account_id"], workspace);

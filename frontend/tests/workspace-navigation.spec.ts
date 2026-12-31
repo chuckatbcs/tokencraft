@@ -2031,3 +2031,26 @@ test.describe("TokenCraft public navigation", () => {
     await expect(page.getByRole("menuitem", { name: "Models" })).toBeVisible();
   });
 });
+
+test("account artwork stays in the workspace and a device mode can be cleared", async ({ page }) => {
+  await mockWorkspace(page);
+  await page.route("**/v1/auth/me", route => route.fulfill({ json: {
+    user: { id: "fixture-user", email: "studio@example.test", email_verified: true },
+    session_id: "fixture-session", sso_providers: [],
+    appearance: { mode: "light", artwork_style: "blueprint", primary_color: "#216f78", secondary_color: "#ae683b" },
+  } }));
+  await page.goto(workspace + "/projects");
+  const root = page.locator("html");
+  await expect(root).toHaveAttribute("data-artwork", "blueprint");
+  await expect(root).toHaveAttribute("data-craft-mode", "light");
+  const button = page.getByRole("button", { name: "Color theme" });
+  await button.click();
+  await page.getByRole("menuitemradio", { name: "Dark" }).click();
+  await expect(root).toHaveAttribute("data-craft-mode", "dark");
+  await button.click();
+  await page.getByRole("menuitemradio", { name: /Account/ }).click();
+  await expect(root).toHaveAttribute("data-craft-mode", "light");
+  await page.goto("/");
+  await expect(root).not.toHaveAttribute("data-artwork");
+  await expect(root).not.toHaveAttribute("style", /--craft-fill/);
+});

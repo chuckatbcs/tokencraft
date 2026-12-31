@@ -29,6 +29,7 @@ pub struct AuthContext {
   pub(crate) shared: bool,
   pub(crate) craft_user_id: Option<String>,
   pub(crate) preferred_locale: Option<String>,
+  pub(crate) appearance: Option<craft::CraftAppearance>,
   pub(crate) craft_profile: Option<craft::CraftProfile>,
 }
 
@@ -55,7 +56,13 @@ impl AuthContext {
   }
 
   pub(crate) async fn authenticate(headers: &HeaderMap, state: &AppState) -> Result<Self, ApiError> {
-    let presented = credential(headers, state).await?;
+    Self::authenticate_with_preferences(headers, state, false).await
+  }
+
+  pub(crate) async fn authenticate_with_preferences(
+    headers: &HeaderMap, state: &AppState, include_appearance: bool,
+  ) -> Result<Self, ApiError> {
+    let presented = credential(headers, state, include_appearance).await?;
     let auth = credential_read(&state.pool, CredentialRead::Session, async |connection| {
       Self::load_session(connection, presented, state.craft_identity.is_some()).await
     }).await?;
@@ -67,7 +74,7 @@ impl AuthContext {
     headers: &HeaderMap,
     state: &AppState,
   ) -> Result<Self, ApiError> {
-    let presented = credential(headers, state).await?;
+    let presented = credential(headers, state, false).await?;
     Self::load_session(exec, presented, state.craft_identity.is_some()).await?.check_authority(state).await
   }
 
@@ -77,15 +84,15 @@ impl AuthContext {
     require_writer: bool,
   ) -> Result<Self, ApiError> {
     if require_writer && !craft_queries::on_writer(&mut *exec).await? { return Err(craft::unavailable()); }
-    let (session_id, user_id, version, source, shared, craft_user_id, preferred_locale, craft_profile) = match presented {
-      Credential::Shared { digest, user, craft_user_id, preferred_locale, craft_profile } => {
+    let (session_id, user_id, version, source, shared, craft_user_id, preferred_locale, craft_profile, appearance) = match presented {
+      Credential::Shared { digest, user, craft_user_id, preferred_locale, craft_profile, appearance } => {
         let (id, version) = craft_queries::session_binding(&mut *exec, &digest).await?.ok_or_else(craft::invalid_session)?;
-        (SessionId::from_trusted(id), user, version, SessionSource::Local, true, craft_user_id, preferred_locale, craft_profile)
+        (SessionId::from_trusted(id), user, version, SessionSource::Local, true, craft_user_id, preferred_locale, craft_profile, appearance)
       }
       Credential::Legacy(claims) => {
         let user = UserId::from_trusted(claims.uid);
         if craft_queries::has_account(&mut *exec, &user).await? { return Err(craft::invalid_session()); }
-        (SessionId::from_trusted(claims.sid), user, claims.sv, claims.source, false, None, None, None)
+        (SessionId::from_trusted(claims.sid), user, claims.sv, claims.source, false, None, None, None, None)
       }
     };
     // Read ownership, revocation and the current user version from the same snapshot.
@@ -103,7 +110,7 @@ impl AuthContext {
     }
 
     Ok(AuthContext {
-      user: session.user, session_id, impersonating: session.impersonating, source, shared, craft_user_id, preferred_locale, craft_profile,
+      user: session.user, session_id, impersonating: session.impersonating, source, shared, craft_user_id, preferred_locale, craft_profile, appearance,
     })
   }
 
@@ -134,15 +141,15 @@ impl AuthContext {
 
 enum Credential {
   Legacy(SessionClaims),
-  Shared { digest: [u8; 32], user: UserId, craft_user_id: Option<String>, preferred_locale: Option<String>, craft_profile: Option<craft::CraftProfile> },
+  Shared { digest: [u8; 32], user: UserId, craft_user_id: Option<String>, preferred_locale: Option<String>, craft_profile: Option<craft::CraftProfile>, appearance: Option<craft::CraftAppearance> },
 }
 
-async fn credential(headers: &HeaderMap, state: &AppState) -> Result<Credential, ApiError> {
+async fn credential(headers: &HeaderMap, state: &AppState, include_appearance: bool) -> Result<Credential, ApiError> {
   match craft::opaque_cookie(headers, craft::SESSION_COOKIE) {
     SessionCookie::Token(token) => {
       let client = state.craft_identity.as_ref().ok_or_else(craft::unavailable)?;
-      let (user, craft_user_id, preferred_locale, craft_profile) = client.check(token).await?;
-      Ok(Credential::Shared { digest: client.handle_digest(token), user, craft_user_id, preferred_locale, craft_profile })
+      let (user, craft_user_id, preferred_locale, craft_profile, appearance) = client.check(token, include_appearance).await?;
+      Ok(Credential::Shared { digest: client.handle_digest(token), user, craft_user_id, preferred_locale, craft_profile, appearance })
     }
     SessionCookie::Missing if state.requires_craft_sign_in() => Err(craft::invalid_session()),
     SessionCookie::Missing => Ok(Credential::Legacy(session_claims(headers, state)?)),
