@@ -204,6 +204,7 @@ export type AvatarCrop = { x: number; y: number; size: number };
 export type CraftProfile = { display_name: string | null; picture: string | null; handle: string | null };
 
 export type ApiUser = {
+  appearance?: import("./craft-appearance.mjs").CraftAppearance;
   account_manager_url?: string;
   craft_profile?: CraftProfile;
   shared_language?: boolean;
@@ -232,7 +233,7 @@ export type ApiSession = {
 };
 
 type AuthResponse = { user: ApiUser; session_id: string };
-type MeResponse = { account_manager_url?: string; craft_profile?: CraftProfile; shared_language?: boolean; preferred_locale?: string | null; user: ApiUser; session_id: string; impersonation: boolean; sso_providers: string[] };
+type MeResponse = { appearance?: ApiUser["appearance"]; account_manager_url?: string; craft_profile?: CraftProfile; shared_language?: boolean; preferred_locale?: string | null; user: ApiUser; session_id: string; impersonation: boolean; sso_providers: string[] };
 export type { MeResponse };
 
 /** One of the caller's organizations (memberships), for the org switcher. */

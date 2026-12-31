@@ -82,7 +82,7 @@
 .tc-requests-table td[data-column="provider"] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .tc-requests-table-scroll[data-wide="true"] { overflow-x: auto; overscroll-behavior-inline: contain; }
-.tc-requests-table-scroll:focus-visible { outline: 2px solid hsl(var(--brand)); outline-offset: -2px; }
+.tc-requests-table-scroll:focus-visible { outline: 2px solid var(--interface-brand); outline-offset: -2px; }
 .tc-requests-table[data-wide="true"] { table-layout: auto; }
 .tc-requests-table[data-wide="true"] th { width: auto; min-width: 7rem; }
 .tc-requests-table[data-wide="true"] th:where([data-column="request"]) { min-width: 13rem; }
@@ -114,9 +114,9 @@
 }
 
 .tc-request-activity-day:hover,
-.tc-request-activity-day:focus-visible { background: hsl(var(--brand) / 0.12); }
+.tc-request-activity-day:focus-visible { background: color-mix(in srgb, var(--interface-brand) 12%, transparent); }
 
-.tc-request-activity-day:focus-visible { outline: 2px solid hsl(var(--brand)); outline-offset: -2px; }
+.tc-request-activity-day:focus-visible { outline: 2px solid var(--interface-brand); outline-offset: -2px; }
 
 .tc-request-activity-track {
   display: flex;
@@ -136,7 +136,7 @@
 }
 
 .tc-request-activity-bar > span,
-.tc-request-activity-legend { background: hsl(var(--brand) / 0.65); }
+.tc-request-activity-legend { background: color-mix(in srgb, var(--interface-brand) 65%, transparent); }
 .tc-request-activity [data-status="succeeded"] { background: #25936c; }
 .tc-request-activity [data-status="running"] { background: #5386cc; }
 .tc-request-activity [data-status="queued"] { background: #8875bc; }
@@ -146,7 +146,7 @@
 
 .tc-request-overview {
   border: 1px solid hsl(var(--border));
-  background: linear-gradient(125deg, hsl(var(--brand) / 0.08), transparent 55%), hsl(var(--surface));
+  background: linear-gradient(125deg, color-mix(in srgb, var(--interface-brand) 8%, transparent), transparent 55%), hsl(var(--surface));
 }
 
 .tc-request-cost-stages {
@@ -160,7 +160,7 @@
 .tc-request-cost-stages > div { background: hsl(var(--surface)); }
 .tc-request-cost-stages > [data-latest="true"] {
   background: hsl(var(--surface-2));
-  box-shadow: inset 0 2px hsl(var(--brand));
+  box-shadow: inset 0 2px var(--interface-brand);
 }
 
 .tc-requests-table tbody tr:last-child td { border-bottom: 0; }
@@ -171,11 +171,11 @@
 }
 
 .tc-requests-table tr[data-selected="true"] {
-  background: hsl(var(--brand) / 0.1);
+  background: color-mix(in srgb, var(--interface-brand) 10%, transparent);
 }
 
 .tc-requests-table tr[data-selected="true"] td:first-child {
-  box-shadow: inset 2px 0 hsl(var(--brand));
+  box-shadow: inset 2px 0 var(--interface-brand);
 }
 
 .tc-requests-row-title {
@@ -188,10 +188,10 @@
   text-align: left;
 }
 
-.tc-requests-row-title:hover { color: hsl(var(--brand)); }
+.tc-requests-row-title:hover { color: var(--interface-brand); }
 
 .tc-requests-workspace button:focus-visible {
-  outline: 2px solid hsl(var(--brand));
+  outline: 2px solid var(--interface-brand);
   outline-offset: 2px;
 }
 

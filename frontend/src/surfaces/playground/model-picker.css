@@ -18,12 +18,12 @@
 
 .model-picker-trigger:hover,
 .model-picker-trigger[aria-expanded="true"] {
-  border-color: hsl(var(--brand) / 0.55);
-  box-shadow: 0 0 0 2px hsl(var(--brand) / 0.12);
+  border-color: color-mix(in srgb, var(--interface-brand) 55%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--interface-brand) 12%, transparent);
 }
 
 .model-picker-trigger:focus-visible {
-  outline: 2px solid hsl(var(--brand));
+  outline: 2px solid var(--interface-brand);
   outline-offset: 3px;
 }
 
@@ -57,11 +57,11 @@
 }
 
 .model-picker-option[aria-selected="true"] {
-  background: hsl(var(--brand) / 0.09);
+  background: color-mix(in srgb, var(--interface-brand) 9%, transparent);
 }
 
 .model-picker-option[aria-selected="true"][data-active="true"] {
-  border-color: hsl(var(--brand) / 0.3);
+  border-color: color-mix(in srgb, var(--interface-brand) 30%, transparent);
 }
 
 @media (prefers-reduced-motion: no-preference) {

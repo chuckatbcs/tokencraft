@@ -1,59 +1,67 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from "react";
+import { useAuth } from "./auth";
+import { paint, validMode, type Choice, type CraftAppearance } from "./craft-appearance.mjs";
 
 type Mode = "light" | "dark";
-
-/**
- * Per-surface theming. Each surface (marketing, dashboard, playground, …) wraps
- * its tree in <ThemeProvider surface="…"> and gets an independent light/dark
- * choice, persisted per surface. The wrapper toggles the `.dark` class locally,
- * so Tailwind `dark:` variants + the CSS token vars flip only within that surface
- * — this mirrors bt's "day/night option for each part of the website".
- */
-const ThemeCtx = createContext<{ mode: Mode; toggle: () => void; set: (m: Mode) => void }>({
-  mode: "light",
-  toggle: () => {},
-  set: () => {},
-});
-
-function initialMode(surface: string, defaultMode?: Mode): Mode {
-  try {
-    const stored = localStorage.getItem(`theme:${surface}`);
-    if (stored === "light" || stored === "dark") return stored;
-  } catch {
-    // A browser can disable storage while the rest of the console still works.
-  }
-  return defaultMode ?? (window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+type Artwork = CraftAppearance["artwork_style"];
+type Theme = { mode: Mode; override: Choice | null; artwork?: Artwork; setArt?: (value: Artwork) => void;
+  account?: Choice | null; toggle: () => void; set: (choice: Choice | null) => void };
+const ThemeCtx = createContext<Theme>({ mode: "light", override: null, toggle() {}, set() {} });
+const key = "tokencraft:device-mode";
+const media = window.matchMedia("(prefers-color-scheme: dark)");
+function read(name: string) {
+  try { return validMode(localStorage.getItem(name)); } catch { return null; }
 }
 
-export function ThemeProvider({
-  surface,
-  defaultMode,
-  children,
-}: {
-  surface: string;
-  defaultMode?: Mode;
-  children: ReactNode;
+export function ThemeProvider({ surface, defaultMode, children }: {
+  surface: string; defaultMode?: Mode; children: ReactNode;
 }) {
-  const [mode, setMode] = useState<Mode>(() => initialMode(surface, defaultMode));
-
-  useEffect(() => {
-    // Popups render at the end of the page, outside this wrapper, so the page root carries the theme too.
-    document.documentElement.classList.toggle("dark", mode === "dark");
+  const { user } = useAuth();
+  const workspace = surface === "dashboard" || surface === "admin";
+  const appearance = user?.appearance;
+  // Guests can preview either family. Their local choice never overwrites a member preference.
+  const [guestArt, setGuestArt] = useState<Artwork>(() => {
+    try { return localStorage.getItem("tokencraft:guest-artwork") === "blueprint" ? "blueprint" : "fold"; }
+    catch { return "fold"; }
+  });
+  function setArt(value: Artwork) {
+    setGuestArt(value);
+    try { localStorage.setItem("tokencraft:guest-artwork", value); } catch { /* Page only. */ }
+  }
+  const [override, change] = useState(() => read(key));
+  const [dark, setDark] = useState(media.matches);
+  // Older versions saved even implicit defaults, so only use these as a fallback.
+  const choice = override ?? validMode(appearance?.mode) ?? read("theme:" + surface) ?? defaultMode ?? "system";
+  const mode = choice === "system" ? dark ? "dark" : "light" : choice;
+  useLayoutEffect(() => {
+    const update = () => setDark(media.matches);
+    const sync = () => change(read(key));
+    media.addEventListener("change", update);
+    window.addEventListener("storage", sync);
+    return () => {
+      media.removeEventListener("change", update);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    // Portal menus share the document palette. Always clear it on the way back to marketing.
+    const root = document.documentElement;
+    root.classList.toggle("dark", mode === "dark");
+    if (workspace) return paint(root, appearance, mode);
+  }, [appearance, workspace, mode]);
+  function set(value: Choice | null) {
+    change(value);
     try {
-      localStorage.setItem(`theme:${surface}`, mode);
-    } catch {
-      // The selected theme remains active for the current page.
-    }
-  }, [surface, mode]);
-
-  const set = (m: Mode) => setMode(m);
-  const toggle = () => setMode((m) => (m === "dark" ? "light" : "dark"));
-
-  return (
-    <ThemeCtx.Provider value={{ mode, toggle, set }}>
-      <div className={mode === "dark" ? "dark" : ""}>{children}</div>
-    </ThemeCtx.Provider>
-  );
+      if (value) localStorage.setItem(key, value);
+      else localStorage.removeItem(key);
+    } catch { /* Page only. */ }
+  }
+  const toggle = () => set(mode === "dark" ? "light" : "dark");
+  return <ThemeCtx.Provider value={{ mode, override, account: appearance?.mode, set, toggle,
+    artwork: workspace || surface === "marketing" ? appearance?.artwork_style ?? (user ? "fold" : guestArt) : undefined,
+    setArt: !user && surface === "marketing" ? setArt : undefined }}>
+    <div className={mode === "dark" ? "dark" : ""}>{children}</div>
+  </ThemeCtx.Provider>;
 }
 
 export const useTheme = () => useContext(ThemeCtx);

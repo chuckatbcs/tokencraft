@@ -55,7 +55,7 @@
 .tc-debug-controls input {
   width: 100%;
   min-width: 0;
-  accent-color: hsl(var(--brand));
+  accent-color: var(--interface-brand);
 }
 
 .tc-debug-row {
@@ -100,8 +100,8 @@
 }
 
 .tc-debug-step[aria-pressed="true"] {
-  border-color: hsl(var(--brand) / 0.45);
-  background: hsl(var(--brand) / 0.1);
+  border-color: color-mix(in srgb, var(--interface-brand) 45%, transparent);
+  background: color-mix(in srgb, var(--interface-brand) 10%, transparent);
 }
 
 .tc-request-debugger [data-tone="ok"] { --trace-tone: var(--trace-green); }
@@ -177,7 +177,7 @@
   inset-block: 0;
   inset-inline-start: var(--trace-head);
   width: 1px;
-  background: hsl(var(--brand));
+  background: var(--interface-brand);
 }
 
 .tc-debug-elapsed {
@@ -203,8 +203,8 @@
 }
 
 .tc-debug-tabs button[aria-pressed="true"] {
-  border-color: hsl(var(--brand));
-  color: hsl(var(--brand));
+  border-color: var(--interface-brand);
+  color: var(--interface-brand);
   font-weight: 650;
 }
 

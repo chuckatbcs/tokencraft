@@ -111,6 +111,10 @@ struct LocalAccount {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionAccount {
+  #[serde(default)]
+  appearance: serde_json::Value,
+  #[serde(default)]
+  appearance_mode: serde_json::Value,
   handle: Option<String>,
   profile: Option<SessionProfile>,
   local_account_id: String,
@@ -132,7 +136,27 @@ pub struct CraftProfile {
   pub display_name: Option<String>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct CraftAppearance {
+  pub artwork_style: String,
+  pub primary_color: Option<String>,
+  pub secondary_color: Option<String>,
+  pub mode: Option<String>,
+}
+
 impl SessionAccount {
+  fn appearance(&self) -> Option<CraftAppearance> {
+    let field = |key: &str| self.appearance[key].as_str();
+    let color = |key: &str| field(key).filter(|hex| hex.len() == 7 && hex.starts_with('#')
+      && hex.bytes().skip(1).all(|b| b.is_ascii_hexdigit())).map(str::to_owned);
+    Some(CraftAppearance {
+      artwork_style: field("artwork_style").filter(|v| matches!(*v, "fold" | "blueprint"))?.to_owned(),
+      primary_color: color("primary_color"),
+      secondary_color: color("secondary_color"),
+      mode: self.appearance_mode.as_str().filter(|v| matches!(*v, "dark" | "light" | "system")).map(str::to_owned),
+    })
+  }
+
   fn profile(self, issuer: &str) -> Option<CraftProfile> {
     let profile = self.profile?;
     let prefix = format!("{issuer}/picture/");
@@ -507,15 +531,18 @@ impl CraftIdentity {
     Ok(result)
   }
 
-  pub(crate) async fn check(&self, session: &str) -> ApiResult<(UserId, Option<String>, Option<String>, Option<CraftProfile>)> {
+  pub(crate) async fn check(&self, session: &str, include_appearance: bool) -> ApiResult<(UserId, Option<String>, Option<String>, Option<CraftProfile>, Option<CraftAppearance>)> {
+    let mut request = json!({ "session": session });
+    if include_appearance { request["includeAppearance"] = json!(true); }
     let mut result: SessionAccount = self
-      .call("sessions/check", json!({ "session": session }))
+      .call("sessions/check", request)
       .await?;
     if result.craft_user_id.as_ref().is_some_and(|id| !id_core::is_crockford_id(id, "usr")) {
       return Err(unavailable());
     }
+    let appearance = result.appearance();
     Ok((result.local_account_id.parse().map_err(|_| unavailable())?, result.craft_user_id.take(),
-      result.preferred_locale.take(), result.profile(self.issuer.as_str())))
+      result.preferred_locale.take(), result.profile(self.issuer.as_str()), appearance))
   }
 
   pub(crate) async fn set_language(&self, session: &str, user: &UserId, language: &serde_json::Value) -> ApiResult<()> {

@@ -22,6 +22,8 @@ pub struct MeResponse {
   pub impersonation: bool,
   pub shared_language: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub appearance: Option<crate::auth::craft_identity::CraftAppearance>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub craft_profile: Option<crate::auth::craft_identity::CraftProfile>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub account_manager_url: Option<String>,
@@ -41,7 +43,8 @@ pub struct MeResponse {
     (status = 401, description = "Not logged in")
   )
 )]
-pub async fn me_handler(State(state): State<AppState>, auth: AuthContext) -> ApiResult<Json<MeResponse>> {
+pub async fn me_handler(State(state): State<AppState>, headers: axum::http::HeaderMap) -> ApiResult<Json<MeResponse>> {
+  let auth = AuthContext::authenticate_with_preferences(&headers, &state, true).await?;
   let mut user = UserBody::from_user(&auth.user);
   let impersonation = auth.is_impersonation();
   let shared = auth.shared && !impersonation;
@@ -57,6 +60,7 @@ pub async fn me_handler(State(state): State<AppState>, auth: AuthContext) -> Api
     .map(|c| c.provider)
     .collect();
   Ok(Json(MeResponse {
+    appearance: auth.appearance.filter(|_| shared),
     craft_profile,
     account_manager_url: state
       .craft_identity
