@@ -7,6 +7,7 @@ import { api, API_BASE_URL } from "@/lib/api";
 import { gatewayEnabled, staticPreview } from "@/lib/gateway";
 import { getStartedPath } from "@/lib/onboarding";
 import { useTheme } from "@/lib/theme";
+import { PrismField } from "./PrismField";
 import "./landing.css";
 
 // three.js loads only when the hero can draw it.
@@ -149,7 +150,7 @@ export default function Landing() {
     })().catch(() => { /* The public landing page and manual sign-in stay available. */ });
     return () => controller.abort();
   }, [loading, user]);
-  const { mode } = useTheme();
+  const { mode, artwork } = useTheme();
   const start = getStartedPath(Boolean(user));
   const agent = getStartedPath(Boolean(user), true);
   const page = useRef<HTMLDivElement>(null);
@@ -187,10 +188,9 @@ export default function Landing() {
     <div className="landing-page" ref={page}>
       <section className="landing-hero" aria-labelledby="landing-title">
         <Container className="landing-hero-content">
-          <p className="landing-kicker">The open-source AI gateway</p>
           <h1 id="landing-title">All your AI tools. <span>One gateway.</span></h1>
           <p className="landing-hero-description">
-            One integration for text, images, video, audio and 3D. Route requests across connected models and providers using your workload and routing policy.
+            One integration for text, images, video, audio and 3D. Route requests across connected models and providers using your routing policy.
           </p>
           <div className="landing-actions">
             {staticPreview ? (
@@ -213,6 +213,7 @@ export default function Landing() {
               height={1024}
             />
           )}
+          <div className="landing-field" data-landing-art={artwork}><PrismField /></div>
         </div>
         {webgl && !stillMotion && (
           <button

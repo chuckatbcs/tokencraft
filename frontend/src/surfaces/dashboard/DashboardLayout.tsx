@@ -115,6 +115,7 @@ function DashboardShell({ accountInQuery }: { accountInQuery: boolean }) {
           <nav id="workspace-navigation" aria-label="Workspace navigation" className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
             <WorkspaceLinks collapsed={collapsed} />
           </nav>
+          <div aria-hidden className="pointer-events-none h-28 shrink opacity-55 [background:var(--craft-field)] [mask-image:linear-gradient(transparent,black)] forced-colors:hidden" />
         </aside>
 
         <div className="flex min-w-0 flex-1 flex-col">
@@ -140,6 +141,7 @@ function DashboardShell({ accountInQuery }: { accountInQuery: boolean }) {
               </div>
             )}
             <div className="ml-auto flex min-h-12 shrink-0 items-center gap-1">
+              <span aria-hidden className="mr-2 hidden h-3 w-8 [background:var(--craft-rule)] xl:block forced-colors:hidden" />
               <ThemeToggle className="border-transparent" />
               <WorkspaceAccountMenu />
             </div>

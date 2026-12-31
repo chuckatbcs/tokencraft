@@ -9,29 +9,29 @@
 
 /*
  * Design tokens. Corners are square, type is Figtree with JetBrains Mono for labels and code, and every page uses
- * one spacing scale. Colours are HSL triples (see :root) so plain CSS can also write hsl(var(--brand) / 0.2).
+ * one spacing scale. Colours are HSL triples (see :root) so plain CSS can also write color-mix(in srgb, var(--interface-brand) 20%, transparent).
  */
 @theme inline {
   --radius-*: initial;
   --radius-full: 9999px;
 
-  --color-bg: hsl(var(--bg));
-  --color-surface: hsl(var(--surface));
-  --color-surface2: hsl(var(--surface-2));
-  --color-raised: hsl(var(--raised));
-  --color-sunken: hsl(var(--sunken));
-  --color-fg: hsl(var(--fg));
-  --color-muted: hsl(var(--muted));
-  --color-faint: hsl(var(--faint));
-  --color-border: hsl(var(--border));
-  --color-line-strong: hsl(var(--line-strong));
+  --color-bg: var(--craft-canvas, hsl(var(--bg)));
+  --color-surface: var(--craft-surface, hsl(var(--surface)));
+  --color-surface2: var(--craft-raised, hsl(var(--surface-2)));
+  --color-raised: var(--craft-raised, hsl(var(--raised)));
+  --color-sunken: var(--craft-sunken, hsl(var(--sunken)));
+  --color-fg: var(--craft-ink, hsl(var(--fg)));
+  --color-muted: var(--craft-muted, hsl(var(--muted)));
+  --color-faint: var(--craft-muted, hsl(var(--faint)));
+  --color-border: var(--craft-line, hsl(var(--border)));
+  --color-line-strong: var(--craft-edge, hsl(var(--line-strong)));
   --color-hover: hsl(var(--fg) / 0.05);
   --color-active: hsl(var(--fg) / 0.09);
-  --color-brand: hsl(var(--brand));
-  --color-brand2: hsl(var(--brand-2));
-  --color-brand-fill: hsl(var(--brand-fill));
-  --color-brand-hover: hsl(var(--brand-hover));
-  --color-brand-fg: hsl(var(--brand-fg));
+  --color-brand: var(--interface-brand);
+  --color-brand2: var(--craft-detail, hsl(var(--brand-2)));
+  --color-brand-fill: var(--craft-fill, hsl(var(--brand-fill)));
+  --color-brand-hover: var(--craft-hover, hsl(var(--brand-hover)));
+  --color-brand-fg: var(--craft-label, hsl(var(--brand-fg)));
   --color-accent: hsl(var(--accent));
   --color-scrim: hsl(var(--scrim) / 0.62);
 
@@ -52,7 +52,7 @@
   --spacing-control-lg: 2.75rem;
   --spacing-control-touch: 2.5rem;
 
-  --shadow-glow: 0 0 0 1px hsl(var(--brand) / 0.25), 0 12px 28px -16px rgb(0 0 0 / 0.35);
+  --shadow-glow: 0 0 0 1px color-mix(in srgb, var(--interface-brand) 25%, transparent), 0 12px 28px -16px rgb(0 0 0 / 0.35);
   --shadow-pop: var(--pop);
 
   --ease-standard: var(--ease);
@@ -84,9 +84,9 @@
 }
 /* A focused field: brand border and a soft ring instead of the outline. Use as focus-visible:field-focus. */
 @utility field-focus {
-  border-color: hsl(var(--brand));
+  border-color: var(--craft-link, hsl(var(--brand)));
   outline: 0;
-  box-shadow: 0 0 0 3px hsl(var(--brand) / 0.18);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--interface-brand) 18%, transparent);
 }
 @utility duration-fast { --tw-duration: 100ms; transition-duration: 100ms; }
 @utility duration-base { --tw-duration: 150ms; transition-duration: 150ms; }
@@ -95,31 +95,32 @@
 /* Declared on both so each resolves against its own theme. */
 :root,
 .dark {
+  --interface-brand: var(--craft-link, hsl(var(--brand)));
   --action: var(--fg);
   --action-fg: var(--bg);
 }
 
 /*
- * Colour roles shared by the public site and the console. Neutrals lean slightly cool toward the teal brand.
+ * Colour roles shared by the public site and the console. Paper and graphite match the shared Craft surfaces.
  * bg is the page, surface a card, surface-2 a well or tab strip, sunken a field, raised a popup.
- * brand is teal text and lines; brand-fill is the primary button with brand-fg on it.
+ * brand is Craft blue text and lines; brand-fill is the primary button with brand-fg on it.
  */
 :root {
   color-scheme: light;
-  --bg: 180 9% 96%;
-  --surface: 0 0% 100%;
-  --surface-2: 185 10% 91%;
-  --raised: 0 0% 100%;
-  --sunken: 185 12% 94%;
-  --fg: 200 14% 10%;
-  --muted: 200 7% 33%;
-  --faint: 200 5% 42%;
-  --border: 190 10% 83%;
-  --line-strong: 192 9% 70%;
-  --brand: 176 82% 24%;
-  --brand-2: 186 72% 30%;
-  --brand-fill: 176 82% 26%;
-  --brand-hover: 176 84% 21%;
+  --bg: 40 27% 94%;
+  --surface: 40 47% 96%;
+  --surface-2: 40 22% 92%;
+  --raised: 38 100% 98%;
+  --sunken: 40 27% 89%;
+  --fg: 30 12% 13%;
+  --muted: 28 11% 34%;
+  --faint: 28 8% 39%;
+  --border: 38 15% 82%;
+  --line-strong: 32 10% 52%;
+  --brand: 226 64% 44%;
+  --brand-2: 224 59% 42%;
+  --brand-fill: 226 73% 53%;
+  --brand-hover: 226 70% 46%;
   --brand-fg: 0 0% 100%;
   --accent: 42 92% 54%;
   --scrim: 200 20% 8%;
@@ -139,21 +140,21 @@
 
 .dark {
   color-scheme: dark;
-  --bg: 200 9% 9%;
-  --surface: 200 8% 12%;
-  --surface-2: 200 7% 16%;
-  --raised: 200 7% 15%;
-  --sunken: 200 10% 7%;
-  --fg: 180 10% 95%;
-  --muted: 190 6% 72%;
-  --faint: 192 5% 58%;
-  --border: 195 7% 22%;
-  --line-strong: 194 7% 31%;
-  --brand: 170 66% 56%;
-  --brand-2: 182 62% 52%;
-  --brand-fill: 170 72% 47%;
-  --brand-hover: 170 70% 56%;
-  --brand-fg: 180 60% 6%;
+  --bg: 240 2% 10.4%;
+  --surface: 240 1% 13.5%;
+  --surface-2: 240 2% 16%;
+  --raised: 240 2% 17%;
+  --sunken: 240 2% 8%;
+  --fg: 240 4% 95%;
+  --muted: 240 2% 71%;
+  --faint: 240 2% 64%;
+  --border: 240 2% 23%;
+  --line-strong: 240 3% 47%;
+  --brand: 224 100% 77%;
+  --brand-2: 214 98% 76%;
+  --brand-fill: 225 80% 57%;
+  --brand-hover: 225 70% 52%;
+  --brand-fg: 0 0% 100%;
   --accent: 42 82% 58%;
   --scrim: 200 20% 4%;
   --pop: 0 12px 32px -8px rgb(0 0 0 / 0.55), 0 2px 8px -2px rgb(0 0 0 / 0.35);
@@ -189,12 +190,12 @@
 @media (min-width: 1024px) { :root { --gutter: 2rem; } }
 
 @layer base {
-  *, ::after, ::before, ::backdrop, ::file-selector-button { border-color: hsl(var(--border)); }
-  html { background: hsl(var(--bg)); scroll-behavior: smooth; scrollbar-color: hsl(var(--line-strong)) transparent; }
+  *, ::after, ::before, ::backdrop, ::file-selector-button { border-color: var(--craft-line, hsl(var(--border))); }
+  html { background: var(--craft-canvas, hsl(var(--bg))); scroll-behavior: smooth; scrollbar-color: var(--craft-edge, hsl(var(--line-strong))) transparent; }
   body {
     margin: 0;
-    background: hsl(var(--bg));
-    color: hsl(var(--fg));
+    background: var(--craft-canvas, hsl(var(--bg)));
+    color: var(--craft-ink, hsl(var(--fg)));
     font: 450 0.9375rem/1.5 var(--body);
     letter-spacing: 0.003em;
     -webkit-font-smoothing: antialiased;
@@ -203,8 +204,8 @@
   h1, h2, h3 { text-wrap: balance; }
   h1, h2 { letter-spacing: -0.03em; }
   p { text-wrap: pretty; }
-  ::selection { background: hsl(var(--brand) / 0.3); }
-  :focus-visible { outline: 2px solid hsl(var(--brand)); outline-offset: 2px; }
+  ::selection { background: color-mix(in srgb, var(--interface-brand) 30%, transparent); }
+  :focus-visible { outline: 2px solid var(--craft-link, hsl(var(--brand))); outline-offset: 2px; }
   /* iOS zooms the page when a focused field's text is under 16px. */
   @media (pointer: coarse) {
     input, select, textarea { font-size: 16px; }
@@ -217,7 +218,7 @@
 
 /* Prism token colors — theme-aware (flip with .dark via the vars above) */
 .code-hl code {
-  color: hsl(var(--fg));
+  color: var(--craft-ink, hsl(var(--fg)));
   background: none;
   font-family: var(--mono);
 }
@@ -269,11 +270,11 @@
 
 /* Utilities */
 .brand-gradient {
-  background-color: hsl(var(--brand-fill));
-  color: hsl(var(--brand-fg));
+  background-color: var(--craft-fill, hsl(var(--brand-fill)));
+  color: var(--craft-label, hsl(var(--brand-fg)));
 }
 .brand-text {
-  color: hsl(var(--brand));
+  color: var(--craft-link, hsl(var(--brand)));
 }
 /* TokenCraft's signature: a fine dot grid behind heroes and empty states. */
 .grid-bg {

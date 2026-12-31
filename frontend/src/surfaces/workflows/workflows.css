@@ -4,8 +4,8 @@
   --wf-line: hsl(var(--border));
   --wf-fg: hsl(var(--fg));
   --wf-muted: hsl(var(--muted));
-  --wf-brand: hsl(var(--brand));
-  --wf-accent: hsl(var(--brand) / .13);
+  --wf-brand: var(--interface-brand);
+  --wf-accent: color-mix(in srgb, var(--interface-brand) 13%, transparent);
   --wf-action: hsl(var(--action));
   --wf-action-fg: hsl(var(--action-fg));
   --wf-success: light-dark(#315f47, #a0d3b2);

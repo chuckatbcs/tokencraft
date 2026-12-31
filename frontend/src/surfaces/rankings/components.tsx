@@ -16,7 +16,7 @@ import {
 } from "@/lib/rankings";
 
 /* ── Sparkline ── */
-export function Sparkline({ data, className, stroke = "hsl(var(--brand))" }: { data: number[]; className?: string; stroke?: string }) {
+export function Sparkline({ data, className, stroke = "var(--interface-brand)" }: { data: number[]; className?: string; stroke?: string }) {
   const w = 96;
   const h = 28;
   const min = Math.min(...data);
