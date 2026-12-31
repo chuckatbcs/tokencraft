@@ -2067,7 +2067,10 @@ test("account artwork stays in the workspace and a device mode can be cleared", 
   await button.click();
   await page.getByRole("menuitemradio", { name: /Account/ }).click();
   await expect(root).toHaveAttribute("data-craft-mode", "light");
-  await page.goto("/");
+  await root.evaluate(element => element.setAttribute("data-navigation-check", "workspace"));
+  await page.getByRole("complementary").getByRole("link", { name: "TokenCraft home" }).click();
+  await expect(page.locator(".landing-field")).toHaveAttribute("data-landing-art", "blueprint");
+  await expect(root).toHaveAttribute("data-navigation-check", "workspace");
   await expect(root).not.toHaveAttribute("data-artwork");
   await expect(root).not.toHaveAttribute("style", /--craft-fill/);
 });

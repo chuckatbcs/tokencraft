@@ -422,7 +422,7 @@ function AvatarOption({
       className={
         "flex flex-col gap-2 rounded-xl border-2 p-3 transition " +
         (selected
-          ? "border-[hsl(var(--brand))] bg-[hsl(var(--brand))]/5 shadow-glow"
+          ? "border-brand bg-brand/5 shadow-glow"
           : "border-transparent opacity-50 hover:opacity-80")
       }
     >
@@ -480,7 +480,7 @@ function GradientModal({
               title={g.label}
               className={
                 "flex flex-col items-center gap-1.5 rounded-lg p-2 transition hover:bg-surface2 " +
-                (g.slug === current ? "bg-surface2 ring-2 ring-[hsl(var(--brand))]" : "")
+                (g.slug === current ? "bg-surface2 ring-2 ring-brand" : "")
               }
             >
               <span className="h-10 w-10 rounded-full" style={{ background: g.css }} />

@@ -9,7 +9,7 @@
 
 /*
  * Design tokens. Corners are square, type is Figtree with JetBrains Mono for labels and code, and every page uses
- * one spacing scale. Colours are HSL triples (see :root) so plain CSS can also write hsl(var(--brand) / 0.2).
+ * one spacing scale. Colours are HSL triples (see :root) so plain CSS can also write color-mix(in srgb, var(--interface-brand) 20%, transparent).
  */
 @theme inline {
   --radius-*: initial;
@@ -27,7 +27,7 @@
   --color-line-strong: var(--craft-edge, hsl(var(--line-strong)));
   --color-hover: hsl(var(--fg) / 0.05);
   --color-active: hsl(var(--fg) / 0.09);
-  --color-brand: var(--craft-link, hsl(var(--brand)));
+  --color-brand: var(--interface-brand);
   --color-brand2: var(--craft-detail, hsl(var(--brand-2)));
   --color-brand-fill: var(--craft-fill, hsl(var(--brand-fill)));
   --color-brand-hover: var(--craft-hover, hsl(var(--brand-hover)));
@@ -52,7 +52,7 @@
   --spacing-control-lg: 2.75rem;
   --spacing-control-touch: 2.5rem;
 
-  --shadow-glow: 0 0 0 1px hsl(var(--brand) / 0.25), 0 12px 28px -16px rgb(0 0 0 / 0.35);
+  --shadow-glow: 0 0 0 1px color-mix(in srgb, var(--interface-brand) 25%, transparent), 0 12px 28px -16px rgb(0 0 0 / 0.35);
   --shadow-pop: var(--pop);
 
   --ease-standard: var(--ease);
@@ -86,7 +86,7 @@
 @utility field-focus {
   border-color: var(--craft-link, hsl(var(--brand)));
   outline: 0;
-  box-shadow: 0 0 0 3px hsl(var(--brand) / 0.18);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--interface-brand) 18%, transparent);
 }
 @utility duration-fast { --tw-duration: 100ms; transition-duration: 100ms; }
 @utility duration-base { --tw-duration: 150ms; transition-duration: 150ms; }
@@ -95,6 +95,7 @@
 /* Declared on both so each resolves against its own theme. */
 :root,
 .dark {
+  --interface-brand: var(--craft-link, hsl(var(--brand)));
   --action: var(--fg);
   --action-fg: var(--bg);
 }
@@ -203,7 +204,7 @@
   h1, h2, h3 { text-wrap: balance; }
   h1, h2 { letter-spacing: -0.03em; }
   p { text-wrap: pretty; }
-  ::selection { background: hsl(var(--brand) / 0.3); }
+  ::selection { background: color-mix(in srgb, var(--interface-brand) 30%, transparent); }
   :focus-visible { outline: 2px solid var(--craft-link, hsl(var(--brand))); outline-offset: 2px; }
   /* iOS zooms the page when a focused field's text is under 16px. */
   @media (pointer: coarse) {
