@@ -18,6 +18,8 @@ use super::google::GoogleProofAuth;
 use crate::error::{ApiError, ApiResult};
 
 pub(crate) const SESSION_COOKIE: &str = "__Host-tokencraft-shared";
+// Craft Auth still checks idle expiry and revocation on use.
+pub(crate) const BROWSER_MAX_AGE: i64 = 30 * 24 * 60 * 60;
 pub(crate) const SIGNED_OUT_COOKIE: &str = "__Host-tokencraft-signed-out";
 pub(crate) const CONFIRM_COOKIE: &str = "__Host-tokencraft-shared-confirm";
 pub(crate) const PROVISION_COOKIE: &str = "__Host-tokencraft-shared-provision";
