@@ -5,14 +5,14 @@ import * as THREE from "three";
 
 /** The rays leaving the prism: the angle each fans out at, and its colour. */
 const RAYS = [
-  { angle: 0.3, color: "#38bdf8" },
-  { angle: 0.16, color: "#22d3ee" },
-  { angle: 0.02, color: "#2dd4bf" },
-  { angle: -0.12, color: "#6ee7b7" },
-  { angle: -0.26, color: "#bef264" },
+  { angle: 0.3, color: "#a9e3ff" },
+  { angle: 0.16, color: "#69c5ff" },
+  { angle: 0.02, color: "#6799ff" },
+  { angle: -0.12, color: "#8292ff" },
+  { angle: -0.26, color: "#b6a0ff" },
 ];
 // The backdrop repeats the CSS colour the hero's canvas sits on, in each theme.
-const BACKDROP = { dark: "#0a1213", light: "#e3f0ee" };
+const BACKDROP = { dark: "#121728", light: "#e7edfc" };
 const BEAM_LENGTH = 16;
 const SIDE = 2.3;
 const CHAMFER = 0.2;
@@ -125,11 +125,11 @@ function Studio({ light }: { light: boolean }) {
     <Environment resolution={128} frames={1}>
       <Lightformer form="rect" intensity={light ? 3 : 2} position={[0, 6, 1]} rotation-x={Math.PI / 2} scale={[8, 1.5, 1]} />
       <Lightformer form="rect" intensity={2.5} position={[-6, 0, 2]} rotation-y={Math.PI / 2} scale={[1.4, 6, 1]} />
-      <Lightformer form="rect" intensity={1.8} color="#2dd4bf" position={[6, 0, 2]} rotation-y={-Math.PI / 2} scale={[1.4, 6, 1]} />
-      <Lightformer form="rect" intensity={0.35} color="#99f6e4" position={[0, 0, 9]} scale={[14, 10, 1]} />
+      <Lightformer form="rect" intensity={1.8} color="#6799ff" position={[6, 0, 2]} rotation-y={-Math.PI / 2} scale={[1.4, 6, 1]} />
+      <Lightformer form="rect" intensity={0.35} color="#c4ddff" position={[0, 0, 9]} scale={[14, 10, 1]} />
       {/* Two panels behind the camera: the faces turned toward the viewer sweep through them as the glass turns. */}
       <Lightformer form="rect" intensity={light ? 1.6 : 1.3} position={[-4, 2.5, 8]} rotation-y={Math.PI} scale={[2.2, 6, 1]} />
-      <Lightformer form="rect" intensity={1.1} color="#5eead4" position={[4.5, -2, 8]} rotation-y={Math.PI} scale={[1.6, 5, 1]} />
+      <Lightformer form="rect" intensity={1.1} color="#8ba9ff" position={[4.5, -2, 8]} rotation-y={Math.PI} scale={[1.6, 5, 1]} />
     </Environment>
   );
 }
@@ -140,7 +140,7 @@ function Glass({ geometry, edges, light }: ReturnType<typeof useSolid> & { light
     <mesh geometry={geometry} renderOrder={1}>
       <lineSegments geometry={edges} renderOrder={2}>
         <lineBasicMaterial
-          color={light ? "#0f766e" : "#b6fff0"}
+          color={light ? "#2849b7" : "#ccddff"}
           opacity={light ? 0.45 : 0.3}
           blending={light ? THREE.NormalBlending : THREE.AdditiveBlending}
           transparent
@@ -160,8 +160,8 @@ function Glass({ geometry, edges, light }: ReturnType<typeof useSolid> & { light
         clearcoat={1}
         clearcoatRoughness={0}
         envMapIntensity={light ? 1.2 : 1.8}
-        color={light ? "#f2fffc" : "#eafffb"}
-        attenuationColor="#2dd4bf"
+        color={light ? "#f3f7ff" : "#ecf3ff"}
+        attenuationColor="#6799ff"
         attenuationDistance={light ? 3 : 6}
       />
     </mesh>
@@ -210,7 +210,7 @@ function Scene({ light, running }: SceneProps) {
       <color attach="background" args={[light ? BACKDROP.light : BACKDROP.dark]} />
       <Studio light={light} />
       <group position-x={x}>
-        <Beam color="#e6fffa" phase={0.4} inbound shared={shared} meshRef={(mesh) => { inbound.current = mesh; }} />
+        <Beam color="#e9f1ff" phase={0.4} inbound shared={shared} meshRef={(mesh) => { inbound.current = mesh; }} />
         {RAYS.map((ray, index) => (
           <Beam key={ray.color} color={ray.color} phase={index * 0.23} shared={shared} meshRef={(mesh) => { rays.current[index] = mesh; }} />
         ))}
@@ -254,7 +254,7 @@ function Blueprint({ light, running }: SceneProps) {
   const guides = useRef<THREE.LineSegments>(null);
   const open = useRef(running ? 0 : PLATES_AT_REST);
   const time = useRef(0);
-  const color = light ? "#0f766e" : "#5eead4";
+  const color = light ? "#2849b7" : "#8ba9ff";
 
   useFrame((_, delta) => {
     if (running) {

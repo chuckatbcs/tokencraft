@@ -19,7 +19,9 @@ These are the rules the public site and the console follow, so every page looks 
 
 ### Colour
 
-Light is the default; the `dark` class switches to dark. Each surface (public site, console, playground) wraps its tree in `ThemeProvider` from [`src/lib/theme.tsx`](src/lib/theme.tsx) and keeps its own choice. Both themes define the same names, so classes never change per theme.
+Each surface uses [`ThemeProvider`](src/lib/theme.tsx). A device override takes precedence over the Craft ID mode. Without either, the provider falls back to the earlier per-surface choice, then the surface default or system setting. Both themes define the same names and the `dark` class activates dark mode.
+
+The landing page keeps the blue prism and uses the selected artwork family for the surrounding guides. Blue Fold is the initial appearance. Guests can preview Blueprint on this device. A signed-in member’s artwork takes priority, and their custom palette applies in the workspace. The shared illustration generator in `crafting-hub/scripts/appearance/hero.mjs` produces `PrismField.tsx`.
 
 | Class suffix | Use |
 | --- | --- |
@@ -31,7 +33,7 @@ Light is the default; the `dark` class switches to dark. Each surface (public si
 | `border`, `line-strong` | dividers; control borders |
 | `fg`, `muted`, `faint` | text, from primary to least important |
 | `hover`, `active` | row hover; pressed fills and skeletons |
-| `brand`, `brand2` | teal text, lines, the logo and the focus ring |
+| `brand`, `brand2` | Craft blue text, lines, the logo and the focus ring |
 | `brand-fill`, `brand-hover`, `brand-fg` | primary buttons and selected chips; text on them |
 | `accent` | the amber highlight |
 | `scrim` | behind dialogs |

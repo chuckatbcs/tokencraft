@@ -100,26 +100,26 @@
 }
 
 /*
- * Colour roles shared by the public site and the console. Neutrals lean slightly cool toward the teal brand.
+ * Colour roles shared by the public site and the console. Paper and graphite match the shared Craft surfaces.
  * bg is the page, surface a card, surface-2 a well or tab strip, sunken a field, raised a popup.
- * brand is teal text and lines; brand-fill is the primary button with brand-fg on it.
+ * brand is Craft blue text and lines; brand-fill is the primary button with brand-fg on it.
  */
 :root {
   color-scheme: light;
-  --bg: 180 9% 96%;
-  --surface: 0 0% 100%;
-  --surface-2: 185 10% 91%;
-  --raised: 0 0% 100%;
-  --sunken: 185 12% 94%;
-  --fg: 200 14% 10%;
-  --muted: 200 7% 33%;
-  --faint: 200 5% 42%;
-  --border: 190 10% 83%;
-  --line-strong: 192 9% 70%;
-  --brand: 176 82% 24%;
-  --brand-2: 186 72% 30%;
-  --brand-fill: 176 82% 26%;
-  --brand-hover: 176 84% 21%;
+  --bg: 40 27% 94%;
+  --surface: 40 47% 96%;
+  --surface-2: 40 22% 92%;
+  --raised: 38 100% 98%;
+  --sunken: 40 27% 89%;
+  --fg: 30 12% 13%;
+  --muted: 28 11% 34%;
+  --faint: 28 8% 39%;
+  --border: 38 15% 82%;
+  --line-strong: 32 10% 52%;
+  --brand: 226 64% 44%;
+  --brand-2: 224 59% 42%;
+  --brand-fill: 226 73% 53%;
+  --brand-hover: 226 70% 46%;
   --brand-fg: 0 0% 100%;
   --accent: 42 92% 54%;
   --scrim: 200 20% 8%;
@@ -139,21 +139,21 @@
 
 .dark {
   color-scheme: dark;
-  --bg: 200 9% 9%;
-  --surface: 200 8% 12%;
-  --surface-2: 200 7% 16%;
-  --raised: 200 7% 15%;
-  --sunken: 200 10% 7%;
-  --fg: 180 10% 95%;
-  --muted: 190 6% 72%;
-  --faint: 192 5% 58%;
-  --border: 195 7% 22%;
-  --line-strong: 194 7% 31%;
-  --brand: 170 66% 56%;
-  --brand-2: 182 62% 52%;
-  --brand-fill: 170 72% 47%;
-  --brand-hover: 170 70% 56%;
-  --brand-fg: 180 60% 6%;
+  --bg: 240 2% 10.4%;
+  --surface: 240 1% 13.5%;
+  --surface-2: 240 2% 16%;
+  --raised: 240 2% 17%;
+  --sunken: 240 2% 8%;
+  --fg: 240 4% 95%;
+  --muted: 240 2% 71%;
+  --faint: 240 2% 64%;
+  --border: 240 2% 23%;
+  --line-strong: 240 3% 47%;
+  --brand: 224 100% 77%;
+  --brand-2: 214 98% 76%;
+  --brand-fill: 225 80% 57%;
+  --brand-hover: 225 70% 52%;
+  --brand-fg: 0 0% 100%;
   --accent: 42 82% 58%;
   --scrim: 200 20% 4%;
   --pop: 0 12px 32px -8px rgb(0 0 0 / 0.55), 0 2px 8px -2px rgb(0 0 0 / 0.35);

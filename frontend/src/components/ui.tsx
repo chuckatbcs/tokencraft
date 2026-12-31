@@ -88,7 +88,7 @@ export function CloseButton({ onClick, className }: { onClick: () => void; class
 
 /* ── Theme toggle (per-surface) ── */
 export function ThemeToggle({ className }: { className?: string }) {
-  const { mode, toggle, set, override, account, artwork } = useTheme();
+  const { mode, toggle, set, override, account, artwork, setArt } = useTheme();
   if (artwork) return <Menu trigger={
     <BButton aria-label="Color theme" title="Appearance" className={cn(iconButton, className)}>
       {mode === "dark" ? <Moon className="size-4" aria-hidden /> : <Sun className="size-4" aria-hidden />}
@@ -103,10 +103,18 @@ export function ThemeToggle({ className }: { className?: string }) {
       </BMenu.RadioItem>)}
     </BMenu.RadioGroup>
     <MenuSeparator />
-    <MenuItem render={<a href="https://craft.ing/me#personalization" referrerPolicy="no-referrer" />}>
-      <span className="h-3 w-6 [background:var(--craft-rule)]" aria-hidden />
-      Appearance · {artwork === "blueprint" ? "Blueprint" : "Fold"}
-    </MenuItem>
+    {setArt ? <>
+      <div className="px-2 py-1 text-xs text-muted">Artwork</div>
+      <BMenu.RadioGroup value={artwork} onValueChange={setArt}>
+        {(["fold", "blueprint"] as const).map(value => <BMenu.RadioItem key={value} value={value}
+          className={cn(listItem, "capitalize")} closeOnClick>
+          {value === "fold" ? "Fold" : "Blueprint"}
+          <BMenu.RadioItemIndicator className="ml-auto" aria-hidden>✓</BMenu.RadioItemIndicator>
+        </BMenu.RadioItem>)}
+      </BMenu.RadioGroup>
+    </> : <div className="px-2 py-1 text-xs text-muted">
+      Artwork · {artwork === "blueprint" ? "Blueprint" : "Fold"}
+    </div>}
   </Menu>;
   return (
     <BButton onClick={toggle} aria-label="Toggle day / night" className={cn(iconButton, className)}>

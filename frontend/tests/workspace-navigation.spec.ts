@@ -2032,6 +2032,23 @@ test.describe("TokenCraft public navigation", () => {
   });
 });
 
+test("guest prism starts in Fold and remembers Blueprint and the device mode", async ({ page }) => {
+  await page.route("**/v1/auth/me", route => route.fulfill({ status: 401, json: {} }));
+  await page.goto("/#intro");
+  const art = page.locator(".landing-field");
+  const button = page.getByRole("button", { name: "Color theme" }).first();
+  await expect(art).toHaveAttribute("data-landing-art", "fold");
+  await expect(page.locator('header a[href^="https://craft.ing"]')).toHaveCount(0);
+  await button.click();
+  await page.getByRole("menuitemradio", { name: "Blueprint" }).click();
+  await button.click();
+  await page.getByRole("menuitemradio", { name: "Light" }).click();
+  await page.reload();
+  await expect(art).toHaveAttribute("data-landing-art", "blueprint");
+  await expect(page.locator("html")).toHaveCSS("color-scheme", "light");
+  await expect(page.locator("html")).not.toHaveAttribute("style", /--craft-fill/);
+});
+
 test("account artwork stays in the workspace and a device mode can be cleared", async ({ page }) => {
   await mockWorkspace(page);
   await page.route("**/v1/auth/me", route => route.fulfill({ json: {
