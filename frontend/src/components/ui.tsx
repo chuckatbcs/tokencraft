@@ -94,11 +94,17 @@ export function ThemeToggle({ className }: { className?: string }) {
       {mode === "dark" ? <Moon className="size-4" aria-hidden /> : <Sun className="size-4" aria-hidden />}
     </BButton>
   }>
+    {!setArt && <>
+      <BMenu.LinkItem className={listItem} href="https://craft.ing/me#personalization" target="_blank" rel="noopener noreferrer">
+        Edit account appearance ↗
+      </BMenu.LinkItem>
+      <MenuSeparator />
+    </>}
     <div className="px-2 py-1 text-xs text-muted">On this device</div>
     <BMenu.RadioGroup value={override ?? "account"} onValueChange={value => set(value === "account" ? null : value)}>
       {(["account", "light", "dark", "system"] as const).map(value => <BMenu.RadioItem key={value} value={value}
         className={cn(listItem, "capitalize")} closeOnClick>
-        {value === "account" ? account ? "Account · " + account : "Default" : value}
+        {value === "account" ? account ? "Account · " + account : setArt ? "Default" : "Follow account" : value}
         <BMenu.RadioItemIndicator className="ml-auto" aria-hidden>✓</BMenu.RadioItemIndicator>
       </BMenu.RadioItem>)}
     </BMenu.RadioGroup>

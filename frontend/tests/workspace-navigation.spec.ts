@@ -2074,3 +2074,23 @@ test("account artwork stays in the workspace and a device mode can be cleared", 
   await expect(root).not.toHaveAttribute("data-artwork");
   await expect(root).not.toHaveAttribute("style", /--craft-fill/);
 });
+
+test("signed-in setup follows account edits without replacing the page", async ({ page }) => {
+  await mockWorkspace(page);
+  let appearance = { mode: "light", artwork_style: "blueprint", primary_color: "#c9a0ff", secondary_color: "#7842bc" };
+  await page.route("**/v1/auth/me", route => route.fulfill({ json: {
+    user: { id: "fixture-user", email: "studio@example.test", email_verified: true },
+    session_id: "fixture-session", sso_providers: [], appearance,
+  } }));
+  await page.goto("/connect");
+  const root = page.locator("html");
+  await expect(root).toHaveAttribute("data-artwork", "blueprint");
+  await expect(root).toHaveAttribute("style", /#c9a0ff/);
+  await root.evaluate(el => el.setAttribute("data-live-test", "mounted"));
+  appearance = { mode: "dark", artwork_style: "fold", primary_color: "#216f78", secondary_color: "#ae683b" };
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(root).toHaveAttribute("data-artwork", "fold");
+  await expect(root).toHaveAttribute("data-craft-mode", "dark");
+  await expect(root).toHaveAttribute("style", /#216f78/);
+  await expect(root).toHaveAttribute("data-live-test", "mounted");
+});
