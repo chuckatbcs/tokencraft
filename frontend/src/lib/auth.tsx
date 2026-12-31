@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, ApiError, type ApiUser } from "./api";
+import { watchAppearance } from "./watch-appearance.mjs";
 import { staticPreview } from "./gateway";
 
 type SignOutStatus = "pending" | "failed" | "unavailable" | null;
@@ -95,6 +96,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       signOutAttempt.current?.request?.abort();
     };
   }, [cancelSessionRead, refresh]);
+
+  // Keep a live workspace mounted. Never let a late preference response
+  // overwrite a login, a logout, a new session, or an explicit profile refresh.
+  useEffect(() => {
+    const id = session.id;
+    if (!id || staticPreview) return;
+    return watchAppearance(async signal => {
+      if (sessionRead.current || signOutAttempt.current) return;
+      const next = await api.me(signal);
+      if (signal.aborted || id !== sessionId.current || id !== next.session_id || sessionRead.current) return;
+      setSession(previous => {
+        if (previous.id !== id || !previous.user || next.user.id !== previous.user.id) return previous;
+        if (JSON.stringify(previous.user.appearance) === JSON.stringify(next.appearance)) return previous;
+        return { ...previous, user: { ...previous.user, appearance: next.appearance } };
+      });
+    });
+  }, [session.id]);
 
   useEffect(() => {
     if (typeof BroadcastChannel !== "function") return;

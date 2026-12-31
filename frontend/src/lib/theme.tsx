@@ -17,7 +17,7 @@ export function ThemeProvider({ surface, defaultMode, children }: {
   surface: string; defaultMode?: Mode; children: ReactNode;
 }) {
   const { user } = useAuth();
-  const workspace = surface === "dashboard" || surface === "admin";
+  const workspace = surface === "dashboard" || surface === "admin" || (surface === "auth" && !!user);
   const appearance = user?.appearance;
   // Guests can preview either family. Their local choice never overwrites a member preference.
   const [guestArt, setGuestArt] = useState<Artwork>(() => {
@@ -31,7 +31,7 @@ export function ThemeProvider({ surface, defaultMode, children }: {
   const [override, change] = useState(() => read(key));
   const [dark, setDark] = useState(media.matches);
   // Older versions saved even implicit defaults, so only use these as a fallback.
-  const choice = override ?? validMode(appearance?.mode) ?? read("theme:" + surface) ?? defaultMode ?? "system";
+  const choice = override ?? validMode(appearance?.mode) ?? (user ? "dark" : read("theme:" + surface) ?? defaultMode ?? "system");
   const mode = choice === "system" ? dark ? "dark" : "light" : choice;
   useLayoutEffect(() => {
     const update = () => setDark(media.matches);

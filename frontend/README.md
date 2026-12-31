@@ -126,3 +126,7 @@ After uploading a PDF in Extraction, choose **Local PDF text** to use the gatewa
 Organization owners and admins can review organization and member activity under **Manage → Organization → Audit log**. Open **User settings → My activity** to see your personal audit trail.
 
 Service and request logs are available through the [private Operations collector](../deploy/monitoring/README.md#search-service-and-request-logs).
+
+### Signed-in appearance
+
+Choose **Edit account appearance** in the color menu to change the Craft ID artwork, colors or mode. Signed-in setup, dashboard and admin pages check again when shown and periodically while visible. **On this device** overrides mode for this browser. Select **Follow account** to clear it. The public landing keeps its own blue palette.
