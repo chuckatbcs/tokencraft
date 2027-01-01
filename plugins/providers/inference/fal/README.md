@@ -95,7 +95,7 @@ Configure prices for your own supplier account before enabling the examples.
 
 Start the separate OpenAI-compatible chat service with `npm run start:chat`. Set `FAL_KEY` in the plugin environment, `FAL_CHAT_MODEL` to the one allowed upstream model (for example, `openai/gpt-4.1-mini`), and `TOKENCRAFT_LOCAL_CHAT_KEY_FAL` to a gateway-to-plugin bearer token. The default listener is `127.0.0.1:4024`.
 
-Use the `fal_gpt_41_mini` text offer from the [hosted pilot catalog](../../../../deploy/cloudflare/provider-pilot.json) as a template. Review the token rates and add this binding to your local `chat-bindings.json`.
+Use the [compatible chat example](../openrouter/catalog.example.json) as a template. Set your own offer ID and model, `provider` to `fal`, `local_binding` to `fal-chat`, and `upstream_model` to the exact value of `FAL_CHAT_MODEL`. Review the token rates and add this binding to your local `chat-bindings.json`.
 
 ```json
 {

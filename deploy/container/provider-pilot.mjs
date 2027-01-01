@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { hostedOffers } from "./hosted-catalog.mjs";
 import { hostedQueueState } from "./plugins/providers/inference/queue-state.mjs";
 
 const children = [];
@@ -66,9 +67,9 @@ async function startConnector({ name, vendor, port, tokenEnv, env, origin, gatew
 }
 
 async function start() {
-  const { TOKENCRAFT_PROVIDER_CATALOG: pilot, TOKENCRAFT_ARTCRAFT_INFERENCE: artcraft,
+  const { TOKENCRAFT_MANAGED_CATALOG: pilot, TOKENCRAFT_BYOK_CATALOG: artcraft,
     TOKENCRAFT_QUEUE_STATE_ORIGIN: origin, FAL_KEY, ...gatewayEnv } = process.env;
-  const offers = pilot ? JSON.parse(pilot).offers : [];
+  const offers = hostedOffers(pilot, artcraft);
   const bindings = [];
   const chatOffer = offers.find(({ local_binding }) => local_binding === "fal-chat");
   const falArtifactOrigins = "https://v3.fal.media,https://v3b.fal.media,https://v3c.fal.media";
@@ -79,10 +80,8 @@ async function start() {
       env: { FAL_KEY, FAL_ARTIFACT_ORIGINS: falArtifactOrigins },
     }));
   }
-  if (artcraft === "true") {
+  if (artcraft) {
     if (!gatewayEnv.TOKENCRAFT_PROVIDER_CREDENTIAL_KEY) throw new Error("Missing provider credential key");
-    const profile = JSON.parse(await readFile(new URL("./artcraft-inference.json", import.meta.url), "utf8"));
-    offers.push(...profile.offers);
     await Promise.all(["fal-artcraft", "kinovi"].map(
       (provider) => hostedQueueState(origin, provider).load("__startup_probe__"),
     ));

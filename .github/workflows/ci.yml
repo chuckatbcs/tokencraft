@@ -25,7 +25,9 @@ jobs:
       - name: Verify interactive design source references
         run: python3 -B -m unittest discover -s scripts -p test_design_contract.py
       - name: Verify the native package manifest and guides
-        run: python3 -B -m unittest discover -s scripts -p test_native_package.py
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_native_package.py
+          python3 -B -m unittest discover -s scripts -p test_refresh_artcraft_models.py
 
   gateway:
     name: Build and verify the gateway

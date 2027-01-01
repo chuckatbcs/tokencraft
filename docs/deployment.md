@@ -219,34 +219,55 @@ Run `codex mcp login tokencraft`, sign in to TokenCraft, and choose a project. T
 
 After a release, check that both OAuth discovery endpoints advertise the production origin, the authorization server supports S256 PKCE, and an unauthenticated JSON-RPC request to `POST /mcp` returns a `401` with a Bearer challenge pointing to `/.well-known/oauth-protected-resource/mcp`.
 
-### Enable the fal production pilot
+### Manage private hosted catalogs
 
-Set the encrypted `FAL_KEY` in the production Worker. Select the `fal` or `both` inference profile in **Cloudflare production**, or set `TOKENCRAFT_PROVIDER_PILOT=true` when generating Wrangler config manually. The Worker starts separate fal image and chat connectors and gives the gateway an independent loopback token for each.
+Keep the deployment files in access-controlled, versioned storage outside the public checkout. Set `HOSTED_CATALOG_DIR` to that directory. Keep credentials in the Worker secret store. The [public reference catalog](../catalog/artcraft-v1.json) is independent of these files.
 
-- `flux_schnell` generates one 512×512 PNG per request at the reviewed list rate of $0.003 per image. Its Durable Object allowance covers 1,000 upstream attempts and existing receipts can still be polled after the allowance runs out. [fal pricing](https://fal.ai/models/fal-ai/flux/schnell)
-- `gpt_41_mini` serves GPT‑4.1 mini through fal's Chat Completions endpoint. The pilot accepts text requests up to 16 KiB and 1,024 output tokens. Its separate Durable Object allowance covers 100 upstream attempts. The pilot uses the upstream model's published OpenRouter token rates for TokenCraft quotes. [fal chat API](https://fal.ai/models/openrouter/router/openai/v1/chat/completions) · [OpenRouter model pricing](https://openrouter.ai/openai/gpt-4.1-mini)
+| Private file | Profile | Worker secret | Supported bindings |
+| --- | --- | --- | --- |
+| `provider-pilot.json` | `fal` | `TOKENCRAFT_MANAGED_CATALOG` | Managed `fal` queue and at most one `fal-chat` offer |
+| `artcraft-inference.json` | `artcraft` | `TOKENCRAFT_BYOK_CATALOG` | Customer-key queues `fal-artcraft` and `kinovi-artcraft` |
+| `artcraft-suppliers.json` | Offline only | None | [Inventory refresh](provider-connectors.md#refresh-the-artcraft-model-inventory) |
 
-The allowances persist across restarts and releases and reserve each attempt before upstream I/O. A minute-by-minute trigger keeps the gateway available for polling and queued work.
+Each profile file contains only `version: 1` and a nonempty `offers` array in the [gateway catalog format](provider-connectors.md#curate-your-own-catalog). Keep IDs unique across both files. The gateway publishes active offers through `GET /v1/catalog/offers`, including provider, binding, upstream model and quote rate. Exclude confidential supplier terms and internal inventory from the offers.
 
-Verify the bindings with the [catalog preflight](provider-connectors.md#check-catalog-bindings). Send a limited request from a scoped project key. For chat, set `model` to `gpt_41_mini`, `stream` to `true`, and `stream_options.include_usage` to `true` on `POST /v1/chat/completions`. Check for incremental text, a final usage frame, and `[DONE]`. Drain accepted jobs before disabling the pilot.
+Before the first release with private catalogs, copy the two profile files and the supplier map from the previous revision to private storage. Compare them with the live profile and run the [binding preflight](provider-connectors.md#check-catalog-bindings) for the intended combination. Preserve binding names and revisions for accepted jobs. Prepare the encrypted Worker secrets **before** merging a release that enables these profiles. The previous Worker ignores the new names.
 
-For an image check, inject a dedicated project key with `requests:submit`, `requests:read`, and `usage:read` into `TOKENCRAFT_SMOKE_API_KEY`. Use the expected revision of the deployed gateway image. The check submits one request pinned to `fal_flux_schnell` at an estimated $0.003, then verifies the received PNG digest, trace, history, and usage.
+Run from a source checkout with Node.js 22 and the correct Cloudflare account. Use `fal` or `artcraft` in place of `both` to update a single profile. This command updates the production Worker immediately. Coordinate it with releases. Keep shell tracing off and pipe the generated values directly to Wrangler.
 
 ```sh
-python3 -B scripts/smoke_authenticated_gateway.py --fal-pilot \
+set -o pipefail
+node deploy/container/hosted-catalog.mjs "$HOSTED_CATALOG_DIR" both |
+  npx --yes wrangler@4.172.0 secret bulk --name tokencraft-console
+```
+
+The helper packs the selected profiles to fit the [Worker binding limit](https://developers.cloudflare.com/workers/platform/limits/). Compression provides no secrecy. Treat its output as sensitive and use [encrypted Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/). The inventory file stays offline. Public CI checks the required secret names. The generated Worker variables contain only the profile switches for inference. The container validates the selected catalogs and writes the combined gateway file with mode `0600`.
+
+Deploy the matching Worker and a newly built gateway image together. The first release recognizes the previous managed catalog and replaces its plaintext value with a switch. The Worker checks the complete offer ID list before admitting traffic to the instance. Verify readiness and public discovery after deployment. To undo a catalog update, restore the previous reviewed files and repeat the secret update. For a code rollback across the migration, restore the previous Worker version with its matching gateway image and original bindings.
+
+### Enable the fal production pilot
+
+Set the encrypted `FAL_KEY` in the production Worker. Select `fal` or `both` in **Cloudflare production**, or set `TOKENCRAFT_PROVIDER_PILOT=true` when generating the config manually. The Worker starts a fal queue connector and, if configured, a separate chat connector. Each uses an independent gateway token.
+
+The Durable Object allows 1,000 image attempts and 100 chat attempts across restarts. It reserves each attempt before upstream I/O. Existing receipts can still be polled when the allowance is exhausted. A minute-by-minute trigger keeps the gateway available for polling and queued work. Check chat streaming and usage with the configured model. Drain accepted jobs before disabling the pilot.
+
+For a paid smoke check, inject a dedicated project key with `requests:submit`, `requests:read` and `usage:read` into `TOKENCRAFT_SMOKE_API_KEY`. The check requires a single managed square image offer priced at $0.003. It pins the reviewed offer and cost and verifies the received PNG, trace, history and usage.
+
+```sh
+TOKENCRAFT_MANAGED_CATALOG_FILE="$HOSTED_CATALOG_DIR/provider-pilot.json" \
+  python3 -B scripts/smoke_authenticated_gateway.py --fal-pilot \
   --api https://token.craft.ing \
   --revision "$TOKENCRAFT_GATEWAY_SOURCE_REVISION"
 ```
 
 ### Enable ArtCraft inference presets
 
-To enable generation for the reviewed [fal and Kinovi presets](../deploy/cloudflare/artcraft-inference.json),
-set the encrypted Worker secret `TOKENCRAFT_PROVIDER_CREDENTIAL_KEY` to an independently
+Set the encrypted Worker secret `TOKENCRAFT_PROVIDER_CREDENTIAL_KEY` to an independently
 generated 32-byte hex value and retain it for the life of the credential vault.
 Select `artcraft` or `both` when dispatching **Cloudflare production** or set
 `TOKENCRAFT_ARTCRAFT_INFERENCE=true` when generating a manual release. These
 presets use the customer's provider key and the provider bills that account.
-The `both` profile also enables the existing managed fal offer.
+The `both` profile also enables the managed fal catalog.
 
 Start by checking gateway readiness and the offer IDs at `GET /v1/catalog/offers`.
 In a test account, use **Settings → Connected providers** with a dedicated

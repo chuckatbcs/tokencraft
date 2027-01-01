@@ -138,6 +138,13 @@ test("production requires Craft Auth and ignores direct issuer settings", () => 
     TOKENCRAFT_ARTCRAFT_CLIENT_ID: "unused-legacy-client",
     TOKENCRAFT_ARTCRAFT_ISSUER: "https://old.example.test/realms/legacy",
   }, release);
+  const selected = renderHostedConfig(production, {
+    ...bindings, TOKENCRAFT_PROVIDER_PILOT: "true", TOKENCRAFT_ARTCRAFT_INFERENCE: "true",
+    TOKENCRAFT_MANAGED_CATALOG: "private-managed", TOKENCRAFT_BYOK_CATALOG: "private-byok",
+  }, release);
+  assert.equal(selected.vars.TOKENCRAFT_PROVIDER_CATALOG, "true");
+  assert.equal(selected.vars.TOKENCRAFT_ARTCRAFT_INFERENCE, "true");
+  assert.doesNotMatch(JSON.stringify(selected), /private-managed|private-byok/);
   assert.equal(config.name, "tokencraft-console");
   assert.equal(config.routes, undefined, "production releases must preserve the existing custom domain");
   assert.equal(config.workers_dev, true);

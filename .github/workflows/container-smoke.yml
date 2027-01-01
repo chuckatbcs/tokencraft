@@ -70,11 +70,11 @@ jobs:
           fi
       - name: Verify the hosted provider pilot
         run: |
-          node --experimental-vm-modules --test deploy/cloudflare/provider-job-state.test.mjs
+          node --experimental-vm-modules --test deploy/cloudflare/provider-job-state.test.mjs deploy/container/hosted-catalog.test.mjs
           docker run --rm --network none --entrypoint node tokencraft-gateway:ci \
             --check /opt/tokencraft/provider-pilot.mjs
           docker run --rm --network none --entrypoint node tokencraft-gateway:ci \
-            --input-type=module -e 'await import("./plugins/providers/inference/queue-state.mjs")'
+            --input-type=module -e 'await import("./plugins/providers/inference/queue-state.mjs"); await import("./hosted-catalog.mjs")'
       - name: Verify image metadata and support files
         id: image_metadata
         shell: bash

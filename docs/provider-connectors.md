@@ -784,12 +784,16 @@ For operator review, generate a local inventory from ArtCraft's live image, vide
 audio, 3D mesh, and splat discovery routes. The JSON records observed supplier
 rate tiers, ArtCraft estimates, their request settings, and upstream sources.
 
-Review the fulfilling provider map in `catalog/artcraft-suppliers.json` against
-the pinned ArtCraft backend's generation dispatchers before changing it. Use
-Python 3.12 or newer from a TokenCraft checkout to refresh the snapshot.
+Keep the supplier map and generated inventory in [private operator storage](deployment.md#manage-private-hosted-catalogs).
+Review the map against the pinned ArtCraft backend's generation dispatchers before changing it.
+It contains `artcraft_backend_revision` and a `models` object keyed by model ID. Each entry names its
+`provider` and an optional `endpoint`. Set `HOSTED_CATALOG_DIR` to the private directory, then run
+Python 3.12 or newer from a TokenCraft checkout. Both paths are required.
 
 ```sh
-python3 -B scripts/refresh_artcraft_models.py --output /tmp/artcraft-models.json
+python3 -B scripts/refresh_artcraft_models.py \
+  --suppliers "$HOSTED_CATALOG_DIR/artcraft-suppliers.json" \
+  --output "$HOSTED_CATALOG_DIR/artcraft-models.json"
 ```
 
 The refresh reads public listings and sends estimation requests. It never

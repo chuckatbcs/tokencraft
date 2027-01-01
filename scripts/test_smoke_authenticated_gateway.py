@@ -121,8 +121,18 @@ class ScopedResponseFreshnessTest(unittest.TestCase):
 
 
 class FalPilotSubmissionTest(unittest.TestCase):
+    image = {"id": "managed_fixture", "provider": "fal", "adapter": "connector_queue", "local_binding": "fal",
+             "upstream_model": "example/image", "model": "example",
+             "pricing": {"kind": "image", "aspect_ratios": ["1:1"], "usd_nanos_per_image": 3_000_000}}
+
+    def test_pilot_rejects_ambiguous_and_unapproved_private_offers(self):
+        for offers in ([], [self.image, self.image], [dict(self.image, local_binding="fal-artcraft")],
+                       [dict(self.image, pricing=dict(self.image["pricing"], usd_nanos_per_image=4_000_000))]):
+            with self.assertRaises(ValueError):
+                smoke.fal_pilot_offer({"version": 1, "offers": offers})
+
     def test_paid_smoke_pins_cost_and_submits_one_request(self):
-        offer = smoke.FAL_PILOT
+        offer = smoke.fal_pilot_offer({"version": 1, "offers": [self.image]})
         run = "release-smoke-fixture"
         usage = {"totals": {"requests": 0}}
         catalog = {"offers": [{"id": offer.id, "provider": offer.provider,

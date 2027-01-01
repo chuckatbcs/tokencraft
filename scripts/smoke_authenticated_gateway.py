@@ -7,6 +7,7 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
+from pathlib import Path
 import re
 from secrets import token_hex
 import ssl
@@ -25,9 +26,20 @@ class ImageOffer:
 
 
 FIXTURE = ImageOffer("example_image", "self_hosted", "example_image", "example-image", "4:3", 0)
-FAL_PILOT = ImageOffer("fal_flux_schnell", "fal", "flux_schnell", "fal-ai/flux/schnell", "1:1", 3_000_000)
 MAX_RESPONSE = 2 * 1024 * 1024
 MEDIA_TYPES = {"images": "image/png", "video": "video/mp4", "audio": "audio/wav", "mesh": "model/gltf-binary"}
+
+
+def fal_pilot_offer(catalog):
+    offers = [row for row in catalog["offers"] if row["provider"] == "fal"
+              and row["adapter"] == "connector_queue" and row["local_binding"] == "fal"
+              and row["pricing"]["kind"] == "image" and "1:1" in row["pricing"]["aspect_ratios"]]
+    if catalog["version"] != 1 or len(offers) != 1 or offers[0]["pricing"]["usd_nanos_per_image"] != 3_000_000:
+        raise ValueError("Expected one managed square fal image offer at the approved smoke rate")
+    row = offers[0]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", row["id"]):
+        raise ValueError("Invalid smoke offer ID")
+    return ImageOffer(row["id"], "fal", row["model"], row["upstream_model"], "1:1", 3_000_000)
 
 
 def origin(value):
@@ -312,7 +324,12 @@ def main():
             print("Saved receipt, result, trace, scoped history, usage, and anonymous denials passed.")
             return
         run_id = "release-smoke-" + token_hex(12)
-        offer = FAL_PILOT if args.fal_pilot else FIXTURE
+        offer = FIXTURE
+        if args.fal_pilot:
+            path = os.environ.get("TOKENCRAFT_MANAGED_CATALOG_FILE")
+            if not path:
+                parser.error("set TOKENCRAFT_MANAGED_CATALOG_FILE to the reviewed managed catalog")
+            offer = fal_pilot_offer(json.loads(Path(path).read_bytes()))
         request_id, path, trace_id = admit(first, peer, run_id, offer, replay=not args.fal_pilot)
         wait_for_result(peer, path)
         verify_artifact(peer, path)

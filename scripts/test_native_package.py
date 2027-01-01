@@ -32,6 +32,11 @@ class NativePackageInputsTest(unittest.TestCase):
         self.assertEqual(unexpected, [], "Use named files outside the Rust source trees.")
 
         inputs = {path.relative_to(root).as_posix() for path in native_package.package_assets().values()}
+        private = {"deploy/cloudflare/provider-pilot.json", "deploy/cloudflare/artcraft-inference.json",
+                   "catalog/artcraft-suppliers.json"}
+        self.assertFalse(private & (inputs | includes))
+        self.assertFalse(any((root / name).exists() for name in private))
+        self.assertIn("catalog/artcraft-v1.json", inputs)
         missing = sorted(path for path in inputs - paths
                          if not any(path.startswith(tree.removesuffix("**")) for tree in source_trees))
         self.assertEqual(missing, [], "Include all native package inputs in the Docker context.")

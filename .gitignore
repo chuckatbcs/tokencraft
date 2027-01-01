@@ -1,6 +1,11 @@
 /target/
 /.tokencraft-dev/
 /.tokencraft-hosted/
+# Retired hosted inputs should never be re-added by a local release or refresh.
+/catalog/artcraft-suppliers.json
+/catalog/artcraft-models.json
+/deploy/cloudflare/artcraft-inference.json
+/deploy/cloudflare/provider-pilot.json
 /.tokencraft-fixture/
 .env
 .env.*

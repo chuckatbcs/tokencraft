@@ -9,7 +9,9 @@ const runtime = {
   TOKENCRAFT_DEMO_PAYLOAD_KEY: "fixture-payload-key",
   SOURCE_REVISION: "a".repeat(40),
   TOKENCRAFT_GATEWAY_IMAGE: `registry.example.test/gateway@sha256:${"b".repeat(64)}`,
-  TOKENCRAFT_PROVIDER_CATALOG: '{"version":1,"offers":[{"id":"fal_flux_schnell"}]}',
+  TOKENCRAFT_PROVIDER_CATALOG: "true",
+  TOKENCRAFT_MANAGED_CATALOG: "fixture-managed-catalog",
+  TOKENCRAFT_BYOK_CATALOG: "fixture-byok-catalog",
   TOKENCRAFT_ARTCRAFT_INFERENCE: "true",
   TOKENCRAFT_PROVIDER_CREDENTIAL_KEY: "fixture-vault-key",
   FAL_KEY: "fixture-fal-key",
@@ -31,12 +33,25 @@ test("a console-only release uses the same gateway name with inference enabled",
 test("changes to shipped runtime inputs select a fresh gateway", async () => {
   const existing = await gatewayName(runtime);
   for (const [key, value] of Object.entries(runtime)) {
-    if (key === "TOKENCRAFT_CRAFT_IDENTITY_SERVICE") continue;
+    if (["TOKENCRAFT_CRAFT_IDENTITY_SERVICE", "TOKENCRAFT_PROVIDER_CATALOG", "TOKENCRAFT_ARTCRAFT_INFERENCE"].includes(key)) continue;
     const changed = key === "TOKENCRAFT_CRAFT_IDENTITY_SECRET" ? "t".repeat(43) : `${value}-changed`;
     assert.notEqual(await gatewayName({ ...runtime, [key]: changed }), existing, key);
   }
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_PROVIDER_CATALOG: undefined }), existing);
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_ARTCRAFT_INFERENCE: undefined }), existing);
+});
+
+test("the gateway only receives enabled catalog secrets and rejects legacy inline configuration", async () => {
+  const managed = { ...runtime, TOKENCRAFT_ARTCRAFT_INFERENCE: undefined };
+  const byok = { ...runtime, TOKENCRAFT_PROVIDER_CATALOG: undefined };
+  assert.equal(gatewayRuntime(managed).processEnv.TOKENCRAFT_MANAGED_CATALOG, runtime.TOKENCRAFT_MANAGED_CATALOG);
+  assert.equal(gatewayRuntime(managed).processEnv.TOKENCRAFT_BYOK_CATALOG, undefined);
+  assert.equal(gatewayRuntime(byok).processEnv.TOKENCRAFT_BYOK_CATALOG, runtime.TOKENCRAFT_BYOK_CATALOG);
+  assert.equal(gatewayRuntime(byok).processEnv.TOKENCRAFT_MANAGED_CATALOG, undefined);
+  assert.equal(await gatewayName(byok), await gatewayName({ ...byok, TOKENCRAFT_MANAGED_CATALOG: "rotated" }));
+  assert.throws(() => gatewayRuntime({ ...managed, TOKENCRAFT_MANAGED_CATALOG: "" }), /Missing private/);
+  assert.throws(() => gatewayRuntime({ ...byok, TOKENCRAFT_BYOK_CATALOG: undefined }), /Missing private/);
+  assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_PROVIDER_CATALOG: '{"offers":[]}' }), /inference setting/);
 });
 
 test("inactive provider secrets stay out of the runtime and changing them never restarts it", async () => {

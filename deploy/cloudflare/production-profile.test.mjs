@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { activeGateway, activeVersion, cellIdentity, productionProfile, stripeProfile } from "./production-profile.mjs";
 
+const legacyImage = { id: "fixture_image", provider: "fal", local_binding: "fal", adapter: "connector_queue" };
+const legacyChat = { id: "fixture_chat", provider: "fal", local_binding: "fal-chat", adapter: "openai_compatible_chat" };
 const fal = { type: "plain_text", name: "TOKENCRAFT_PROVIDER_CATALOG",
-  text: JSON.stringify({ version: 1, offers: [{ id: "fal_flux_schnell" }] }) };
+  text: JSON.stringify({ version: 1, offers: [legacyImage] }) };
 const artcraft = { type: "plain_text", name: "TOKENCRAFT_ARTCRAFT_INFERENCE", text: "true" };
 const worker = (bindings) => ({ resources: { bindings } });
 const plain = (name, text) => ({ type: "plain_text", name, text });
@@ -45,9 +47,12 @@ test("a release keeps the cell identity set on the active Worker", () => {
 test("preserve retains the modes in the active configuration", () => {
   assert.deepEqual(productionProfile("preserve", worker([fal, artcraft, { name: "FAL_KEY", type: "secret_text" }])),
     productionProfile("both"));
+  assert.deepEqual(productionProfile("preserve", worker([{ ...fal, text: "true" }, artcraft,
+    { name: "TOKENCRAFT_BYOK_CATALOG", type: "secret_text" },
+    { name: "TOKENCRAFT_MANAGED_CATALOG", type: "secret_text" }])), productionProfile("both"));
   assert.deepEqual(productionProfile("preserve", worker([fal])), productionProfile("fal"));
   const current = { ...fal, text: JSON.stringify({ version: 1,
-    offers: [{ id: "fal_gpt_41_mini" }, { id: "fal_flux_schnell" }],
+    offers: [legacyChat, legacyImage],
   }) };
   assert.deepEqual(productionProfile("preserve", worker([current])), productionProfile("fal"));
   assert.deepEqual(productionProfile("preserve", worker([artcraft])), productionProfile("artcraft"));
@@ -60,6 +65,10 @@ test("an ambiguous configuration fails without exposing binding contents", () =>
     /unsupported ArtCraft inference setting/);
   assert.throws(() => productionProfile("preserve", worker([{ ...fal, text: "sensitive fixture" }])),
     { message: "The active Worker has an invalid managed catalog" });
+  for (const offers of [[legacyChat], [legacyImage, legacyImage], [{ ...legacyImage, provider: "other" }]]) {
+    const unknown = { ...fal, text: JSON.stringify({ version: 1, offers }) };
+    assert.throws(() => productionProfile("preserve", worker([unknown])), /unsupported managed catalog/);
+  }
   assert.throws(() => productionProfile("preserve"), /configuration is unavailable/);
 });
 

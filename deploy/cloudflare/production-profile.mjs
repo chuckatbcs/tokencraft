@@ -70,16 +70,20 @@ export function productionProfile(mode, version) {
   if (artcraft !== undefined && artcraft !== "true") {
     throw new Error("The active Worker has an unsupported ArtCraft inference setting");
   }
-  if (catalog !== undefined) {
+  // Older versions used the managed flag to hold an inline catalog. Read only its mode.
+  if (catalog !== undefined && catalog !== "true") {
     let managed;
     try {
       managed = JSON.parse(catalog);
     } catch {
       throw new Error("The active Worker has an invalid managed catalog");
     }
-    const offers = Array.isArray(managed?.offers) ? managed.offers.map((offer) => offer?.id).sort() : [];
-    if (managed?.version !== 1 || offers[0] !== "fal_flux_schnell" ||
-        (offers.length !== 1 && !(offers.length === 2 && offers[1] === "fal_gpt_41_mini"))) {
+    const offers = Array.isArray(managed?.offers) ? managed.offers : [];
+    const queue = offers.filter((offer) => offer?.provider === "fal" && offer.local_binding === "fal"
+      && offer.adapter === "connector_queue");
+    const chat = offers.filter((offer) => offer?.provider === "fal" && offer.local_binding === "fal-chat"
+      && offer.adapter === "openai_compatible_chat");
+    if (managed?.version !== 1 || queue.length !== 1 || chat.length > 1 || offers.length !== 1 + chat.length) {
       throw new Error("The active Worker has an unsupported managed catalog");
     }
   }

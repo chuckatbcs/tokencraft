@@ -93,9 +93,6 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
   const busyGateway = connectors || stripe;
   const workersDev = !staging || consoleOrigin.hostname.endsWith(".workers.dev");
   const disableByokAndWorkflows = env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS !== "false";
-  const catalog = providerPilot
-    ? JSON.stringify(JSON.parse(readFileSync(new URL("provider-pilot.json", import.meta.url), "utf8")))
-    : undefined;
   const mcpClients = [{
     client_id: "tokencraft-codex",
     name: "Codex",
@@ -117,7 +114,8 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
       ...(staging && { TOKENCRAFT_CLOUDFLARE_PROFILE: "staging" }),
       SOURCE_REVISION: gatewayRevision,
       TOKENCRAFT_GATEWAY_IMAGE: image,
-      TOKENCRAFT_PROVIDER_CATALOG: catalog,
+      // Overwrite the legacy plaintext catalog even on releases using --keep-vars.
+      TOKENCRAFT_PROVIDER_CATALOG: providerPilot ? "true" : undefined,
       TOKENCRAFT_ARTCRAFT_INFERENCE: artcraft ? "true" : undefined,
       TOKENCRAFT_STRIPE_CHECKOUT: stripe ? "paused" : undefined,
       TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: privateUrl.origin,

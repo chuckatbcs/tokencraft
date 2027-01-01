@@ -116,9 +116,9 @@ export function forwardCraftAuth(env, request) {
 
 export function gatewayRuntime(env) {
   const { DATABASE_URL, SESSION_SECRET, TOKENCRAFT_DEMO_PAYLOAD_KEY, CONSOLE_ORIGIN } = env;
-  const catalog = env.TOKENCRAFT_PROVIDER_CATALOG;
+  const managed = env.TOKENCRAFT_PROVIDER_CATALOG;
   const artcraft = env.TOKENCRAFT_ARTCRAFT_INFERENCE;
-  const usesConnectors = Boolean(catalog || artcraft);
+  const usesConnectors = Boolean(managed || artcraft);
   const walletServiceId = env.TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID;
   if (walletServiceId && (!env.CRAFT_WALLET?.fetch ||
       !/^[A-Za-z0-9_-]{43}$/.test(env.TOKENCRAFT_CRAFT_WALLET_KEY ?? ""))) {
@@ -135,7 +135,13 @@ export function gatewayRuntime(env) {
   if (Boolean(env.TOKENCRAFT_CELL_ID) !== Boolean(env.TOKENCRAFT_CELL_EPOCH)) {
     throw new Error("Set TOKENCRAFT_CELL_ID and TOKENCRAFT_CELL_EPOCH together");
   }
-  if (catalog && !env.FAL_KEY?.trim()) throw new Error("fal Worker secret is missing");
+  if ((managed !== undefined && managed !== "true") || (artcraft !== undefined && artcraft !== "true")) {
+    throw new Error("Invalid hosted inference setting");
+  }
+  if ((managed && !env.TOKENCRAFT_MANAGED_CATALOG?.trim()) || (artcraft && !env.TOKENCRAFT_BYOK_CATALOG?.trim())) {
+    throw new Error("Missing private hosted catalog");
+  }
+  if (managed && !env.FAL_KEY?.trim()) throw new Error("fal Worker secret is missing");
   if (artcraft && !env.TOKENCRAFT_PROVIDER_CREDENTIAL_KEY) {
     throw new Error("TokenCraft provider credential key is missing");
   }
@@ -177,13 +183,30 @@ export function gatewayRuntime(env) {
         TOKENCRAFT_CELL_EPOCH: env.TOKENCRAFT_CELL_EPOCH,
       }),
       ...(usesConnectors && { TOKENCRAFT_QUEUE_STATE_ORIGIN: `http://${journalHost}` }),
-      ...(catalog && { FAL_KEY: env.FAL_KEY, TOKENCRAFT_PROVIDER_CATALOG: catalog }),
+      ...(managed && { FAL_KEY: env.FAL_KEY, TOKENCRAFT_MANAGED_CATALOG: env.TOKENCRAFT_MANAGED_CATALOG }),
       ...(artcraft && {
-        TOKENCRAFT_ARTCRAFT_INFERENCE: artcraft,
+        TOKENCRAFT_BYOK_CATALOG: env.TOKENCRAFT_BYOK_CATALOG,
         TOKENCRAFT_PROVIDER_CREDENTIAL_KEY: env.TOKENCRAFT_PROVIDER_CREDENTIAL_KEY,
       }),
     },
   };
+}
+
+// Check the selected secrets against the gateway before this instance serves traffic.
+export function matchesHostedCatalog(processEnv, catalog) {
+  const ids = [];
+  for (const value of [processEnv.TOKENCRAFT_MANAGED_CATALOG, processEnv.TOKENCRAFT_BYOK_CATALOG]) {
+    if (value === undefined) continue;
+    try {
+      const expected = JSON.parse(value).ids;
+      if (!Array.isArray(expected) || !expected.length) return false;
+      ids.push(...expected);
+    } catch {
+      return false;
+    }
+  }
+  return Array.isArray(catalog?.offers) && ids.length === catalog.offers.length &&
+    JSON.stringify(ids.sort()) === JSON.stringify(catalog.offers.map((offer) => offer.id).sort());
 }
 
 const names = new WeakMap();
