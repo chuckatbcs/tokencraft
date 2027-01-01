@@ -132,7 +132,7 @@ export default {
 
   fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === releaseManifestRoute) return releaseManifest(env.ASSETS, request);
+    if (url.pathname === releaseManifestRoute) return releaseManifest(env.ASSETS, request, env.SOURCE_REVISION);
     const isGatewayRoute = gatewayRoutes.some((path) =>
       path.endsWith("*") ? url.pathname.startsWith(path.slice(0, -1)) : url.pathname === path);
     if (!isGatewayRoute) return consolePage(request, env, url);

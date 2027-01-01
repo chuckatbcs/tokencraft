@@ -328,8 +328,10 @@ jobs:
               jq -e '.ready == true' >/dev/null &&
               awk -v revision="$TOKENCRAFT_GATEWAY_SOURCE_REVISION" 'tolower($1) == "tokencraft-source-revision:" {sub(/\r$/, "", $2); if ($2 == revision) found = 1} END {exit !found}' \
                 "$RUNNER_TEMP/production-ready.headers" &&
-              curl -fsS --max-time 20 "$PRODUCTION_ORIGIN/release.json" |
+              curl -fsS --max-time 20 -D "$RUNNER_TEMP/production-manifest.headers" "$PRODUCTION_ORIGIN/release.json" |
                 jq -e --arg revision "$RELEASE_REVISION" '.source_revision == $revision' >/dev/null &&
+              awk -v revision="$TOKENCRAFT_GATEWAY_SOURCE_REVISION" 'tolower($1) == "tokencraft-gateway-revision:" {sub(/\r$/, "", $2); if ($2 == revision) found = 1} END {exit !found}' \
+                "$RUNNER_TEMP/production-manifest.headers" &&
               bash scripts/smoke_hosted_console.sh --require-craft-auth "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
                 "$RELEASE_REVISION" frontend/dist/release.json; then
               node scripts/smoke_craft_auth.mjs --production-start

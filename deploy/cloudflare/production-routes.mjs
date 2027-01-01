@@ -24,9 +24,14 @@ export function consolePage(request, env, url) {
 export const releaseManifestRoute = "/release.json";
 
 // The static asset binding can supply its default revalidation policy during a rollout.
-export async function releaseManifest(assets, request) {
+export async function releaseManifest(assets, request, gatewayRevision) {
   const asset = await assets.fetch(request);
   const response = new Response(asset.body, asset);
   response.headers.set("Cache-Control", "no-store");
+  // A console-only release can retain a previously verified gateway image.
+  response.headers.delete("TokenCraft-Gateway-Revision");
+  if (response.ok && /^[0-9a-f]{40}$/.test(gatewayRevision)) {
+    response.headers.set("TokenCraft-Gateway-Revision", gatewayRevision);
+  }
   return response;
 }
