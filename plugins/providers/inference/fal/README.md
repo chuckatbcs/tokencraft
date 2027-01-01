@@ -1,15 +1,15 @@
 # TokenCraft fal plugin
 
-This service connects the TokenCraft queue protocol to fal for image, video, audio, and 3D generation. The example catalog contains these offers.
+This service connects the TokenCraft queue protocol to fal for image, video, audio, and 3D generation. These are the capabilities of the connector. Operators choose which models to publish.
 
-| TokenCraft model | fal model | Supported request | Result limit |
-| --- | --- | --- | --- |
-| `fal_sample` | FLUX.1 [dev] | 1–4 PNG images at the catalog's aspect ratios | 2 MiB per image |
-| `gpt_image_1_5` | [GPT Image 1.5](https://fal.ai/gpt-image-1.5) | One low-quality PNG at `1:1`, `3:2`, or `2:3`, with optional transparent or opaque background | 2 MiB |
-| `flux_general_edit` | [FLUX General Image to Image](https://fal.ai/models/fal-ai/flux-general/image-to-image/api) | Source PNG up to 2 MiB and 1–4 PNG results | 2 MiB per image |
-| `pixverse_v6` | [PixVerse v6](https://fal.ai/models/fal-ai/pixverse/v6/text-to-video/api) | 5-second 720p MP4 at 16:9 | 8 MiB |
-| `stable_audio_25` | [Stable Audio 2.5](https://fal.ai/models/fal-ai/stable-audio-25/text-to-audio/api) | 5- or 10-second WAV | 8 MiB |
-| `meshy_v6_preview` | [Meshy v6](https://fal.ai/models/fal-ai/meshy/v6/text-to-3d/api) | Untextured GLB with a target of 10,000 polygons | 8 MiB |
+| fal model | Supported request | Result limit |
+| --- | --- | --- |
+| FLUX.1 [dev] | 1–4 PNG images at the catalog's aspect ratios | 2 MiB per image |
+| [GPT Image 1.5](https://fal.ai/gpt-image-1.5) | One low-quality PNG at `1:1`, `3:2`, or `2:3`, with optional transparent or opaque background | 2 MiB |
+| [FLUX General Image to Image](https://fal.ai/models/fal-ai/flux-general/image-to-image/api) | Source PNG up to 2 MiB and 1–4 PNG results | 2 MiB per image |
+| [PixVerse v6](https://fal.ai/models/fal-ai/pixverse/v6/text-to-video/api) | 5-second 720p MP4 at 16:9 | 8 MiB |
+| [Stable Audio 2.5](https://fal.ai/models/fal-ai/stable-audio-25/text-to-audio/api) | 5- or 10-second WAV | 8 MiB |
+| [Meshy v6](https://fal.ai/models/fal-ai/meshy/v6/text-to-3d/api) | Untextured GLB with a target of 10,000 polygons | 8 MiB |
 
 ## Run locally
 
@@ -22,7 +22,7 @@ npm start
 
 The listener defaults to `127.0.0.1:4021`. Set `PORT` to override it. Keep `.state/` or set `TOKENCRAFT_PLUGIN_STATE` to a persistent directory with mode `0700`. Use one process per state directory. Bindings with the same credential policy can point to that process.
 
-Copy the [example binding](bindings.example.json) and [catalog offers](catalog.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). Set the same gateway token in the gateway environment and fill in reviewed rates before serving live traffic. The sample catalog uses zero as its placeholder price. Keep `FAL_KEY` in the plugin environment.
+Copy the [example binding](bindings.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). Create a `connector_queue` offer in your own catalog with provider `fal`. Use a supported upstream ID, declare its verified capabilities and set your reviewed rates. Set the same service token on the gateway and plugin. Keep `FAL_KEY` in the plugin environment.
 
 Review the GPT Image 1.5 price for every configured size, including any supplier token charges, before publishing the offer’s per-image estimate. To use separate rates by aspect ratio, configure separate offers with distinct ratio sets. The connector pins the quality level used for these estimates.
 
@@ -34,13 +34,13 @@ Use the separate `fal_edit` binding for source-image offers. The plugin sends th
 
 Apply migration 0184 before deploying the updated gateway and worker. The migration adds SVG to the existing artifact size check without rewriting stored media. It uses a brief table lock to replace the constraint and validates new writes immediately. For existing rows, run `ALTER TABLE public.gateway_artifacts VALIDATE CONSTRAINT gateway_artifacts_media_size_check` in a separate maintenance window if you need the historical rows formally revalidated. Follow the normal [database rollout procedure](../../../../docs/deployment.md#roll-out-compatible-database-changes).
 
-Update the fal plugin, then copy the [optional Recraft vector offer](recraft-vector.catalog.example.json) into the reviewed catalog. Replace its placeholder rate with your approved per-image estimate. Verify the existing `fal` binding points to the updated connector. Add only the HTTPS Fal artifact origins you have approved for this route and run [binding preflight](../../../../docs/provider-connectors.md#check-catalog-bindings). The supplier response example uses `https://v3b.fal.media`. [Fal Recraft V4.1 Vector API](https://fal.ai/models/fal-ai/recraft/v4.1/text-to-vector/api)
+For Recraft vector output, create a `text_to_image` offer with `svg` as its output format, a maximum of one image and a reviewed per-image estimate. Verify the existing `fal` binding points to the updated connector. Add only the HTTPS Fal artifact origins you have approved for this route and run [binding preflight](../../../../docs/provider-connectors.md#check-catalog-bindings). The supplier response example uses `https://v3b.fal.media`. [Fal Recraft V4.1 Vector API](https://fal.ai/models/fal-ai/recraft/v4.1/text-to-vector/api)
 
 Publish the offer after every serving API and worker can read and deliver SVG. Requests must explicitly choose SVG. The gateway preserves original validated geometry and exposes the result as a download. [Editable SVG API](../../../../docs/api-schema.md#generate-editable-svg)
 
 ## Enable Wan 2.6 video seeds
 
-Deploy the current API, worker, and Fal connector. Add the reviewed [Wan 2.6 offer](wan-seed.catalog.example.json) and separate [seed-capable binding](wan-seed.bindings.example.json). Set `TOKENCRAFT_CONNECTOR_TOKEN_FAL_WAN_SEED` in the gateway to the service token configured on the Fal process. The binding uses an operator-managed credential and receipt lookup. Replace the example estimate with your reviewed rate, verify the expected output dimensions, and run binding preflight.
+Deploy the current API, worker, and Fal connector. For a Wan 2.6 offer with seed support, declare `output.seed` on the `text_to_video` capability and use the separate [seed-capable binding](wan-seed.bindings.example.json). Set `TOKENCRAFT_CONNECTOR_TOKEN_FAL_WAN_SEED` in the gateway to the service token configured on the Fal process. The binding uses an operator-managed credential and receipt lookup. Set a reviewed per-second rate, verify the expected output dimensions, and run binding preflight.
 
 The mapper uses `wan/v2.6/text-to-video`, with the documented duration strings and safety checker. It sends the original prompt with prompt expansion and multishot disabled. Use a prompt of at most 1,500 characters and within TokenCraft’s 2,048-byte limit. Leaving the seed blank lets Fal choose one. TokenCraft exposes a valid reported seed with the verified MP4. [Fal Wan 2.6 API](https://fal.ai/models/wan/v2.6/text-to-video/api) · [Video seed API](../../../../docs/api-schema.md#choose-a-video-seed)
 
@@ -84,18 +84,17 @@ Set `FAL_TENANT_KEYS=true`, leave `FAL_KEY` unset, and use a separate state dire
 
 Tenant instances can also enable completion webhooks. Set the public webhook origin and gateway origin. Leave `FAL_WEBHOOK_USER_ID` unset for multiple fal accounts, or set it to limit the accepted signer account. A valid signed event can wake polling only when it matches a handle already acknowledged by fal. If the upstream acknowledgement is lost, the job stays in reconciliation until its ownership can be established. [fal Queue API](https://fal.ai/docs/documentation/model-apis/inference/queue)
 
-The example catalog includes a FLUX Fill masked image edit and a PixVerse
-first-to-last-frame transition. The masked example declares one 1024 × 1024 PNG
-each for `source_image` and `mask`, with a 1024 × 1024 PNG result. The transition
-declares one PNG each for `first_frame` and `last_frame`. Use the scoped
+For FLUX Fill masked edits, declare one 1024 × 1024 PNG each for `source_image`
+and `mask`, with a 1024 × 1024 PNG result. For PixVerse transitions, declare
+one PNG each for `first_frame` and `last_frame`. Use the scoped
 operation API to send these roles as uploaded assets or prior artifact slots.
-Configure prices for your own supplier account before enabling the examples.
+Configure prices for your own supplier account before enabling these operations.
 
 ## Stream chat
 
-Start the separate OpenAI-compatible chat service with `npm run start:chat`. Set `FAL_KEY` in the plugin environment, `FAL_CHAT_MODEL` to the one allowed upstream model (for example, `openai/gpt-4.1-mini`), and `TOKENCRAFT_LOCAL_CHAT_KEY_FAL` to a gateway-to-plugin bearer token. The default listener is `127.0.0.1:4024`.
+Start the separate OpenAI-compatible chat service with `npm run start:chat`. Set `FAL_KEY` in the plugin environment, `FAL_CHAT_MODEL` to the one allowed upstream model, and `TOKENCRAFT_LOCAL_CHAT_KEY_FAL` to a gateway-to-plugin bearer token. The default listener is `127.0.0.1:4024`.
 
-Use the [compatible chat example](../openrouter/catalog.example.json) as a template. Set your own offer ID and model, `provider` to `fal`, `local_binding` to `fal-chat`, and `upstream_model` to the exact value of `FAL_CHAT_MODEL`. Review the token rates and add this binding to your local `chat-bindings.json`.
+Use the `openai_compatible_chat` adapter. Set your own offer ID and model, `provider` to `fal`, `local_binding` to `fal-chat`, and `upstream_model` to the exact value of `FAL_CHAT_MODEL`. Review the token rates and add this binding to your local `chat-bindings.json`.
 
 ```json
 {

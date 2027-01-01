@@ -9,6 +9,7 @@ from secrets import token_hex
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
+from inference_fixture import image_offer
 from smoke_cell_faults import serve
 from smoke_connector_recovery import wait_for_status
 from smoke_workflow_contract import HOST, ROOT, assert_private_response, call, loopback_port, ready, rehearse, service
@@ -85,8 +86,8 @@ class Vendor(BaseHTTPRequestHandler):
 
 def configure(directory, settings, plugin_port, token):
     catalog = json.loads(Path(settings["TOKENCRAFT_CORE_CATALOG"]).read_text())
-    offer, = json.loads((PLUGIN / "recraft-vector.catalog.example.json").read_text())["offers"]
-    offer["pricing"]["usd_nanos_per_image"] = 211
+    offer = image_offer("fixture_vector", "fal", "fal", MODEL, 211,
+                        ["1:1", "4:3", "3:4", "16:9", "9:16"], {"formats": ["svg"]})
     catalog["offers"].append(offer)
     (directory / "vector-catalog.json").write_text(json.dumps(catalog))
     bindings = {"version": 1, "bindings": [{

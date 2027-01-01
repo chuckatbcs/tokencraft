@@ -20,6 +20,32 @@ from native_package import (
 
 
 class NativePackageInputsTest(unittest.TestCase):
+    def test_public_reference_only_describes_the_synthetic_image_connector(self):
+        root = native_package.ROOT
+        reference = json.loads((root / native_package.REFERENCE_CATALOG).read_bytes())
+        fixture = json.loads((root / "examples/connector/catalog.json").read_bytes())
+        sample, = reference["offers"]
+        image, = fixture["offers"]
+        self.assertEqual(sample["plugin"], "self_hosted")
+        self.assertEqual(sample["upstream_model"], "example-image")
+        self.assertEqual(image["provider"], sample["plugin"])
+        self.assertEqual(image["upstream_model"], sample["upstream_model"])
+        self.assertEqual(image["pricing"]["usd_nanos_per_image"], 0)
+        self.assertEqual(sample["source_url"], "https://example.invalid/pricing")
+        self.assertEqual([rate["usd_nanos"] for rate in sample["rates"]], [0])
+        self.assertEqual(sample["id"], image["id"])
+        self.assertEqual(sample["model"], image["model"])
+        self.assertEqual(sample["capabilities"]["aspect_ratios"], image["pricing"]["aspect_ratios"])
+
+    def test_inference_plugins_do_not_ship_catalogs(self):
+        root = native_package.ROOT
+        for path in (root / native_package.INFERENCE).rglob("*.json"):
+            if any(part.startswith(".") or part == "node_modules" for part in path.relative_to(root).parts):
+                continue
+            data = json.loads(path.read_bytes())
+            if isinstance(data, dict):
+                self.assertNotIn("offers", data.keys(), f"Keep inference offers out of {path.relative_to(root)}")
+
     def test_container_context_keeps_package_inputs_and_limits_directory_includes(self):
         root = native_package.ROOT
         rules = [line for line in (root / ".dockerignore").read_text(encoding="utf-8").splitlines()

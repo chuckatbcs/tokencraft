@@ -18,7 +18,6 @@ from threading import Thread
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "catalog/artcraft-v1.json"
 BASE = ROOT / "examples/connector/catalog.json"
-PLUGINS = ROOT / "plugins/providers/inference"
 
 
 def run(*command):
@@ -67,9 +66,7 @@ def verify_release(binary, directory):
     def catalog(*args):
         return run(binary, "catalog", *args)
 
-    plugins = []
-    for name in ("fal", "kinovi", "openrouter"):
-        plugins.extend(("--plugin-catalog", PLUGINS / name / "catalog.example.json"))
+    plugins = ("--plugin-catalog", BASE)
 
     private = directory / "publisher.der"
     public = directory / "publisher-public.der"

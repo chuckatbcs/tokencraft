@@ -35,11 +35,11 @@ REFERENCE_CATALOG = "catalog/artcraft-v1.json"
 PRIMITIVE_SOURCE = "crates/core/provider-mapping/schemas/v1.json"
 PRIMITIVE_CONTRACT = "contracts/connector-primitives.json"
 INFERENCE = "plugins/providers/inference"
-PLUGIN_COMMON = ("LICENSE", "README.md", "bindings.example.json", "catalog.example.json",
+PLUGIN_COMMON = ("LICENSE", "README.md", "bindings.example.json",
                  "index.mjs", "package.json", "service-auth.mjs", "service-auth.test.mjs")
 PLUGIN_FILES = {
-    "fal": ("chat.mjs", "chat.test.mjs", "fal-webhooks.mjs", "models.mjs", "provider.mjs", "provider.test.mjs", "queue.mjs", "recraft-vector.catalog.example.json",
-            "wan-seed.bindings.example.json", "wan-seed.catalog.example.json",
+    "fal": ("chat.mjs", "chat.test.mjs", "fal-webhooks.mjs", "models.mjs", "provider.mjs", "provider.test.mjs", "queue.mjs",
+            "wan-seed.bindings.example.json",
             "tenant-keys.mjs", "tenant-keys.test.mjs"),
     "kinovi": ("provider.mjs", "provider.test.mjs", "queue.mjs", "tenant-keys.mjs", "tenant-keys.test.mjs"),
     "openrouter": ("proxy.mjs", "proxy.test.mjs"),
@@ -81,19 +81,18 @@ SUPPORT_FILES = (
     "plugins/providers/README.md", f"{INFERENCE}/README.md", f"{INFERENCE}/artifact-links.mjs", f"{INFERENCE}/cell-recovery.mjs",
     f"{INFERENCE}/queue-state.mjs",
     *(f"{INFERENCE}/exa-search/{name}" for name in (
-        "LICENSE", "README.md", "bindings.example.json", "catalog.example.json",
-        "fetch.bindings.example.json", "fetch.catalog.example.json",
+        "LICENSE", "README.md", "bindings.example.json",
+        "fetch.bindings.example.json",
         "index.mjs", "package.json", "provider.mjs", "provider.test.mjs",
     )),
     *(f"{INFERENCE}/openai-batch/{name}" for name in (
-        "LICENSE", "README.md", "bindings.example.json", "catalog.example.json",
+        "LICENSE", "README.md", "bindings.example.json",
         "index.mjs", "package.json", "provider.mjs", "provider.test.mjs",
     )),
     *(f"{INFERENCE}/openai-images/{name}" for name in (
-        "LICENSE", "README.md", "bindings.example.json", "catalog.example.json",
-        "compressed.bindings.example.json", "compressed.catalog.example.json",
-        "edit.bindings.example.json", "edit.catalog.example.json",
-        "gif.bindings.example.json", "gif.catalog.example.json",
+        "LICENSE", "README.md", "bindings.example.json",
+        "compressed.bindings.example.json",
+        "edit.bindings.example.json", "gif.bindings.example.json",
         "index.mjs", "package.json", "provider.mjs", "provider.test.mjs",
     )),
     "plugins/providers/compute/README.md",
@@ -392,10 +391,9 @@ def smoke_package(archive, name, pg_bin, *, sdk_quickstarts=False, offline=False
         verify_binary_versions(package, manifest["version"], revision)
         verify_documentation(package.resolve())
         verify_plugins(package, gateway=package / "bin/api-gateway")
-        plugin_args = [argument for provider in PLUGIN_FILES
-                       for argument in ("--plugin-catalog", package / INFERENCE / provider / "catalog.example.json")]
         run([package / "bin/api-gateway", "catalog", "check-reference", "--reference", package / REFERENCE_CATALOG,
-             *plugin_args], cwd=package, env={"LC_ALL": "C"}, stdout=subprocess.DEVNULL, timeout=10)
+             "--plugin-catalog", package / "examples/connector/catalog.json"],
+            cwd=package, env={"LC_ALL": "C"}, stdout=subprocess.DEVNULL, timeout=10)
         for entry_point in (package / MEDIA_WORKER / "server.py", package / OPERATIONS / "monitor.py",
                             package / "scripts/smoke_authenticated_gateway.py"):
             run([sys.executable, "-B", entry_point, "--help"],

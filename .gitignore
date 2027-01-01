@@ -6,6 +6,7 @@
 /catalog/artcraft-inference.json
 /catalog/artcraft-suppliers.json
 /catalog/artcraft-models.json
+/plugins/providers/inference/*/*catalog*.json
 /deploy/cloudflare/artcraft-inference.json
 /deploy/cloudflare/provider-pilot.json
 /.tokencraft-fixture/

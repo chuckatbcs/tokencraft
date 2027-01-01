@@ -27,7 +27,7 @@ Traced requests carry a gateway-generated `traceparent` header on queue operatio
 
 Your gateway loads the offers in your local `catalog.json`, including fully custom models. It can start and route entirely from that file and its bindings. Keep it in operator-controlled storage and review changes before deployment. You can add ArtCraft presets later using the same file as the import base.
 
-ArtCraft can publish its plugin-backed model capabilities and supplier list prices to a public static registry. Your gateway's active offers, local model names, project access, and quote rates come from your deployment catalog and reviewed rate feed. Importing a preset requires a local binding and explicit local rates. You can operate the gateway offline from the ArtCraft registry, including when you run only custom models.
+Your deployment catalog and reviewed rate feeds determine active offers, local model names, project access and quote rates. Importing a preset requires a local binding and explicit local rates. The bundled example works offline. Keep hosted offers and supplier terms in [private operator storage](deployment.md#manage-private-hosted-catalogs).
 
 To run a custom image model, copy the [image catalog](../examples/connector/catalog.json) and set the local `model`, offer `id`, `provider`, and `local_binding`. Set `upstream_model` to the alias your connector accepts. Specify your aspect ratios and price in USD nanodollars per image. Several offers can use the same local model ID when they fulfill the same workload and you want TokenCraft to compare them.
 
@@ -249,41 +249,36 @@ Run `api-gateway catalog check-bindings` against the reviewed catalog and rollou
 
 ## Prepare offers from the ArtCraft catalog
 
-Use the [version 1 JSON snapshot in Core](../catalog/artcraft-v1.json) or download `/catalog/artcraft-v1.json` from the built console. Choose the reference offers you want and prepare a selection file. Copy the snapshot's revision and use the names of your local connector bindings. The sample rates here illustrate operator pricing.
+The [version 1 example](../catalog/artcraft-v1.json) contains one synthetic image offer for the [local connector](../examples/connector/catalog.json). The built console serves the same file at `/catalog/artcraft-v1.json`. Its rate is a placeholder and its source URL uses the reserved `.invalid` domain. Use the matching gateway release to import this preset. Older releases recognize only vendor plugins in reference files.
+
+Save the following as `selection.json` in the checkout or package root. The selection pins the example revision and gives the imported offer a local ID, binding and rate.
 
 ```json
 {
   "version": 1,
-  "reference_revision": "2026-11-26T09:38:37Z",
+  "reference_revision": "example-v1",
   "offers": [
     {
-      "reference": "fal_sample",
-      "binding": "my-fal",
-      "rates": { "usd_nanos_per_image": 30000000 }
-    },
-    {
-      "reference": "openrouter_gpt_41_mini",
-      "binding": "my-openrouter",
-      "model": "studio_chat",
-      "rates": {
-        "usd_nanos_per_1000_input_tokens": 400000,
-        "usd_nanos_per_1000_output_tokens": 1600000
-      }
+      "reference": "example_image",
+      "id": "studio_image",
+      "model": "studio_image",
+      "binding": "example",
+      "rates": { "usd_nanos_per_image": 0 }
     }
   ]
 }
 ```
 
 ```sh
-api-gateway catalog prepare --reference artcraft-v1.json --selection selection.json \
-  --base catalog.json > catalog.next.json
+api-gateway catalog prepare --reference catalog/artcraft-v1.json --selection selection.json \
+  --base examples/connector/catalog.json > catalog.next.json
 ```
 
 Omit `--base` to create a new catalog. The command writes the validated catalog to stdout. Choose a separate output path and point `TOKENCRAFT_CORE_CATALOG` at the reviewed file when ready. Use an optional `reference_sha256` field to pin the exact bytes of the saved snapshot. Use `id` and `model` to choose local names. Give each new offer a distinct local ID. Each ArtCraft revision label identifies one exact snapshot across the catalog's retained and imported offers. Publish changed snapshot bytes under a fresh revision before importing them.
 
-Set explicit USD nanodollar rates in the gateway's billing units. Image offers use `usd_nanos_per_image`, video and audio use `usd_nanos_per_second`, 3D uses `usd_nanos_per_mesh`, and chat uses both rates per 1,000 tokens. Supplier list prices stay in the reference snapshot with their original terms. A supplier may charge per megapixel, per generation, or in credits. Use an operator rate that accounts for the actual provider contract.
+Set explicit USD nanodollar rates in the gateway's billing units. Image offers use `usd_nanos_per_image`, video and audio use `usd_nanos_per_second`, 3D uses `usd_nanos_per_mesh`, and chat uses both rates per 1,000 tokens. The importer uses your selection's rates. A supplier may charge per megapixel, per generation, or in credits. Use an operator rate that accounts for the actual provider contract.
 
-The prepared file includes each selected plugin's upstream model and supported capabilities. Supply the separate queue or chat binding named in the selection when deploying. Configure the OpenRouter plugin's model allowlist for the upstream model. The import command runs against local files and requires neither the database nor provider access.
+The prepared file includes each selected plugin's upstream model and supported capabilities. Supply the separate queue or chat binding named in the selection when deploying. The import command runs against local files and requires neither the database nor provider access.
 
 Use the plugin's binding example to add each selected alias to your queue or chat registry. Review the endpoints and the environment variable names used for credentials. Check the merged files before starting the gateway. [Binding preflight](#check-catalog-bindings) · [Profile setup](setup.md#start-with-a-reviewed-catalog)
 
@@ -400,12 +395,12 @@ Use the existing local offer ID, its recorded `artcraft_reference.sha256`, and t
 ```json
 {
   "version": 1,
-  "reference_revision": "2026-11-26T23:00:00Z",
+  "reference_revision": "example-v2",
   "reference_sha256": "REPLACE_WITH_NEW_SNAPSHOT_SHA256",
   "offers": [
     {
-      "id": "studio_image_fal",
-      "reference": "fal_sample",
+      "id": "studio_image",
+      "reference": "example_image",
       "update_from_sha256": "REPLACE_WITH_INSTALLED_SNAPSHOT_SHA256"
     }
   ]
@@ -425,7 +420,7 @@ The resulting offer retains its local IDs, bindings, rates, configured capabilit
 api-gateway catalog review --base catalog.json --candidate catalog.next.json
 ```
 
-The version 1 JSON report includes both normalized catalog file revisions and the exact before and after values. Change paths use local offer IDs. A price change may appear at `["offers", "studio_image_fal", "pricing", "usd_nanos_per_image"]`. Each value uses the gateway's configured billing units. An added or removed entry appears at its offer path with one side present.
+The version 1 JSON report includes both normalized catalog file revisions and the exact before and after values. Change paths use local offer IDs. A price change may appear at `["offers", "studio_image", "pricing", "usd_nanos_per_image"]`. Each value uses the gateway's configured billing units. An added or removed entry appears at its offer path with one side present.
 
 For a deployment that only adopts ArtCraft presets, add `--require-preset-only`. The command succeeds for an unchanged catalog or changes to the revision, checksum, and signer of an existing preset. It exits with an error when the candidate also changes a local offer, price, binding, or shared setting. Use `catalog prepare` first to verify the chosen snapshot and compatibility.
 
@@ -436,7 +431,7 @@ If you deploy a rate feed, use `catalog rebase-rate-feed` to prepare the matchin
 Get the publisher's Ed25519 public key through a channel you already trust. Use its SubjectPublicKeyInfo DER file with a downloaded catalog and detached signature.
 
 ```sh
-api-gateway catalog verify-reference --reference artcraft-v1.json \
+api-gateway catalog verify-reference --reference catalog/artcraft-v1.json \
   --signature artcraft-v1.signature.json --public-key artcraft-public.der
 ```
 
@@ -444,13 +439,11 @@ The report includes `reference_revision`, `reference_sha256`, and `public_key_sh
 
 ### Sign a reference catalog for publication
 
-Keep the reference snapshot in [Core's catalog directory](../catalog/artcraft-v1.json). Review supplier prices and billing terms before releasing a new revision. Check the snapshot against the versioned catalog examples from the provider plugin releases you plan to support. The check uses the same catalog parser as the gateway and matches each preset by provider, adapter, upstream model, and capabilities. It also validates the public price fields. The JSON report records the exact snapshot and plugin catalog hashes. An offer can have an empty rate list when pricing is unconfirmed.
+Use the synthetic example to rehearse publication. Run the commands below from the checkout or package root. For your own registry, supply a reviewed snapshot and the matching plugin catalogs from operator-controlled storage. The check matches each preset by provider, adapter, upstream model and capabilities. It also validates the price fields and records hashes of the exact input files.
 
 ```sh
-api-gateway catalog check-reference --reference artcraft-v1.json \
-  --plugin-catalog fal.catalog.json \
-  --plugin-catalog kinovi.catalog.json \
-  --plugin-catalog openrouter.catalog.json
+api-gateway catalog check-reference --reference catalog/artcraft-v1.json \
+  --plugin-catalog examples/connector/catalog.json
 ```
 
 Use a dedicated Ed25519 signing key on the publisher's trusted machine. OpenSSL can produce the unencrypted PKCS#8 DER key and its corresponding public file.
@@ -459,10 +452,8 @@ Use a dedicated Ed25519 signing key on the publisher's trusted machine. OpenSSL 
 umask 077
 openssl genpkey -algorithm ED25519 -outform DER -out catalog-signing.der
 openssl pkey -inform DER -in catalog-signing.der -pubout -outform DER -out artcraft-public.der
-api-gateway catalog sign-reference --reference artcraft-v1.json \
-  --plugin-catalog fal.catalog.json \
-  --plugin-catalog kinovi.catalog.json \
-  --plugin-catalog openrouter.catalog.json \
+api-gateway catalog sign-reference --reference catalog/artcraft-v1.json \
+  --plugin-catalog examples/connector/catalog.json \
   --private-key catalog-signing.der > artcraft-v1.signature.json
 ```
 
@@ -474,13 +465,12 @@ The version 1 signature file stores the Ed25519 signature in hexadecimal. The si
 
 ### Distribute a pinned catalog bundle
 
-Stage a reviewed snapshot and its detached signature in the local directory you plan to serve at `/releases/`. Supply the versioned catalog examples for the provider plugins you intend to support. Staging verifies the signature and checks the public pricing fields and plugin coverage before writing any files.
+Stage a reviewed snapshot and its detached signature in the local directory you plan to serve at `/releases/`. Supply the matching connector catalog. Staging verifies the signature and checks the public pricing fields and plugin coverage before writing any files.
 
 ```sh
-api-gateway catalog stage-reference --reference artcraft-v1.json \
+api-gateway catalog stage-reference --reference catalog/artcraft-v1.json \
   --signature artcraft-v1.signature.json --public-key artcraft-public.der \
-  --plugin-catalog fal.catalog.json --plugin-catalog kinovi.catalog.json \
-  --plugin-catalog openrouter.catalog.json \
+  --plugin-catalog examples/connector/catalog.json \
   --directory releases
 ```
 
@@ -522,7 +512,7 @@ api-gateway catalog verify-reference --bundle "$IMMUTABLE_BUNDLE" \
   --public-key artcraft-public.der --emit-catalog > artcraft-v1.next.json
 ```
 
-Use the verified JSON as the release's `catalog/artcraft-v1.json`. The console build serves that file byte for byte at `/catalog/artcraft-v1.json`. CI checks the catalog's plugin coverage and compares it with the console build's output. Publication checks reject extra catalog, offer, and billing fields. The signed bundle and the browser download share one revision and checksum. Use the gateway's quote API to compare active offers and rates for a specific workload.
+Keep verified snapshots in your own registry. Reserve `catalog/artcraft-v1.json` for the synthetic example in the public source tree, console download and native package. CI checks that the example matches the local connector and that the console serves the same bytes. For active offers and workload-specific rates, query the gateway’s catalog and quote APIs.
 
 ## Apply a provider review bundle
 
@@ -657,7 +647,7 @@ An image edit requires `image_edit: true` on its image offer and `accepts_image_
 For the managed GPT Image edit adapter, publish a dedicated `image_edit` capability with one required PNG `source_image`, an optional single PNG `mask`, one PNG output, and the exact reviewed dimensions corresponding to its aspect ratios. Use receipt lookup and polling on the binding. The worker rechecks active edit capability, source and mask geometry, and zero-alpha pixels in the mask before sending. The bundled connector forwards the original staged bytes as multipart parts and reports usage only from the matching final `image_edit.completed` event. Masked fallback stays within the reviewed GPT Image mask convention when using this adapter. [GPT Image operator setup](../plugins/providers/inference/openai-images/README.md#enable-private-gpt-image-editing)
 
 
-An offer can declare typed `capabilities` for each operation it supports. Legacy catalog entries retain their text, image, video, audio, or mesh defaults. For an asset-based operation, declare the accepted input role, media types, count and byte limits. An `image_to_video` offer requires a queue binding with `accepts_workflow_frames: true`. Image and video connector inputs can include resolved `output` settings. Declare quality, dimensions, or style only for image and video offers whose adapters apply those settings. Audio, mesh, chat, and queued inference capabilities accept their delivery format and reject these other declarations when the catalog loads. See the fal example catalog for a first-frame binding with declared video styles. [Scoped asset inputs](api-schema.md#quote-with-a-private-input-asset)
+An offer can declare typed `capabilities` for each operation it supports. Legacy catalog entries retain their text, image, video, audio, or mesh defaults. For an asset-based operation, declare the accepted input role, media types, count and byte limits. An `image_to_video` offer requires a queue binding with `accepts_workflow_frames: true`. Image and video connector inputs can include resolved `output` settings. Declare quality, dimensions, or style only for image and video offers whose adapters apply those settings. Audio, mesh, chat, and queued inference capabilities accept their delivery format and reject these other declarations when the catalog loads. For an offer that accepts a first frame, list only verified styles in the capability’s `output.styles`. [Scoped asset inputs](api-schema.md#quote-with-a-private-input-asset)
 
 For live partial images, declare `image_previews` on a PNG text-to-image capability without input roles, and set `accepts_image_previews: true` on its managed queue binding. The gateway adds `input.preview: true` only to opted-in, single-image jobs. The connector can respond to authenticated `GET /v1/jobs/{handle}/preview?after=0` with its latest `image/png` frame and one-based `X-TokenCraft-Preview-Sequence` from 1 through 2, or return `204` when there is no newer frame. Serve at most 2 MiB per PNG and keep its aspect ratio consistent with the admitted request. An invalid frame does not alter the final result path. Stop serving frames after completion or their short live retention window, and deliver the final PNG in the normal slot 0 response. Deploy matching gateway and worker binaries before publishing the capability. [Image preview API](api-schema.md#read-live-image-previews)
 

@@ -128,7 +128,6 @@
 !plugins/providers/inference/fal/LICENSE
 !plugins/providers/inference/fal/README.md
 !plugins/providers/inference/fal/bindings.example.json
-!plugins/providers/inference/fal/catalog.example.json
 !plugins/providers/inference/fal/fal-webhooks.mjs
 !plugins/providers/inference/fal/index.mjs
 !plugins/providers/inference/fal/chat.mjs
@@ -138,9 +137,7 @@
 !plugins/providers/inference/fal/provider.mjs
 !plugins/providers/inference/fal/provider.test.mjs
 !plugins/providers/inference/fal/queue.mjs
-!plugins/providers/inference/fal/recraft-vector.catalog.example.json
 !plugins/providers/inference/fal/wan-seed.bindings.example.json
-!plugins/providers/inference/fal/wan-seed.catalog.example.json
 !plugins/providers/inference/fal/service-auth.mjs
 !plugins/providers/inference/fal/service-auth.test.mjs
 !plugins/providers/inference/fal/tenant-keys.mjs
@@ -148,7 +145,6 @@
 !plugins/providers/inference/kinovi/LICENSE
 !plugins/providers/inference/kinovi/README.md
 !plugins/providers/inference/kinovi/bindings.example.json
-!plugins/providers/inference/kinovi/catalog.example.json
 !plugins/providers/inference/kinovi/index.mjs
 !plugins/providers/inference/kinovi/package.json
 !plugins/providers/inference/kinovi/provider.mjs
@@ -161,7 +157,6 @@
 !plugins/providers/inference/openai-batch/LICENSE
 !plugins/providers/inference/openai-batch/README.md
 !plugins/providers/inference/openai-batch/bindings.example.json
-!plugins/providers/inference/openai-batch/catalog.example.json
 !plugins/providers/inference/openai-batch/index.mjs
 !plugins/providers/inference/openai-batch/package.json
 !plugins/providers/inference/openai-batch/provider.mjs
@@ -169,9 +164,7 @@
 !plugins/providers/inference/exa-search/LICENSE
 !plugins/providers/inference/exa-search/README.md
 !plugins/providers/inference/exa-search/bindings.example.json
-!plugins/providers/inference/exa-search/catalog.example.json
 !plugins/providers/inference/exa-search/fetch.bindings.example.json
-!plugins/providers/inference/exa-search/fetch.catalog.example.json
 !plugins/providers/inference/exa-search/index.mjs
 !plugins/providers/inference/exa-search/package.json
 !plugins/providers/inference/exa-search/provider.mjs
@@ -179,13 +172,9 @@
 !plugins/providers/inference/openai-images/LICENSE
 !plugins/providers/inference/openai-images/README.md
 !plugins/providers/inference/openai-images/bindings.example.json
-!plugins/providers/inference/openai-images/catalog.example.json
 !plugins/providers/inference/openai-images/compressed.bindings.example.json
-!plugins/providers/inference/openai-images/compressed.catalog.example.json
 !plugins/providers/inference/openai-images/edit.bindings.example.json
-!plugins/providers/inference/openai-images/edit.catalog.example.json
 !plugins/providers/inference/openai-images/gif.bindings.example.json
-!plugins/providers/inference/openai-images/gif.catalog.example.json
 !plugins/providers/inference/openai-images/index.mjs
 !plugins/providers/inference/openai-images/package.json
 !plugins/providers/inference/openai-images/provider.mjs
@@ -193,7 +182,6 @@
 !plugins/providers/inference/openrouter/LICENSE
 !plugins/providers/inference/openrouter/README.md
 !plugins/providers/inference/openrouter/bindings.example.json
-!plugins/providers/inference/openrouter/catalog.example.json
 !plugins/providers/inference/openrouter/index.mjs
 !plugins/providers/inference/openrouter/package.json
 !plugins/providers/inference/openrouter/proxy.mjs

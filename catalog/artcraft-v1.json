@@ -1,93 +1,22 @@
 {
   "version": 1,
-  "revision": "2026-11-26T09:38:37Z",
+  "revision": "example-v1",
   "publisher": "ArtCraft",
   "currency": "USD",
   "offers": [
     {
-      "id": "fal_sample",
-      "model": "fal_sample",
-      "name": "FLUX.1 [dev]",
-      "plugin": "fal",
-      "upstream_model": "fal-ai/flux/dev",
+      "id": "example_image",
+      "model": "example_image",
+      "name": "Example image",
+      "plugin": "self_hosted",
+      "upstream_model": "example-image",
       "kind": "image",
-      "capabilities": {"aspect_ratios": ["1:1", "4:3", "3:4", "16:9", "9:16"]},
-      "preset": "1–4 PNG images",
+      "capabilities": { "aspect_ratios": ["1:1", "4:3"] },
+      "preset": "Synthetic PNG fixture",
       "rates": [
-        { "usd_nanos": 25000000, "unit": "megapixel", "terms": "Billed megapixels round up." }
+        { "usd_nanos": 0, "unit": "image", "terms": "Example only." }
       ],
-      "source_url": "https://fal.ai/models/fal-ai/flux/dev"
-    },
-    {
-      "id": "fal_pixverse_v6",
-      "model": "pixverse_v6",
-      "name": "PixVerse v6",
-      "plugin": "fal",
-      "upstream_model": "fal-ai/pixverse/v6/text-to-video",
-      "kind": "video",
-      "capabilities": {"durations_seconds": [5], "aspect_ratios": ["16:9"], "resolution": "720p"},
-      "preset": "5 seconds · 720p · 16:9 · audio uses the fal default",
-      "rates": [
-        { "usd_nanos": 45000000, "unit": "second", "terms": "At 720p without audio." },
-        { "usd_nanos": 60000000, "unit": "second", "terms": "At 720p with audio." }
-      ],
-      "source_url": "https://fal.ai/models/fal-ai/pixverse/v6/text-to-video"
-    },
-    {
-      "id": "kinovi_sample",
-      "model": "kinovi_sample",
-      "name": "Seedance 2.0",
-      "plugin": "kinovi",
-      "upstream_model": "seedance-20",
-      "kind": "video",
-      "capabilities": {"durations_seconds": [5], "aspect_ratios": ["16:9"], "resolution": "720p"},
-      "preset": "5 seconds · 720p · 16:9",
-      "rates": [
-        { "usd_nanos": 188500000, "unit": "second", "terms": "Approximate USD list equivalent. Kinovi bills 40 credits per second at 720p without a video reference." }
-      ],
-      "source_url": "https://kinovi.ai/seedance-2-api"
-    },
-    {
-      "id": "fal_stable_audio_25",
-      "model": "stable_audio_25",
-      "name": "Stable Audio 2.5",
-      "plugin": "fal",
-      "upstream_model": "fal-ai/stable-audio-25/text-to-audio",
-      "kind": "audio",
-      "capabilities": {"durations_seconds": [5, 10], "format": "wav"},
-      "preset": "5 or 10 seconds · WAV",
-      "rates": [
-        { "usd_nanos": 200000000, "unit": "audio output" }
-      ],
-      "source_url": "https://fal.ai/models/fal-ai/stable-audio-25/text-to-audio"
-    },
-    {
-      "id": "fal_meshy_v6_preview",
-      "model": "meshy_v6_preview",
-      "name": "Meshy v6",
-      "plugin": "fal",
-      "upstream_model": "fal-ai/meshy/v6/text-to-3d",
-      "kind": "mesh",
-      "capabilities": {"format": "glb"},
-      "preset": "Untextured GLB preview",
-      "rates": [],
-      "source_url": "https://fal.ai/models/fal-ai/meshy/v6/text-to-3d/api"
-    },
-    {
-      "id": "openrouter_gpt_41_mini",
-      "model": "gpt_4_1_mini",
-      "name": "GPT-4.1 Mini",
-      "plugin": "openrouter",
-      "upstream_model": "openai/gpt-4.1-mini",
-      "kind": "text",
-      "capabilities": {},
-      "preset": "Chat · requires a plugin allowlist entry",
-      "rates": [
-        { "usd_nanos": 400000000, "unit": "1M input tokens", "terms": "Uncached input on standard routes." },
-        { "usd_nanos": 1600000000, "unit": "1M output tokens", "terms": "Standard routes." },
-        { "usd_nanos": 100000000, "unit": "1M cache-read tokens", "terms": "Cached input on standard routes." }
-      ],
-      "source_url": "https://openrouter.ai/openai/gpt-4.1-mini"
+      "source_url": "https://example.invalid/pricing"
     }
   ]
 }

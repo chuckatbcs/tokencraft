@@ -221,7 +221,7 @@ After a release, check that both OAuth discovery endpoints advertise the product
 
 ### Manage private hosted catalogs
 
-Keep the hosted profiles and supplier map together in a separate private repository. Review the catalog revision there and verify its generated profiles before release. Public builds and CI need no access to the private checkout. Store credentials in the Worker secret store. The [public reference catalog](../catalog/artcraft-v1.json) is independent of these files.
+Keep the hosted profiles and supplier map together in a separate private repository. Review the catalog revision there and verify its generated profiles before release. Public builds and CI need no access to the private checkout. Store credentials in the Worker secret store. The console and native package ship a [synthetic example](../catalog/artcraft-v1.json) independently of these files.
 
 Set `HOSTED_CATALOG_DIR` to the private checkout's `catalog/` directory. For sibling checkouts, run this from the TokenCraft source root.
 
@@ -577,12 +577,12 @@ Each observation includes the vendor's original billing unit and price, the exac
 
 ### Review Kinovi credit estimates
 
-Create a probe for a Kinovi queue offer in your operator catalog. Use synthetic text and the same media settings that the plugin sends for the workload you are reviewing. For the example `kinovi_sample` offer, a probe can look like this. [Seedance 2.0 input contract](https://dev.kinovi.ai/docs/models/seedance-20)
+Create a probe for a Kinovi queue offer in your operator catalog. Use synthetic text and the same media settings that the plugin sends for the workload you are reviewing. Replace `my_video_offer` with your local offer ID. [Seedance 2.0 input contract](https://dev.kinovi.ai/docs/models/seedance-20)
 
 ```json
 {
   "version": 1,
-  "offer": "kinovi_sample",
+  "offer": "my_video_offer",
   "inputs": {
     "prompt": "A blue square rotating on a plain white background",
     "duration": "5",

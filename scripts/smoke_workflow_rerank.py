@@ -14,7 +14,7 @@ from time import monotonic, sleep
 from smoke_cell_faults import serve
 from smoke_plugin_inference import Fixture, config
 from smoke_provider_throttle import database_fixture
-from smoke_web_search import MODEL as SEARCH_MODEL, OFFER as SEARCH_OFFER, PLUGIN, QUERY as SEARCH_QUERY
+from smoke_web_search import MODEL as SEARCH_MODEL, OFFER as SEARCH_OFFER, QUERY as SEARCH_QUERY, search_fixture
 from smoke_workflow_contract import HOST, call, loopback_port, ready, rehearse, service, wait_for_run
 from smoke_workflow_web_search import CHAT_MODEL, CHAT_OUTPUT, Chat, fixed
 
@@ -75,7 +75,7 @@ def verify(gateway, directory, settings, session, account, project):
         rerank = next(offer for offer in catalog["offers"] if offer["id"] == "rerank")
         rerank["data_handling"] = {"processing_regions": ["us-east"]}
         alternate = {**rerank, "id": "unselected-rerank", "pricing": {**rerank["pricing"], "usd_nanos_per_unit": 1}}
-        search, = json.loads((PLUGIN / "catalog.example.json").read_text())["offers"]
+        search = search_fixture()
         search.update(local_binding="inference", upstream_model="web_search", data_handling=rerank["data_handling"],
                       pricing={**search["pricing"], "usd_nanos_per_unit": 200})
         generator = {"id": "workflow-rerank-chat", "model": CHAT_MODEL, "provider": "self_hosted",

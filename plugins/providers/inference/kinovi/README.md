@@ -1,6 +1,6 @@
 # TokenCraft Kinovi plugin
 
-This service connects TokenCraft queued video to Kinovi's Seedance 2.0 task API. The sample offer is five-second, 16:9, 720p MP4 generation.
+This service connects TokenCraft queued video to Kinovi's Seedance 2.0 task API. For a five-second, 16:9, 720p MP4 request, set matching video constraints and a per-second rate in your operator catalog.
 
 ## Run locally
 
@@ -13,7 +13,7 @@ npm start
 
 The listener defaults to `127.0.0.1:4023`. Set `PORT` to override it. Keep `.state/` or set `TOKENCRAFT_PLUGIN_STATE` to a persistent directory with mode `0700` on a filesystem that supports hard links and atomic renames. Point to the directory itself. Run one process with its own state directory per binding.
 
-Copy the [example binding](bindings.example.json) and [catalog offer](catalog.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). Set the same gateway token in the gateway environment and fill in reviewed rates before serving live traffic. The sample catalog uses zero as its placeholder price. Keep `KINOVI_KEY` in the plugin environment.
+Copy the [example binding](bindings.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). Create a `connector_queue` offer in your own catalog with provider `kinovi`. Use a supported upstream ID, declare its verified capabilities and set your reviewed rates. Set the same service token on the gateway and plugin. Keep `KINOVI_KEY` in the plugin environment.
 
 The plugin publishes a complete submission intent before contacting Kinovi and saves the task handle before acknowledging the gateway. The example binding enables [receipt lookup](../../../../docs/provider-connectors.md#recover-a-lost-submission-receipt) for saved jobs whose gateway acknowledgement was lost. A task without a confirmed supplier handle remains in reconciliation. The loopback tests cover task creation, an interrupted write, result polling, restart and file retrieval. Verify the API contract and artifact origin with your Kinovi account before a live rollout.
 

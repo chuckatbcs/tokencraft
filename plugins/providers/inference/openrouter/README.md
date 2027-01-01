@@ -11,7 +11,7 @@ npm test
 npm start
 ```
 
-The listener defaults to `127.0.0.1:4022`. Set `PORT` to override it. Run the gateway worker on the same host for the sample local binding. Copy the [example binding](bindings.example.json) and [catalog offer](catalog.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). The sample uses `openai/gpt-4.1-mini` to match the ArtCraft reference preset. Add it to `OPENROUTER_MODELS` or choose another allowed model, and replace the sample zero prices with reviewed rates. Set the matching bearer token on the gateway. Keep the OpenRouter API key in the plugin environment.
+The listener defaults to `127.0.0.1:4022`. Set `PORT` to override it. Run the gateway worker on the same host for the sample local binding. Copy the [example binding](bindings.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). Create an `openai_compatible_chat` offer using provider `openrouter`, the binding name, an exact upstream ID from `OPENROUTER_MODELS` and reviewed input and output rates per 1,000 tokens. Set the matching bearer token on the gateway. Keep the OpenRouter API key in the plugin environment.
 
 The proxy restricts requests to its configured models and forwards standard chat fields. The loopback test covers bearer auth, model allowlisting, JSON, and SSE. [OpenRouter chat completions documentation](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request)
 

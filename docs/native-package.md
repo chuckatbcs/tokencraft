@@ -33,7 +33,7 @@ From the package directory, run `export PATH="$PWD/bin:$PATH"` before following 
 - [Run a reviewed catalog with your own models and bindings](docs/setup.md#start-with-a-reviewed-catalog)
 - [Receive and verify signed webhooks locally](docs/setup.md#receive-a-signed-webhook-locally)
 - [Attach the packaged workflow tool runner](docs/setup.md#attach-a-workflow-tool-to-the-native-gateway)
-- [Compare provider prices in the ArtCraft reference catalog](catalog/artcraft-v1.json)
+- [Inspect the synthetic reference catalog](catalog/artcraft-v1.json)
 - [Browse the supported compute plugins](plugins/providers/compute/README.md)
 - [Run fal, Kinovi, or OpenRouter](plugins/providers/inference/README.md)
 - [Preview and validate provider mappings with the bundled CLI](docs/provider-mapping.md#try-the-example)

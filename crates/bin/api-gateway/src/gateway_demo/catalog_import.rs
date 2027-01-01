@@ -124,6 +124,7 @@ struct ReferenceOffer {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Plugin {
+    SelfHosted,
     Fal,
     Kinovi,
     Openrouter,
@@ -458,6 +459,7 @@ fn prepare_offer(entry: &ReferenceOffer, choice: Selection, preset: ArtCraftRefe
 impl ReferenceOffer {
     fn route(&self) -> Result<(Provider, Adapter)> {
         let (provider, adapter) = match (self.plugin, self.kind) {
+            (Plugin::SelfHosted, Kind::Image) => ("self_hosted", Adapter::ConnectorQueue),
             (Plugin::Fal, Kind::Image | Kind::Video | Kind::Audio | Kind::Mesh) => ("fal", Adapter::ConnectorQueue),
             (Plugin::Kinovi, Kind::Video) => ("kinovi", Adapter::ConnectorQueue),
             (Plugin::Openrouter, Kind::Text) => ("openrouter", Adapter::OpenAiCompatibleChat),
@@ -492,16 +494,16 @@ mod tests {
     pub(super) const SNAPSHOT: &[u8] = br#"{
         "version": 1, "revision": "ref-1", "publisher": "ArtCraft", "currency": "USD",
         "offers": [{
-            "id": "fixture_image", "plugin": "fal", "model": "fixture_image",
-            "upstream_model": "fal-ai/flux/dev", "kind": "image",
+            "id": "fixture_image", "plugin": "self_hosted", "model": "fixture_image",
+            "upstream_model": "example-image", "kind": "image",
             "capabilities": {"aspect_ratios": ["4:3"]},
-            "rates": [{"unit": "megapixel", "usd_nanos": 25000000}]
+            "rates": [{"unit": "image", "usd_nanos": 0}]
         }]
     }"#;
     const SELECTION: &[u8] = br#"{
         "version": 1, "reference_revision": "ref-1",
         "offers": [{
-            "reference": "fixture_image", "binding": "local-fal",
+            "reference": "fixture_image", "binding": "local-example",
             "rates": {"usd_nanos_per_image": 31000000}
         }]
     }"#;
@@ -514,7 +516,9 @@ mod tests {
         let [offer] = catalog.offers.as_slice() else {
             panic!("expected one selected offer");
         };
-        assert_eq!(offer.local_binding.as_deref(), Some("local-fal"));
+        assert_eq!(offer.provider.as_str(), "self_hosted");
+        assert_eq!(offer.adapter, Adapter::ConnectorQueue);
+        assert_eq!(offer.local_binding.as_deref(), Some("local-example"));
         assert_eq!(offer.artcraft_reference, Some(ArtCraftReference {
             offer_id: "fixture_image".into(),
             revision: "ref-1".into(),

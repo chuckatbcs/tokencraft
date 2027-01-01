@@ -9,6 +9,7 @@ from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
 
+from inference_fixture import image_offer
 from smoke_cell_faults import serve
 from smoke_connector_recovery import wait_for_status
 from smoke_workflow_contract import HOST, ROOT, assert_private_response, call, loopback_port, ready, rehearse, service
@@ -56,8 +57,10 @@ class Vendor(BaseHTTPRequestHandler):
 
 def configure(directory, settings, plugin_port, token):
     catalog = json.loads(Path(settings["TOKENCRAFT_CORE_CATALOG"]).read_text())
-    offer, = json.loads((PLUGIN / "gif.catalog.example.json").read_text())["offers"]
-    offer["pricing"]["usd_nanos_per_image"] = 88
+    offer = image_offer("fixture_animation", "openai", "openai-images-animation", MODEL, 88, ["1:1"], {
+        "formats": ["gif"], "dimensions": [SIZE], "qualities": ["low", "standard", "high"],
+        "animation": {"max_frame_count": 9, "max_frame_duration_ms": 1000},
+    })
     catalog["offers"].append(offer)
     catalog_path = directory / "gif-catalog.json"
     catalog_path.write_text(json.dumps(catalog))

@@ -650,25 +650,21 @@ mod tests {
     }
 
     #[test]
-    fn bundled_catalogs_import_but_fal_audio_cannot_claim_a_style_it_never_receives() {
-        let fal = include_bytes!("../../../../../plugins/providers/inference/fal/catalog.example.json");
-        for example in [
-            fal.as_slice(),
-            include_bytes!("../../../../../plugins/providers/inference/kinovi/catalog.example.json"),
-            include_bytes!("../../../../../plugins/providers/inference/openrouter/catalog.example.json"),
-        ] {
-            assert!(Catalog::parse(example).is_ok());
-        }
-
-        let catalog = Catalog::parse(fal).unwrap();
-        let model = "stable_audio_25";
+    fn audio_cannot_claim_a_style_it_never_receives() {
+        let model = "fixture_audio";
+        let mut configured = json!({"version": 1, "offers": [{
+            "id": "audio_route", "model": model, "provider": "self_hosted",
+            "adapter": "connector_queue", "local_binding": "example", "upstream_model": "example-audio",
+            "pricing": {"kind": "audio", "usd_nanos_per_second": 0, "durations_seconds": [5], "format": "wav"}
+        }]});
+        let catalog = Catalog::parse(&serde_json::to_vec(&configured).unwrap()).unwrap();
         let mut input: QuoteInput = serde_json::from_value(json!({
             "model": model,
             "workload": {"kind": "audio", "duration_seconds": 5, "format": "wav"},
             "operation": {"kind": "text_to_audio", "output": {"format": "wav"}},
         })).unwrap();
         let quote = catalog.quote(input.clone()).unwrap();
-        assert_eq!(quote.selected_offer_id.as_deref(), Some("fal_stable_audio_25"));
+        assert_eq!(quote.selected_offer_id.as_deref(), Some("audio_route"));
         assert_eq!(quote.candidates[0].applied_output.format, Some(OutputFormat::Wav));
 
         input.operation.as_mut().unwrap().output.style = Some("cinematic".into());
@@ -676,15 +672,12 @@ mod tests {
         assert!(quote.selected_offer_id.is_none());
         assert_eq!(quote.candidates[0].reason, Reason::OperationUnsupported);
 
-        let mut configured: serde_json::Value = serde_json::from_slice(fal).unwrap();
-        let audio = configured["offers"].as_array_mut().unwrap().iter_mut()
-            .find(|offer| offer["model"] == model).unwrap();
-        audio["capabilities"] = json!([{
+        configured["offers"][0]["capabilities"] = json!([{
             "kind": "text_to_audio",
             "output": {"formats": ["wav"], "styles": ["cinematic"]},
         }]);
         let error = Catalog::parse(&serde_json::to_vec(&configured).unwrap()).err().unwrap();
-        assert!(error.to_string().contains("operation capability for offer fal_stable_audio_25"));
+        assert!(error.to_string().contains("operation capability for offer audio_route"));
     }
 
     #[test]
