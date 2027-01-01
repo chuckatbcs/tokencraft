@@ -68,3 +68,7 @@ Select checks for the affected path and use the [CI workflow](.github/workflows/
 | Interactive backend design | `python3 -B -m unittest discover -s scripts -p test_design_contract.py` |
 
 Review the final diff and run `git diff --check`. Report the checks you ran and any relevant checks you could not run.
+
+For changes to the billing reader, run `make test-wallet` with a migrated local SQLx compile database and a trusted sibling craft-wallet checkout with Node 24 dependencies installed. Override `CRAFT_WALLET_ROOT` for a different location. The test owns its loopback server and in-memory ledger. Normal CI also tests malformed amounts, missing fields, cursor drift and ownership headers without requiring sibling access.
+
+The gateway keeps input fingerprinting and quote encoding in `gateway_demo/requests/intent.rs`. Preserve tuple order, tags and the original input before clipping. Admission in `requests.rs` owns authorization, locking, replay and the database transaction.

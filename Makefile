@@ -1,4 +1,4 @@
-.PHONY: help doctor check test verify smoke release
+.PHONY: help doctor check test test-wallet verify smoke release
 CRAFT_INFRA ?= ../craft-service-infrastructure
 
 help:
@@ -18,6 +18,11 @@ check: doctor
 
 test:
 	cargo test --locked -p tokencraft -p provider_mapping -p payment_providers -p enums -p tokencraft_sdk
+
+CRAFT_WALLET_ROOT ?= ../craft-wallet
+test-wallet:
+	@test -f "$(CRAFT_WALLET_ROOT)/scripts/reader-fixture.mjs"
+	CRAFT_WALLET_ROOT="$$(cd "$(CRAFT_WALLET_ROOT)" && pwd)" cargo test --locked -p api_gateway --lib wallet_reader_contract -- --ignored
 
 verify: check test
 	python3 -B -m unittest discover -s deploy/monitoring
