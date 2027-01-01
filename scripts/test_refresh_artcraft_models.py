@@ -14,8 +14,10 @@ import refresh_artcraft_models as refresh
 class InventoryTest(unittest.TestCase):
     def test_private_input_and_output(self):
         with TemporaryDirectory() as directory:
-            source = Path(directory) / "suppliers.json"
-            target = Path(directory) / "output.json"
+            source = Path(directory) / "catalog" / "artcraft-suppliers.json"
+            target = Path(directory) / ".work" / "artcraft-models.json"
+            source.parent.mkdir()
+            target.parent.mkdir()
             data = {"models": {"private-model": {"provider": "fixture"}}}
             source.write_text(json.dumps(data))
             target.write_text("previous")
@@ -35,8 +37,11 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(json.loads(target.read_bytes()), data)
 
     def test_requires_distinct_paths_before_network_access(self):
-        for args in ([], ["--output", "out"], ["--suppliers", "map"], ["--suppliers", "map", "--output", "map"]):
+        for args in ([], ["--output", "out"], ["--suppliers", "map"], ["--suppliers", "map", "--output", "map"],
+                     ["--suppliers", "catalog/artcraft-suppliers.json", "--output", "catalog/artcraft-models.json"],
+                     ["--suppliers", "catalog/artcraft-suppliers.json", "--output", "catalog/provider-pilot.json"]):
             with (patch("sys.argv", ["refresh", *args]), redirect_stderr(StringIO()),
-                  patch.object(refresh, "snapshot") as snapshot, self.assertRaises(SystemExit)):
+                  patch.object(refresh, "snapshot") as snapshot, self.assertRaises(SystemExit) as failure):
                 refresh.main()
+            self.assertEqual(failure.exception.code, 2)
             snapshot.assert_not_called()

@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { matchesHostedCatalog } from "../cloudflare/gateway-runtime.mjs";
 import { catalogSecrets, hostedOffers } from "./hosted-catalog.mjs";
 
@@ -15,6 +20,39 @@ const managed = { version: 1, offers: [
 const byok = { version: 1, offers: [
   offer("a", "fal", "fal-artcraft"), offer("b", "kinovi", "kinovi-artcraft"),
 ] };
+
+test("the release CLI packs only the selected profiles from a private checkout", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "tokencraft-catalog-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const directory = join(root, "catalog");
+  mkdirSync(directory);
+  const cli = fileURLToPath(new URL("./hosted-catalog.mjs", import.meta.url));
+  const run = (mode) => spawnSync(process.execPath, [cli, directory, mode], { encoding: "utf8" });
+  const pilot = join(directory, "provider-pilot.json");
+  const customer = join(directory, "artcraft-inference.json");
+  const research = join(root, "research.json");
+  writeFileSync(research, JSON.stringify({ version: 1, offers: [offer("research", "fal", "fal")] }));
+  writeFileSync(join(directory, "artcraft-suppliers.json"), '{"models":{"offline-only":{}}}');
+  writeFileSync(pilot, JSON.stringify(managed));
+  const single = run("fal");
+  assert.equal(single.status, 0, single.stderr);
+  assert.deepEqual(JSON.parse(single.stdout), catalogSecrets(managed));
+
+  const missing = run("both");
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, "");
+  writeFileSync(customer, JSON.stringify(byok));
+  const both = run("both");
+  assert.equal(both.status, 0, both.stderr);
+  assert.deepEqual(JSON.parse(both.stdout), catalogSecrets(managed, byok));
+
+  rmSync(pilot);
+  symlinkSync(research, pilot);
+  const linked = run("both");
+  assert.equal(linked.status, 1);
+  assert.equal(linked.stdout, "");
+  assert.match(linked.stderr, /regular hosted profile/);
+});
 
 test("round trips private profile data and checks exact visible IDs before readiness", () => {
   for (const [left, right] of [[managed, byok], [managed, undefined], [undefined, byok]]) {

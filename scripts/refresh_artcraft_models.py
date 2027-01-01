@@ -206,8 +206,12 @@ def main():
     parser.add_argument("--suppliers", type=Path, required=True, help="Private supplier mapping file")
     parser.add_argument("--output", type=Path, required=True, help="Private inventory destination")
     args = parser.parse_args()
-    if args.suppliers.resolve() == args.output.resolve():
+    source = args.suppliers.resolve()
+    if source == args.output.resolve():
         parser.error("Use a separate inventory destination")
+    if (source.parts[-2:] == ("catalog", "artcraft-suppliers.json")
+            and args.output.parent.resolve().is_relative_to(source.parent)):
+        parser.error("Keep generated inventory outside the hosted catalog directory")
     try:
         suppliers = json.loads(args.suppliers.read_text(encoding="utf-8"))
         output = json.dumps(snapshot(suppliers), indent=2, ensure_ascii=False) + "\n"

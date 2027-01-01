@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync, gunzipSync } from "node:zlib";
@@ -78,7 +78,11 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     throw new Error("Pipe hosted-catalog.mjs CATALOG_DIRECTORY [fal|artcraft|both] to a Worker secret loader");
   }
   try {
-    const load = (name) => JSON.parse(readFileSync(join(directory, name), "utf8"));
+    const load = (name) => {
+      const path = join(directory, name);
+      if (!lstatSync(path).isFile()) throw new Error("Expected a regular hosted profile file");
+      return JSON.parse(readFileSync(path, "utf8"));
+    };
     const secrets = catalogSecrets(
       mode === "artcraft" ? undefined : load("provider-pilot.json"),
       mode === "fal" ? undefined : load("artcraft-inference.json"),

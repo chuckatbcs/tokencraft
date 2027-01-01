@@ -221,7 +221,13 @@ After a release, check that both OAuth discovery endpoints advertise the product
 
 ### Manage private hosted catalogs
 
-Keep the deployment files in access-controlled, versioned storage outside the public checkout. Set `HOSTED_CATALOG_DIR` to that directory. Keep credentials in the Worker secret store. The [public reference catalog](../catalog/artcraft-v1.json) is independent of these files.
+Keep the hosted profiles and supplier map together in a separate private repository. Review the catalog revision there and verify its generated profiles before release. Public builds and CI need no access to the private checkout. Store credentials in the Worker secret store. The [public reference catalog](../catalog/artcraft-v1.json) is independent of these files.
+
+Set `HOSTED_CATALOG_DIR` to the private checkout's `catalog/` directory. For sibling checkouts, run this from the TokenCraft source root.
+
+```sh
+export HOSTED_CATALOG_DIR="$PWD/../tokencraft-catalog/catalog"
+```
 
 | Private file | Profile | Worker secret | Supported bindings |
 | --- | --- | --- | --- |
@@ -231,7 +237,9 @@ Keep the deployment files in access-controlled, versioned storage outside the pu
 
 Each profile file contains only `version: 1` and a nonempty `offers` array in the [gateway catalog format](provider-connectors.md#curate-your-own-catalog). Keep IDs unique across both files. The gateway publishes active offers through `GET /v1/catalog/offers`, including provider, binding, upstream model and quote rate. Exclude confidential supplier terms and internal inventory from the offers.
 
-Before the first release with private catalogs, copy the two profile files and the supplier map from the previous revision to private storage. Compare them with the live profile and run the [binding preflight](provider-connectors.md#check-catalog-bindings) for the intended combination. Preserve binding names and revisions for accepted jobs. Prepare the encrypted Worker secrets **before** merging a release that enables these profiles. The previous Worker ignores the new names.
+The release helper reads only the selected profile files named above. Keep research offers, supplier observations and draft changes outside those files. Record the reviewed private commit with the Worker version for rollback.
+
+Before the first release with private catalogs, compare the reviewed profiles with the live offers and run the [binding preflight](provider-connectors.md#check-catalog-bindings) for the intended combination. Preserve binding names and revisions for accepted jobs. Prepare the encrypted Worker secrets **before** merging a release that enables these profiles. The previous Worker ignores the new names.
 
 Run from a source checkout with Node.js 22 and the correct Cloudflare account. Use `fal` or `artcraft` in place of `both` to update a single profile. This command updates the production Worker immediately. Coordinate it with releases. Keep shell tracing off and pipe the generated values directly to Wrangler.
 

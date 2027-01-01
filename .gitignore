@@ -1,7 +1,9 @@
 /target/
 /.tokencraft-dev/
 /.tokencraft-hosted/
-# Retired hosted inputs should never be re-added by a local release or refresh.
+# Keep private catalog files out of the public checkout at both current and legacy paths.
+/catalog/provider-pilot.json
+/catalog/artcraft-inference.json
 /catalog/artcraft-suppliers.json
 /catalog/artcraft-models.json
 /deploy/cloudflare/artcraft-inference.json

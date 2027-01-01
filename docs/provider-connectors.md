@@ -787,17 +787,21 @@ rate tiers, ArtCraft estimates, their request settings, and upstream sources.
 Keep the supplier map and generated inventory in [private operator storage](deployment.md#manage-private-hosted-catalogs).
 Review the map against the pinned ArtCraft backend's generation dispatchers before changing it.
 It contains `artcraft_backend_revision` and a `models` object keyed by model ID. Each entry names its
-`provider` and an optional `endpoint`. Set `HOSTED_CATALOG_DIR` to the private directory, then run
-Python 3.12 or newer from a TokenCraft checkout. Both paths are required.
+`provider` and an optional `endpoint`. Set `HOSTED_CATALOG_DIR` to the private checkout's `catalog/` directory, then run
+Python 3.12 or newer from a TokenCraft checkout. Write the inventory to a private
+working directory outside `catalog/`, which contains only the two profiles and supplier map.
 
 ```sh
+mkdir -p -m 700 "${HOSTED_CATALOG_DIR:?}/../.work"
 python3 -B scripts/refresh_artcraft_models.py \
   --suppliers "$HOSTED_CATALOG_DIR/artcraft-suppliers.json" \
-  --output "$HOSTED_CATALOG_DIR/artcraft-models.json"
+  --output "$HOSTED_CATALOG_DIR/../.work/artcraft-models.json"
 ```
 
 The refresh reads public listings and sends estimation requests. It never
 submits generation jobs. A listing change requires a review of the provider map.
 A supplier rate may be unavailable or use a provider-specific billing unit.
-The inventory records its source revision. The deployment catalog controls gateway
-offers and approved quote rates.
+The inventory records its source revision. Treat observed prices as evidence for review.
+Use only verified, undiscounted list rates for supplier estimates. Leave an estimate
+unset if only promotional pricing is available. Only the reviewed deployment profiles
+control active gateway offers and quote rates.

@@ -33,7 +33,8 @@ class NativePackageInputsTest(unittest.TestCase):
 
         inputs = {path.relative_to(root).as_posix() for path in native_package.package_assets().values()}
         private = {"deploy/cloudflare/provider-pilot.json", "deploy/cloudflare/artcraft-inference.json",
-                   "catalog/artcraft-suppliers.json"}
+                   "catalog/provider-pilot.json", "catalog/artcraft-inference.json",
+                   "catalog/artcraft-suppliers.json", "catalog/artcraft-models.json"}
         self.assertFalse(private & (inputs | includes))
         self.assertFalse(any((root / name).exists() for name in private))
         self.assertIn("catalog/artcraft-v1.json", inputs)
