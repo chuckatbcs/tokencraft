@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSPrope
 import { ArrowUpRight, AudioLines, Box, Check, ChevronDown, Database, GitBranch, Github, Globe, Image, KeyRound, ListTree, MessageSquare, Pause, Play, Terminal, Video, type LucideIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Container, LogoMark, buttonClass } from "@/components/ui";
-import { useAuth } from "@/lib/auth";
+import { mayResumeVisit, useAuth } from "@/lib/auth";
 import { api, API_BASE_URL } from "@/lib/api";
 import { gatewayEnabled, staticPreview } from "@/lib/gateway";
 import { getStartedPath } from "@/lib/onboarding";
@@ -125,7 +125,7 @@ function Stage({ className, children }: { className: string; children: (running:
 export default function Landing() {
   const { user, loading } = useAuth();
   useEffect(() => {
-    // Only check a fresh visit to the bare home page. Leave SPA navigation,
+    // Only check a fresh visit or reload to the bare home page. Leave SPA navigation,
     // invites, fragments and returns from the issuer alone.
     if (!gatewayEnabled || API_BASE_URL !== location.origin || window.top !== window.self
       || ("prerendering" in document && document.prerendering)) return;
@@ -134,16 +134,16 @@ export default function Landing() {
       history.replaceState(history.state, "", "/");
       return;
     }
-    if (loading || user || visit?.type !== "navigate" || visit.name !== location.origin + "/"
-      || location.href !== visit.name || document.referrer.startsWith(location.origin + "/")) return;
+    if (loading || user || !mayResumeVisit() || !visit || (visit.type !== "navigate" && visit.type !== "reload") || visit.name !== location.origin + "/"
+      || location.href !== visit.name || (visit.type !== "reload" && document.referrer.startsWith(location.origin + "/"))) return;
     const controller = new AbortController();
     const { signal } = controller;
     void (async () => {
       const options = await api.craftAvailability(signal);
-      if (!options.enabled || options.legacy_sign_in || signal.aborted) return;
+      if (!options.enabled || options.legacy_sign_in || signal.aborted || !mayResumeVisit()) return;
       const result = await api.resumeCraftSession(signal);
       const url = new URL(result.authorization_url);
-      if (!signal.aborted && location.href === visit.name && url.protocol === "https:"
+      if (!signal.aborted && mayResumeVisit() && location.href === visit.name && url.protocol === "https:"
         && url.searchParams.getAll("prompt").length === 1 && url.searchParams.get("prompt") === "none") {
         location.replace(url.href);
       }

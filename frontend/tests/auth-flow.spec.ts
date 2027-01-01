@@ -194,4 +194,69 @@ test("hosted homepage checks once and returns guests without an interactive logi
   await expect(page).toHaveURL(home.href);
   await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
   expect(starts).toEqual([{ action: "resume" }]);
+  const retry = page.waitForRequest("https://auth.craft.test/**");
+  await page.reload({ waitUntil: "commit" });
+  expect(new URL((await retry).url()).searchParams.get("prompt")).toBe("none");
+  await expect(page).toHaveURL(home.href);
+  await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
+  expect(starts).toEqual([{ action: "resume" }, { action: "resume" }]);
+});
+
+test("a reloaded homepage does not silently sign in after a targeted local sign-out", async ({ page }) => {
+  let active = true;
+  const starts = await mockIdentity(page);
+  await page.route("**/v1/auth/craft", route => route.fulfill({ json: { enabled: true, legacy_sign_in: false } }));
+  await page.route("**/v1/auth/me", route => active ? route.fulfill({ json: {
+    user: { id: "fixture-user", email: "studio@example.test", email_verified: true },
+    session_id: "fixture-session", sso_providers: [], account_manager_url: "https://auth.craft.test/realms/artcraft/account/credentials",
+  } }) : route.fulfill({ status: 401, json: {} }));
+  await page.route("**/v1/auth/sessions/fixture-session", route => {
+    expect(route.request().method()).toBe("DELETE");
+    active = false;
+    return route.fulfill({ status: 401, json: {} });
+  });
+  await page.goto("/");
+  await page.reload();
+  await page.getByRole("button", { name: "Account menu for Craft ID" }).click();
+  await expect(page.getByText("s…@example.test")).toBeVisible();
+  await page.getByRole("menuitem", { name: "Sign out of TokenCraft" }).click();
+  await expect(page.getByText("Signed out of TokenCraft.")).toBeVisible();
+  expect(await page.evaluate(() => Number(localStorage.getItem("tokencraft:local-sign-out")) > Date.now())).toBe(true);
+  await page.reload();
+  await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
+  expect(starts).toEqual([]);
+});
+
+test("a late session read cannot undo a newer sign-out in another tab", async ({ page }) => {
+  const starts = await mockIdentity(page);
+  await page.route("**/v1/auth/craft", route => route.fulfill({ json: { enabled: true, legacy_sign_in: false } }));
+  let signedIn = true;
+  let delay = true;
+  await page.route("**/v1/auth/me", async route => {
+    if (!signedIn) return route.fulfill({ status: 401, json: {} });
+    if (delay) {
+      // Model the local write before the other tab's broadcast arrives.
+      await page.evaluate(() => localStorage.setItem("tokencraft:local-sign-out", String(Date.now() + 60_000)));
+    }
+    return route.fulfill({ json: {
+      user: { id: "fixture-user", email: "studio@example.test", email_verified: true },
+      session_id: "fixture-session", sso_providers: [], account_manager_url: "https://auth.craft.test/realms/artcraft/account/credentials",
+    } });
+  });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Account menu for Craft ID" })).toBeVisible();
+  signedIn = false;
+  await page.reload();
+  await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
+  expect(starts).toEqual([]);
+
+  // A deliberate subsequent sign-in allows silent visits again.
+  signedIn = true;
+  delay = false;
+  await page.goto("/?craft=checked");
+  await expect(page.getByRole("button", { name: "Account menu for Craft ID" })).toBeVisible();
+  signedIn = false;
+  const resumed = page.waitForRequest("**/v1/auth/craft/start");
+  await page.reload();
+  expect((await resumed).postDataJSON()).toEqual({ action: "resume" });
 });

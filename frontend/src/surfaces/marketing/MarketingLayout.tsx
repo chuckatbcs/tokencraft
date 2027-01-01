@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigationType } from "react-router-dom";
 import { Github, LayoutDashboard, LogOut, Menu as MenuIcon, Settings, X } from "lucide-react";
 import { Button, Container, Logo, Menu, MenuItem, MenuSeparator, ThemeToggle, buttonClass } from "@/components/ui";
-import { AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
+import { accountName, accountText, AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
 import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/cn";
 import { gatewayEnabled, staticPreview } from "@/lib/gateway";
@@ -16,7 +16,8 @@ const NAV = [
 ];
 
 export default function MarketingLayout() {
-  const { user } = useAuth();
+  const { user, signedOutManager, dismissSignOut } = useAuth();
+  const t = accountText(user);
   const navigation = user ? [...NAV, { to: "/dashboard", label: "Dashboard" }] : NAV;
   const { pathname, hash } = useLocation();
   const navigationType = useNavigationType();
@@ -86,6 +87,14 @@ export default function MarketingLayout() {
         </p>
       )}
       <main>
+        {!user && signedOutManager && <div role="status" className="mx-auto flex max-w-xl items-start gap-3 border border-border bg-raised p-4 text-sm">
+          <div className="flex flex-col gap-1">
+            <strong>{t("Signed out of TokenCraft.")}</strong>
+            {t("You may still be signed in to other Craft apps.")}
+            <a className="text-brand underline" href={signedOutManager + "#sessions"} referrerPolicy="no-referrer">{t("Manage Craft ID sessions")}</a>
+          </div>
+          <Button variant="ghost" aria-label={t("Dismiss")} onClick={dismissSignOut}><X aria-hidden /></Button>
+        </div>}
         <Outlet />
       </main>
 
@@ -128,8 +137,8 @@ function UserMenu() {
       <Menu
         className="w-64"
         trigger={
-          <Button type="button" variant="ghost" aria-label="Account menu"
-            className="min-h-10 min-w-10 px-1 data-popup-open:bg-surface2">
+          <Button type="button" variant="ghost" aria-label={"Account menu for " + accountName(user)}
+            className="min-h-11 min-w-11 px-1 data-popup-open:bg-surface2">
             <AccountIdentity user={user} />
           </Button>
         }
@@ -147,7 +156,7 @@ function UserMenu() {
         <MenuSeparator />
         <MenuItem onClick={() => void logout("/")}>
           <LogOut className="h-4 w-4" aria-hidden />
-          Sign out
+          {accountText(user)("Sign out of TokenCraft")}
         </MenuItem>
       </Menu>
     </div>
