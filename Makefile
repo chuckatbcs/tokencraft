@@ -12,6 +12,7 @@ doctor:
 	@cargo metadata --locked --no-deps --format-version 1 >/dev/null
 
 check: doctor
+	python3 -B -m unittest discover -s scripts -p test_native_package.py
 	python3 -B -m unittest discover -s scripts -p 'test_smoke_*.py'
 	node --test deploy/cloudflare/gateway-runtime.test.mjs deploy/cloudflare/production-config.test.mjs deploy/cloudflare/production-profile.test.mjs deploy/cloudflare/production-release.test.mjs
 

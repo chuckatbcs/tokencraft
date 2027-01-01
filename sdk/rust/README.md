@@ -414,4 +414,4 @@ A cold object can return HTTP 409 with `archive_retrieval_required`. A project a
 
 ## Maintaining the client
 
-Keep route construction and endpoint-specific receipt validation in [client.rs](src/client.rs). The [HTTP transport](src/client/transport.rs) owns request construction, authentication, response decoding and deadlines. [Retry policy](src/client/retry.rs) owns attempt limits, backoff and parsing of server hints. New operations get one attempt unless they explicitly support replay. Run `cargo test --locked -p tokencraft_sdk` from the workspace root to verify the public wire fixtures.
+Keep route construction and endpoint-specific receipt validation in `src/client.rs`. The HTTP transport in `src/client/transport.rs` owns request construction, authentication, response decoding and deadlines. Retry policy in `src/client/retry.rs` owns attempt limits, backoff and parsing of server hints. New operations get one attempt unless they explicitly support replay. Run `cargo test --locked -p tokencraft_sdk` from the workspace root to verify the public wire fixtures.
