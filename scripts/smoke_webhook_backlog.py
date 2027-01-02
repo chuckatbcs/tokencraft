@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 from postgres_tools import postgres_bin
 from smoke_cell_faults import eventually, serve
-from smoke_workflow_contract import HOST, call, command, loopback_port, provision, ready, rehearse, service
+from smoke_workflow_contract import HOST, call, command, provision, ready, rehearse, service, setup_gateway_role
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -81,7 +81,6 @@ def verify_event(sample, subscription, project, request):
 
 def verify(gateway, directory, settings, session, account, project, case):
     api = int(settings["API_GATEWAY_PORT"])
-    worker_port = loopback_port()
     with ExitStack() as stack:
         slow = stack.enter_context(serve(Receiver(slow=True)))
         fast = stack.enter_context(serve(Receiver()))
@@ -120,7 +119,10 @@ def verify(gateway, directory, settings, session, account, project, case):
         healthy = subscription(healthy_session, healthy_account, healthy_project, "fast")
         destinations = {path: subscription(session, account, project, "slow_" + path[1:])
                         for path in ("/a", "/b")}
-        worker = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
+        # Allocate each listener at startup, after the receivers and API are bound.
+        def start_worker(name, **overrides):
+            return setup_gateway_role(gateway, directory, dict(settings, **overrides), "worker", log_name=name)
+
         db = urlsplit(settings["DATABASE_URL"])
         sql_env = dict(PATH=settings["PATH"], PGHOST=db.hostname, PGPORT=str(db.port),
                        PGUSER=db.username, PGPASSWORD=db.password, PGDATABASE=db.path.lstrip("/"))
@@ -139,8 +141,7 @@ def verify(gateway, directory, settings, session, account, project, case):
                 # The claim statement can have other CTEs before the due-delivery scan.
                 return sum("due_head AS MATERIALIZED (" in line for line in log.read_text().splitlines())
 
-            traced = dict(worker, RUST_LOG="warn,sqlx::query=debug")
-            with service("webhook-idle-worker", [gateway], directory, traced, lambda: ready(worker_port)):
+            with start_worker("webhook-idle-worker", RUST_LOG="warn,sqlx::query=debug"):
                 eventually(lambda: claims() > 0, "the idle webhook claimant to poll", timeout=5)
                 sleep(2)
                 start = claims()
@@ -159,7 +160,6 @@ def verify(gateway, directory, settings, session, account, project, case):
             old_registry.write_text(json.dumps({"destinations": {
                 "slow_a": slow.url("/outdated"), "same_url": slow.url("/a"), "fast": fast.url("/events"),
             }}))
-            stale = dict(worker, TOKENCRAFT_DEMO_WEBHOOK_CONFIG=str(old_registry))
             pending = {enqueue(destinations[path]): path for path in ("/a",) * 8 + ("/b",)}
             expired = enqueue(destinations["/b"])
             sql = directory / "expire-unmatched-webhook.sql"
@@ -173,7 +173,7 @@ def verify(gateway, directory, settings, session, account, project, case):
                 rows, _ = call(api, path, 200, headers=session)
                 return {row["request_id"]: row for row in rows["items"]}
 
-            with service("webhook-stale-registry", [gateway], directory, stale, lambda: ready(worker_port)):
+            with start_worker("webhook-stale-registry", TOKENCRAFT_DEMO_WEBHOOK_CONFIG=str(old_registry)):
                 verify_event(fast.received.get(timeout=5), healthy[0], healthy_project, healthy_request)
                 eventually(lambda: deliveries()[expired]["state"] == "dead", "unmatched event expiration", timeout=5)
                 rows = deliveries()
@@ -182,9 +182,7 @@ def verify(gateway, directory, settings, session, account, project, case):
                            for request in pending), "The stale worker consumed an unmatched delivery"
                 assert slow.received.empty(), "An unmatched destination got a webhook"
 
-                peer_port = loopback_port()
-                peer = dict(worker, API_GATEWAY_PORT=str(peer_port))
-                with service("webhook-current-registry", [gateway], directory, peer, lambda: ready(peer_port)):
+                with start_worker("webhook-current-registry"):
                     received = set()
                     for _ in pending:
                         sample = slow.received.get(timeout=5)
@@ -265,7 +263,7 @@ def verify(gateway, directory, settings, session, account, project, case):
             assert event.get("Retry schedule") == "No further attempt scheduled"
             assert "Eligible to send after (UTC)" not in event
             request = enqueue(healthy)
-            with service("webhook-expiry-worker", [gateway], directory, worker, lambda: ready(worker_port)):
+            with start_worker("webhook-expiry-worker"):
                 verify_event(fast.received.get(timeout=2.5), healthy[0], healthy_project, request)
                 assert slow.received.empty()
                 items, _ = call(api, path, 200, headers=expired_session)
@@ -277,7 +275,7 @@ def verify(gateway, directory, settings, session, account, project, case):
         if case in ("both", "stall"):
             pending = {enqueue(destinations[path]): path for path in ("/a", "/b", "/a", "/b", "/a", "/b")}
             healthy_request = enqueue(healthy)
-            with service("webhook-stall-worker", [gateway], directory, worker, lambda: ready(worker_port)):
+            with start_worker("webhook-stall-worker"):
                 try:
                     samples = [slow.received.get(timeout=3) for _ in range(3)]
                     assert {sample[0] for sample in samples} == set(destinations)
@@ -311,7 +309,7 @@ def verify(gateway, directory, settings, session, account, project, case):
             alias = subscription(session, account, project, "same_url")
             original = enqueue(destinations["/a"])
             path = f"/v1/projects/{project}/webhook-deliveries?account_id={account}"
-            with service("webhook-first-worker", [gateway], directory, worker, lambda: ready(worker_port)):
+            with start_worker("webhook-first-worker"):
                 signed = verify_event(slow.received.get(timeout=3), destinations["/a"][0], project, original)
                 first_received = slow.received_at[signed[0]]
 
@@ -356,7 +354,7 @@ def verify(gateway, directory, settings, session, account, project, case):
             unchanged, _ = call(api, trace_path, 304, headers=trace_poll)
             assert unchanged == b""
             print("PASS scoped webhook list, detail, and request trace report the earliest eligible attempt")
-            with service("webhook-replacement-worker", [gateway], directory, worker, lambda: ready(worker_port)):
+            with start_worker("webhook-replacement-worker"):
                 sample = slow.received.get(timeout=3)
                 assert sample[0] == "/b", "the replacement sent to a receiver still in cooldown"
                 verify_event(sample, destinations["/b"][0], project, independent)
@@ -417,7 +415,7 @@ def verify(gateway, directory, settings, session, account, project, case):
                     blocker.stdin.flush()
                     assert select([blocker.stdout], [], [], 3)[0], "the fixture did not lock the queue heads"
                     assert blocker.stdout.readline() == "16\n"
-                    with service("webhook-locked-head", [gateway], directory, worker, lambda: ready(worker_port)):
+                    with start_worker("webhook-locked-head"):
                         try:
                             sample = fast.received.get(timeout=3)
                         except Empty as error:
@@ -491,7 +489,7 @@ def verify(gateway, directory, settings, session, account, project, case):
             command(*psql, "-v", f"receiver={slow.url('/a')}", "-v", f"expired={expired}",
                     "-v", f"exhausted={exhausted}", "-f", sql, cwd=directory, env=sql_env)
             slow.slow = False
-            with service("webhook-cooled-backlog", [gateway], directory, worker, lambda: ready(worker_port)):
+            with start_worker("webhook-cooled-backlog"):
                 sample = slow.received.get(timeout=3)
                 assert sample[0] == "/b"
                 verify_event(sample, destinations["/b"][0], project, independent)
@@ -522,9 +520,7 @@ def verify(gateway, directory, settings, session, account, project, case):
             original = enqueue(destinations["/a"])
             slow.retry_after = "5"
             path = f"/v1/projects/{project}/webhook-deliveries?account_id={account}"
-            peer_port = loopback_port()
-            peer = dict(worker, API_GATEWAY_PORT=str(peer_port))
-            with service("webhook-cooldown-writer", [gateway], directory, worker, lambda: ready(worker_port)):
+            with start_worker("webhook-cooldown-writer"):
                 signed = verify_event(slow.received.get(timeout=3), destinations["/a"][0], project, original)
                 with subprocess.Popen([*psql, "-v", f"receiver={slow.url('/a')}"], env=sql_env,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as blocker:
@@ -550,7 +546,7 @@ def verify(gateway, directory, settings, session, account, project, case):
                         queued = {enqueue(destinations["/a"]): destinations["/a"][0], enqueue(alias): alias[0]}
                         independent = enqueue(destinations["/b"])
                         healthy_request = enqueue(healthy)
-                        with service("webhook-concurrent-peer", [gateway], directory, peer, lambda: ready(peer_port)):
+                        with start_worker("webhook-concurrent-peer"):
                             sample = slow.received.get(timeout=3)
                             assert sample[0] == "/b", "a worker leased an event during the receiver cooldown write"
                             verify_event(sample, destinations["/b"][0], project, independent)

@@ -233,7 +233,7 @@ def setup_api(gateway, directory, settings):
 
 
 @contextmanager
-def setup_gateway_role(gateway, directory, settings, role):
+def setup_gateway_role(gateway, directory, settings, role, *, log_name=None):
     auth = {"Authorization": "Bearer " + settings["TOKENCRAFT_CAPACITY_TOKEN"]}
 
     def fixture_ready(port):
@@ -249,7 +249,7 @@ def setup_gateway_role(gateway, directory, settings, role):
             if role == "api":
                 config["APP_BASE_URL"] = f"http://localhost:{port}"
             try:
-                stack.enter_context(service(f"setup-{role}-{port}", [gateway], directory, config, lambda: fixture_ready(port)))
+                stack.enter_context(service(log_name or f"setup-{role}-{port}", [gateway], directory, config, lambda: fixture_ready(port)))
             except StartupAddressInUse:
                 if attempt == 2:
                     raise
