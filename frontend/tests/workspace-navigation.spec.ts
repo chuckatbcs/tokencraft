@@ -64,6 +64,7 @@ test("device settings preserve the current device and surface failed refreshes",
   await panel.getByRole("button", { name: "Sign out other sessions" }).click();
   await expect(panel.getByRole("button", { name: "Reload sessions" })).toBeVisible();
   await expect(panel.getByText("All other sessions were signed out.")).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "Sign out other sessions" })).toBeEnabled();
   await expect(panel.getByText("No live sessions found.")).toHaveCount(0);
   unavailable = false;
   await panel.getByRole("button", { name: "Reload sessions" }).click();

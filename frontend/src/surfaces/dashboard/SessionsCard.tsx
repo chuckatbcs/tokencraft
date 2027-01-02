@@ -51,11 +51,12 @@ function useDeviceSessions() {
 export function SessionsCard() {
   const { sessions, notice, busyId, load, terminate } = useDeviceSessions();
   const failed = sessions === null && notice?.tone === "err";
+  const loading = sessions === null && !failed;
   return (
     <Card className="p-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-display font-semibold">Sessions</h3>
-        <Button variant="outline" size="sm" onClick={() => terminate()} disabled={!sessions || busyId !== null}>
+        <Button variant="outline" size="sm" onClick={() => terminate()} disabled={loading || busyId !== null}>
           {busyId === "others" ? "Signing out…" : "Sign out other sessions"}
         </Button>
       </div>
