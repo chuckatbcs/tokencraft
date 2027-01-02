@@ -12,6 +12,8 @@ This service connects TokenCraft to Kinovi's task API for text-to-video and text
 
 The connector rejects `first_frame`, `source_image` and base64 `assets`. Use a text prompt without input media.
 
+Seedream PNG requests specify `1k` because the upstream 2K default can exceed the image limit. The connector still enforces 2 MiB on every image, including streamed responses. Explicit JPEG requests retain the upstream resolution default.
+
 ## Run locally
 
 Install Node.js 22. Set `KINOVI_KEY` to your API key, `TOKENCRAFT_CONNECTOR_TOKEN_KINOVI` to a generated gateway-to-plugin bearer token, and `KINOVI_ARTIFACT_ORIGINS` to a comma-separated list of reviewed HTTPS artifact origins.

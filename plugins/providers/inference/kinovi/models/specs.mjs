@@ -74,6 +74,7 @@ export function videoSpec({
 export function imageSpec({
   aspects,
   formats,
+  pngResolution,
   maxPromptBytes = 10_000,
   supportsQuality = false,
   backgrounds,
@@ -117,6 +118,7 @@ export function imageSpec({
         prompt: input.prompt,
         aspectRatio: input.aspect_ratio,
         outputFormat: format,
+        ...(format === 'png' && pngResolution && { resolution: pngResolution }),
       };
       if (output.quality !== undefined) {
         const mapped = qualityToKinovi.get(output.quality);
