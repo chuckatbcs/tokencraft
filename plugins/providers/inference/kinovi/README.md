@@ -23,7 +23,9 @@ npm start
 
 The listener defaults to `127.0.0.1:4023`. Set `PORT` to override it. Keep `.state/` or set `TOKENCRAFT_PLUGIN_STATE` to a persistent directory with mode `0700` on a filesystem that supports hard links and atomic renames. Point to the directory itself. Run one process with its own state directory per binding.
 
-Copy the [example binding](bindings.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). Use the [synthetic example](../../../../examples/connector/catalog.json) as a template for a `connector_queue` offer with provider `kinovi` in your own catalog. Use a supported upstream ID, declare its verified capabilities and set your reviewed rates. Set the same service token on the gateway and plugin. Keep `KINOVI_KEY` in the plugin environment.
+Copy the [example binding](bindings.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). Set the same service token on the gateway and plugin. Keep `KINOVI_KEY` in the plugin environment.
+
+Use the [synthetic example](../../../../examples/connector/catalog.json) for the structure of a `connector_queue` offer in your operator catalog. Set `provider` to `kinovi` and `local_binding` to the binding name. Choose a supported upstream ID and declare the verified capabilities and reviewed rates for that model. For each `text_to_image` capability, set `"max_output_count": 1` so the gateway rejects requests for more images than the connector can deliver.
 
 The plugin publishes a complete submission intent before contacting Kinovi and saves the task handle before acknowledging the gateway. The example binding enables [receipt lookup](../../../../docs/provider-connectors.md#recover-a-lost-submission-receipt) for saved jobs whose gateway acknowledgement was lost. A task without a confirmed supplier handle remains in reconciliation. The loopback tests cover task creation, an interrupted write, result polling, restart and file retrieval. Verify the API contract and artifact origin with your Kinovi account before a live rollout.
 
