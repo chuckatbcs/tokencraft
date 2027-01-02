@@ -73,3 +73,11 @@ test("the production job cleans up private metadata in the step that creates it"
   assert.ok(publish.includes("Stop rollout") && publish.indexOf("Stop rollout") < publish.indexOf("WRANGLER_OUTPUT_FILE_PATH"));
   assert.doesNotMatch(publish, /wrangler[^\n]* rollback /);
 });
+
+test("only reviewed fixture diagnostics can accompany a console release", () => {
+  const files = ["scripts/smoke_connector_recovery.py", "scripts/smoke_inference_plugins.py",
+    "scripts/test_smoke_media_deadlines.py"];
+  assert.equal(releasePlan(files), "reuse");
+  assert.equal(releasePlan([...files, "scripts/smoke_workflow_contract.py"]), "gateway");
+  assert.equal(releasePlan([...files, "scripts/native_package.py"]), "gateway");
+});

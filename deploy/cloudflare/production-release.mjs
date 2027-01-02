@@ -19,6 +19,10 @@ const consoleReleaseFiles = new Set([
   "deploy/cloudflare/production-worker.mjs",
   "deploy/cloudflare/gateway-startup.mjs",
   "deploy/cloudflare/gateway-startup.test.mjs",
+  // These Python fixtures run only in CI and are excluded from the gateway build.
+  "scripts/smoke_connector_recovery.py",
+  "scripts/smoke_inference_plugins.py",
+  "scripts/test_smoke_media_deadlines.py",
   "scripts/smoke_hosted_console.sh",
   "scripts/test_smoke_hosted_console.py",
 ]);
