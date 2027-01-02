@@ -150,24 +150,35 @@ impl Settings {
         })
     }
 
-    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+    fn request(&self, method: Method, path: &'static str) -> reqwest::RequestBuilder {
+        self.endpoint(method, path, &[])
+    }
+
+    // Only the trusted configuration supplies the origin. Dynamic identifiers
+    // are individual path segments, never relative URLs or routing prefixes.
+    fn endpoint(&self, method: Method, path: &'static str, segments: &[&str]) -> reqwest::RequestBuilder {
         let mut url = self.origin.clone();
         url.set_path(path);
+        url.path_segments_mut().expect("validated HTTP origin").extend(segments);
         self.http
             .request(method, url)
             .bearer_auth(&self.key)
             .header("X-Craft-Client", "tokencraft")
     }
 
-    fn owner_request(&self, method: Method, path: &str, owner: &Owner) -> reqwest::RequestBuilder {
+    fn owner_request(&self, method: Method, path: &'static str, owner: &Owner) -> reqwest::RequestBuilder {
         self.linked_request(method, path, &owner.user_id, &owner.linked_subject)
     }
 
-    fn linked_request(&self, method: Method, path: &str, user: &str, subject: &str) -> reqwest::RequestBuilder {
-        self.request(method, path)
-            .header("X-Craft-Linked-Subject", subject)
-            .header("X-Craft-Local-User", user)
+    fn linked_request(&self, method: Method, path: &'static str, user: &str, subject: &str) -> reqwest::RequestBuilder {
+        linked(self.request(method, path), user, subject)
     }
+}
+
+fn linked(request: reqwest::RequestBuilder, user: &str, subject: &str) -> reqwest::RequestBuilder {
+    request
+        .header("X-Craft-Linked-Subject", subject)
+        .header("X-Craft-Local-User", user)
 }
 
 fn unavailable() -> ApiError {
@@ -232,7 +243,7 @@ impl WalletPageQuery {
         ScopeQuery { account_id: self.account_id.clone(), project_id: self.project_id.clone() }
     }
 
-    fn page_request(&self, wallet: &Settings, path: &str, owner: &Owner) -> ApiResult<reqwest::RequestBuilder> {
+    fn page_request(&self, wallet: &Settings, path: &'static str, owner: &Owner) -> ApiResult<reqwest::RequestBuilder> {
         let limit = self.limit.unwrap_or(25);
         if !(1..=100).contains(&limit) {
             return Err(ApiError::BadRequest("Supply a page size from 1 to 100.".into()));
@@ -479,9 +490,10 @@ pub(super) async fn status(
         return Err(ApiError::NotFound("Craft Wallet top-up not found.".into()));
     }
     let owner = owner(&state, auth, query).await?;
-    let mut receipt: TopupReceipt =
-        wallet.billing_response(wallet.owner_request(Method::GET, &format!("/v1/topups/{id}"), &owner))
-            .await?;
+    let request = wallet.endpoint(Method::GET, "/v1/topups", &[&id]);
+    let mut receipt: TopupReceipt = wallet
+        .billing_response(linked(request, &owner.user_id, &owner.linked_subject))
+        .await?;
     if receipt.id != id {
         return Err(unavailable());
     }

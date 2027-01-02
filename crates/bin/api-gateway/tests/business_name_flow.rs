@@ -90,7 +90,7 @@ async fn signup_mints_a_capitalized_placeholder_and_owner_sets_and_clears_busine
   let account = db_queries::accounts::find_account_by_id(&pool, &account_id).await.unwrap().unwrap();
   assert_eq!(account.business_name, None);
   let parts: Vec<&str> = account.placeholder_business_name.split(' ').collect();
-  assert_eq!(parts.len(), 2, "placeholder should be 'Adjective Noun': {:?}", account.placeholder_business_name);
+  assert_eq!(parts.len(), 2, "placeholder should be 'Adjective Noun'");
   for p in &parts {
     assert!(p.chars().next().unwrap().is_uppercase());
     assert!(p.chars().all(char::is_alphabetic));

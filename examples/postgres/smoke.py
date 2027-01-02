@@ -1,18 +1,17 @@
 """Exercise snapshot import and continuous sync using a disposable connector demo."""
 
-from contextlib import contextmanager
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from email.message import Message
 from hashlib import sha256
-from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from multiprocessing import get_context
 import json
 import os
 from pathlib import Path
 from secrets import token_hex, token_urlsafe
 import subprocess
 import sys
-from threading import Event, Thread
 import time
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -76,68 +75,46 @@ def execute(token, app):
     return receipt["id"]
 
 
-@contextmanager
-def relay_live_export(origin):
-    armed = Event()
-    retry_started = Event()
-    release_retry = Event()
+def watch_with_faults(env, armed, retry_started, release_retry):
+    """Inject two client-side faults in the disposable watcher only.
+
+    All attempts read the real page. No HTTP relay or second listener is needed.
+    Check the cursor and retry delay here so no request data leaves this process.
+    """
+    transport = importer.OPENER.open
     attempts = []
 
-    class Relay(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
+    def receive(request, **kwargs):
+        started = time.monotonic()
+        response = transport(request, **kwargs)
+        if (not armed.is_set() or len(attempts) >= 3
+                or urlsplit(request.full_url).path != "/v1/exports/events"):
+            return response
+        with response:
+            payload = response.read(importer.PAGE_BYTES + 1)
+        if payload:
+            attempts.append((request.full_url, started))
+            if len(attempts) == 1:
+                headers = Message()
+                headers["Retry-After"] = "2"
+                attempts[0] = (request.full_url, time.monotonic())
+                raise HTTPError(request.full_url, 503, "Export busy", headers, BytesIO())
+            if len(attempts) == 3:
+                assert len({url for url, _ in attempts}) == 1
+                assert attempts[1][1] - attempts[0][1] >= 2, "Watcher ignored Retry-After"
+                retry_started.set()
+                assert release_retry.wait(timeout=15), "Timed out waiting for checkpoint checks"
+        # A bounded read can return short without raising IncompleteRead.
+        result = BytesIO(payload[:len(payload) // 2] if payload and len(attempts) == 2 else payload)
+        result.length = len(payload)
+        result.headers = response.headers
+        return result
 
-        def forward(self):
-            assert self.path.startswith("/v1/exports")
-            started = time.monotonic()
-            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            headers = {name: value for name, value in self.headers.items()
-                       if name.lower() not in {"host", "connection"}}
-            upstream = HTTPConnection(origin.hostname, origin.port, timeout=10)
-            try:
-                upstream.request(self.command, self.path, body=body, headers=headers)
-                reply = upstream.getresponse()
-                payload = reply.read()
-                status = reply.status
-                response_headers = reply.getheaders()
-            finally:
-                upstream.close()
-            size = len(payload)
-            if (armed.is_set() and self.path.startswith("/v1/exports/events?")
-                    and status == 200 and payload and len(attempts) < 3):
-                attempt = len(attempts)
-                attempts.append((self.path, started if attempt else time.monotonic()))
-                if attempt == 0:
-                    status = 503
-                    payload = b'{"error":{"code":"export_capacity","message":"event exports are busy; retry shortly"}}'
-                    size = len(payload)
-                    response_headers = [("Content-Type", "application/json"), ("Retry-After", "2")]
-                elif attempt == 1:
-                    payload = payload[:size // 2]
-                else:
-                    retry_started.set()
-                    release_retry.wait(timeout=8)
-            self.send_response(status)
-            for name, value in response_headers:
-                if name.lower() not in {"connection", "content-length", "transfer-encoding", "date", "server"}:
-                    self.send_header(name, value)
-            self.send_header("Content-Length", str(size))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(payload)
-
-        do_GET = forward
-        do_POST = forward
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Relay) as server:
-        thread = Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}", armed, retry_started, release_retry, attempts
-        finally:
-            release_retry.set()
-            server.shutdown()
-            thread.join(timeout=5)
+    argv = ["export_to_postgres.py", "--no-init", "--watch", "--interval", "1"]
+    with (patch.dict(os.environ, env), patch.object(sys, "argv", argv),
+          patch.object(importer.OPENER, "open", receive),
+          open(os.devnull, "w") as output, redirect_stdout(output)):
+        importer.main()
 
 
 def verify_retry_hints():
@@ -182,8 +159,8 @@ def main():
         INSERT INTO export_smoke_app.export_page VALUES ('{"fixture":true}');
     """, {})
     options = f"{os.environ.get('PGOPTIONS', '')} -c search_path=export_smoke_app,pg_temp,public".strip()
-    with patch.dict(os.environ, PGOPTIONS=options), relay_live_export(origin) as relay:
-        verify_import(*relay)
+    with patch.dict(os.environ, PGOPTIONS=options):
+        verify_import(BASE)
     assert json.loads(importer.postgres("SELECT json_agg(payload) FROM export_smoke_app.export_page;", {})) == [
         {"fixture": True},
     ]
@@ -236,7 +213,7 @@ def verify_lifecycle():
           flush=True)
 
 
-def verify_import(source, armed, retry_started, release_retry, attempts):
+def verify_import(source):
     _, headers = http("/v1/auth/signup", 201, body={
         "email": f"export-{token_hex(8)}@example.test",
         "password": token_urlsafe(24),
@@ -306,8 +283,10 @@ def verify_import(source, armed, retry_started, release_retry, attempts):
     assert lifecycle["app_ref"] == "artcraft" and lifecycle["status"] == "succeeded"
     verify_lifecycle()
 
-    watcher = subprocess.Popen(command + ["--no-init", "--watch", "--interval", "1"],
-                               env=env, stdout=subprocess.DEVNULL)
+    context = get_context("spawn")
+    armed, retry_started, release_retry = (context.Event() for _ in range(3))
+    watcher = context.Process(target=watch_with_faults, args=(env, armed, retry_started, release_retry))
+    watcher.start()
     try:
         wait_for(lambda: status()["caught_up_as_of"], "watcher startup")
         assert status()["after_event_id"] == snapshot["after_event_id"]
@@ -315,20 +294,17 @@ def verify_import(source, armed, retry_started, release_retry, attempts):
         settle(art_request, corrected, 1)
 
         def retried():
-            assert watcher.poll() is None, "Watcher exited after a retryable response"
+            assert watcher.is_alive(), "Watcher exited after a retryable response"
             return retry_started.is_set()
 
         wait_for(retried, "retry of the interrupted event page")
-        assert len(attempts) == 3 and len({path for path, _ in attempts}) == 1
-        delay = attempts[1][1] - attempts[0][1]
-        assert delay >= 2, f"Watcher retried in {delay:.2f}s before Retry-After: 2 elapsed"
         assert status()["after_event_id"] == snapshot["after_event_id"]
         assert importer.postgres("SELECT count(*) FROM tokencraft_export.events;", {}) == str(len(local_events))
         release_retry.set()
 
         def checkpoint_advanced():
             value = status()
-            assert watcher.poll() is None, "Watcher exited"
+            assert watcher.is_alive(), "Watcher exited"
             if value["after_event_id"] != snapshot["after_event_id"] and value["has_more"] is False:
                 return value
             return None
@@ -337,7 +313,11 @@ def verify_import(source, armed, retry_started, release_retry, attempts):
     finally:
         release_retry.set()
         watcher.terminate()
-        watcher.wait(timeout=5)
+        watcher.join(timeout=5)
+        if watcher.is_alive():
+            watcher.kill()
+            watcher.join(timeout=5)
+        watcher.close()
     assert run("--no-init") == "Imported 0 new events."
     postings = json.loads(importer.postgres("""
         SELECT json_agg(json_build_array(revision, amount_usd_nanos, delta_usd_nanos) ORDER BY revision)
@@ -351,7 +331,7 @@ def verify_import(source, armed, retry_started, release_retry, attempts):
     assert usage["supplier_settled_usd_nanos"] == int(live["supplier_settled_usd_nanos"]) == corrected
     assert usage["estimated_usd_nanos"] == int(live["estimated_usd_nanos"])
     assert usage["completed_outputs"] == live["completed_outputs"] == 1
-    print(f"PASS Watcher waited {delay:.2f}s after backpressure, retried the same cursor after truncation, "
+    print("PASS Watcher honored Retry-After, retried the same cursor after truncation, "
           "and reconciled the correction once.", flush=True)
 
     binding = {"source": source, "project": project_id, "client": "art-client"}

@@ -319,44 +319,41 @@ jobs:
             flags+=(--keep-vars)
           fi
           # Wrangler's dashboard diff can contain plaintext variable values.
+          trap 'echo "::error::Stop rollout. Check active version and compatibility before manual recovery. Prior $version, candidate ${candidate:-unknown}. See docs/deployment.md"' ERR
           WRANGLER_LOG=error WRANGLER_OUTPUT_FILE_PATH="$RUNNER_TEMP/production-deploy.jsonl" \
             npx --offline --yes "wrangler@$WRANGLER_VERSION" deploy \
             --config "$RUNNER_TEMP/wrangler.json" --message "TokenCraft $RELEASE_REVISION" "${flags[@]}"
-          jq -r 'select(.type == "deploy") | "Uploaded Worker version \(.version_id)"' "$RUNNER_TEMP/production-deploy.jsonl"
-          for attempt in {1..12}; do
-            if curl -fsS --max-time 55 -D "$RUNNER_TEMP/production-ready.headers" "$PRODUCTION_ORIGIN/ready" |
-              jq -e '.ready == true' >/dev/null &&
-              awk -v revision="$TOKENCRAFT_GATEWAY_SOURCE_REVISION" 'tolower($1) == "tokencraft-source-revision:" {sub(/\r$/, "", $2); if ($2 == revision) found = 1} END {exit !found}' \
-                "$RUNNER_TEMP/production-ready.headers" &&
-              curl -fsS --max-time 20 -D "$RUNNER_TEMP/production-manifest.headers" "$PRODUCTION_ORIGIN/release.json" |
-                jq -e --arg revision "$RELEASE_REVISION" '.source_revision == $revision' >/dev/null &&
-              awk -v revision="$TOKENCRAFT_GATEWAY_SOURCE_REVISION" 'tolower($1) == "tokencraft-gateway-revision:" {sub(/\r$/, "", $2); if ($2 == revision) found = 1} END {exit !found}' \
-                "$RUNNER_TEMP/production-manifest.headers" &&
-              bash scripts/smoke_hosted_console.sh --require-craft-auth "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
-                "$RELEASE_REVISION" frontend/dist/release.json; then
-              node scripts/smoke_craft_auth.mjs --production-start
-              # Readiness checks the exact public rows. Verify the selected profiles privately.
-              active=$(npx --offline --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
-                node deploy/cloudflare/production-profile.mjs active-version)
-              npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$active" --name tokencraft-console --json |
-                node deploy/cloudflare/production-profile.mjs check-catalog
-              curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/features" |
-                jq -e --arg disabled "$TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS" '
-                  ($disabled == "false") as $enabled | .byok == $enabled and .workflows == $enabled
-                ' >/dev/null
-              curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/commerce" |
-                jq -e --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --arg wallet "$CRAFT_WALLET_SERVICE_ID" '
-                  ($stripe == "paused") as $staged | .managed_credits == $staged and .checkout == $staged
-                    and (.craft_wallet // false) == ($wallet != "")
-                ' >/dev/null
-              if [[ "$TOKENCRAFT_STRIPE_CHECKOUT" == paused ]]; then
-                webhook_status=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' \
-                  -H 'Content-Type: application/json' --data '{}' "$PRODUCTION_ORIGIN/v1/billing/webhooks/stripe")
-                test "$webhook_status" = 401
-              fi
-              exit 0
-            fi
-            sleep 5
-          done
-          echo '::error::The Cloudflare gateway or console did not report the expected release.'
-          exit 1
+          candidate=$(jq -ser '[.[] | select(.type == "deploy" and .worker_name == "tokencraft-console")] |
+            select(length == 1) | .[0].version_id | select(test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"))' "$RUNNER_TEMP/production-deploy.jsonl")
+          export EXPECTED_IMAGE
+          EXPECTED_IMAGE=$(jq -er '.vars.TOKENCRAFT_GATEWAY_IMAGE' "$RUNNER_TEMP/wrangler.json")
+          echo "Worker $candidate, prior $version, gateway digest ${EXPECTED_IMAGE##*@}"
+          active_version() {
+            npx --offline --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
+              node deploy/cloudflare/production-profile.mjs active-version
+          }
+          # Let the new deployment propagate before sampling both public endpoints.
+          sleep 5
+          test "$(active_version)" = "$candidate"
+          node deploy/cloudflare/production-release.mjs verify
+          test "$(active_version)" = "$candidate"
+          npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$candidate" --name tokencraft-console --json |
+            node deploy/cloudflare/production-profile.mjs check-catalog
+          bash scripts/smoke_hosted_console.sh --require-craft-auth "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
+            "$RELEASE_REVISION" frontend/dist/release.json
+          node scripts/smoke_craft_auth.mjs --production-start
+          curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/features" |
+            jq -e --arg disabled "$TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS" '
+              ($disabled == "false") as $enabled | .byok == $enabled and .workflows == $enabled
+            ' >/dev/null
+          curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/commerce" |
+            jq -e --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --arg wallet "$CRAFT_WALLET_SERVICE_ID" '
+              ($stripe == "paused") as $staged | .managed_credits == $staged and .checkout == $staged
+                and (.craft_wallet // false) == ($wallet != "")
+            ' >/dev/null
+          if [[ "$TOKENCRAFT_STRIPE_CHECKOUT" == paused ]]; then
+            webhook_status=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' \
+              -H 'Content-Type: application/json' --data '{}' "$PRODUCTION_ORIGIN/v1/billing/webhooks/stripe")
+            test "$webhook_status" = 401
+          fi
+          test "$(active_version)" = "$candidate"

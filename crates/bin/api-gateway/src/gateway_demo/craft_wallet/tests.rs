@@ -20,6 +20,23 @@ fn craft_wallet_receipt_segments_preserve_legacy_and_opaque_ids() {
     }
 }
 
+#[test]
+fn wallet_requests_preserve_the_configured_authority_and_route() {
+    let origin = Url::parse("https://wallet.test/").unwrap();
+    let wallet = Settings {
+        console: origin.clone(), origin: origin.clone(), key: String::new(),
+        http: Client::new(), read_only: true,
+    };
+    for id in ["topup_01", "order-2", "embedded/slash", "name?field", "part#two"] {
+        let req = wallet.endpoint(Method::GET, "/v1/topups", &[id]).build().unwrap();
+        assert_eq!(req.url().origin(), origin.origin());
+        assert_eq!(req.url().path_segments().unwrap().count(), 3);
+        assert!(req.url().query().is_none() && req.url().fragment().is_none());
+    }
+    let hold = wallet.endpoint(Method::POST, "/v2/holds", &["job-1", "release"]);
+    assert_eq!(hold.build().unwrap().url().path(), "/v2/holds/job-1/release");
+}
+
 #[tokio::test]
 async fn craft_wallet_admission_reports_limits_and_declines_paused_reservations() {
     let app = Router::new()

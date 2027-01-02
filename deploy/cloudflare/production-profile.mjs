@@ -49,6 +49,14 @@ export function cellIdentity(version) {
   return { id, epoch };
 }
 
+export function checkPublishedGateway(version, env) {
+  const { image, revision } = activeGateway(version, env.CLOUDFLARE_ACCOUNT_ID);
+  if (image !== env.EXPECTED_IMAGE || revision !== env.TOKENCRAFT_GATEWAY_SOURCE_REVISION) {
+    throw new Error("The published gateway differs from the release artifact");
+  }
+  checkCatalog(version, env);
+}
+
 export function checkCatalog(version, env) {
   if (plainBinding(version, "SOURCE_REVISION") !== env.TOKENCRAFT_GATEWAY_SOURCE_REVISION) {
     throw new Error("The active Worker does not point to the expected gateway");
@@ -131,7 +139,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     } else if (mode === "active-gateway") {
       console.log(JSON.stringify(activeGateway(JSON.parse(readFileSync(0, "utf8")), process.env.CLOUDFLARE_ACCOUNT_ID)));
     } else if (mode === "check-catalog") {
-      checkCatalog(JSON.parse(readFileSync(0, "utf8")), process.env);
+      checkPublishedGateway(JSON.parse(readFileSync(0, "utf8")), process.env);
     } else if (mode === "cell-identity") {
       const cell = cellIdentity(JSON.parse(readFileSync(0, "utf8")));
       if (cell) console.log(`TOKENCRAFT_CELL_ID=${cell.id}\nTOKENCRAFT_CELL_EPOCH=${cell.epoch}`);

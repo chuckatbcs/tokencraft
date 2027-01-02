@@ -146,11 +146,9 @@ async fn settle(
         Settlement::Capture => "capture",
         Settlement::Release => "release",
     };
+    ensure!(super::safe_receipt_segment(&job.request_id), "invalid Wallet operation ID");
     let response = wallet
-        .request(
-            Method::POST,
-            &format!("/v2/holds/{}/{action}", job.request_id),
-        )
+        .endpoint(Method::POST, "/v2/holds", &[&job.request_id, action])
         .send()
         .await
         .map_err(|_| anyhow::anyhow!("Craft Wallet settlement unavailable"))?

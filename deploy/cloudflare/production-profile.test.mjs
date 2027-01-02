@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activeGateway, activeVersion, cellIdentity, checkCatalog, productionProfile, stripeProfile } from "./production-profile.mjs";
+import { activeGateway, activeVersion, cellIdentity, checkCatalog, checkPublishedGateway, productionProfile, stripeProfile } from "./production-profile.mjs";
 
 const legacyImage = { id: "fixture_image", provider: "fal", local_binding: "fal", adapter: "connector_queue" };
 const legacyChat = { id: "fixture_chat", provider: "fal", local_binding: "fal-chat", adapter: "openai_compatible_chat" };
@@ -117,4 +117,12 @@ test("the latest deployment must send all traffic to exactly one version", () =>
   const split = { ...newer, versions: newer.versions.concat(older.versions) };
   assert.throws(() => activeVersion([older, split]), /single active Worker version/);
   assert.throws(() => activeVersion([]), /single active Worker version/);
+});
+
+test("published gateway must match the tested image even at the same revision", () => {
+  const env = { CLOUDFLARE_ACCOUNT_ID: account, EXPECTED_IMAGE: image,
+    TOKENCRAFT_GATEWAY_SOURCE_REVISION: revision, TOKENCRAFT_PROVIDER_PILOT: "false",
+    TOKENCRAFT_ARTCRAFT_INFERENCE: "false" };
+  checkPublishedGateway(worker(gateway), env);
+  assert.throws(() => checkPublishedGateway(worker(gateway), { ...env, EXPECTED_IMAGE: image + "0" }), /artifact/);
 });

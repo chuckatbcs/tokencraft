@@ -14,7 +14,7 @@ doctor:
 check: doctor
 	python3 -B -m unittest discover -s scripts -p test_native_package.py
 	python3 -B -m unittest discover -s scripts -p 'test_smoke_*.py'
-	node --test deploy/cloudflare/gateway-runtime.test.mjs deploy/cloudflare/production-config.test.mjs deploy/cloudflare/production-profile.test.mjs deploy/cloudflare/production-release.test.mjs
+	node --test deploy/cloudflare/gateway-startup.test.mjs deploy/cloudflare/gateway-runtime.test.mjs deploy/cloudflare/production-config.test.mjs deploy/cloudflare/production-profile.test.mjs deploy/cloudflare/production-release.test.mjs
 
 test:
 	cargo test --locked -p tokencraft -p db -p client_core -p provider_mapping -p payment_providers -p enums -p tokencraft_sdk

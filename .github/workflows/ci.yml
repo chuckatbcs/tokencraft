@@ -532,7 +532,7 @@ jobs:
       - name: Check console security headers
         run: node ../scripts/console_security_headers.mjs
       - name: Verify the private Craft Wallet binding
-        run: node --test ../deploy/cloudflare/gateway-runtime.test.mjs ../deploy/cloudflare/wallet-outbound.test.mjs
+        run: node --test ../deploy/cloudflare/gateway-runtime.test.mjs ../deploy/cloudflare/wallet-outbound.test.mjs ../deploy/cloudflare/gateway-startup.test.mjs ../deploy/cloudflare/production-profile.test.mjs ../deploy/cloudflare/production-release.test.mjs
       - name: Verify the console retention deadline
         run: node --experimental-strip-types --test ../scripts/console_retention_timer.test.mjs
       - name: Verify console polling retry delays
