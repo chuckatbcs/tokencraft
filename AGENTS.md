@@ -48,7 +48,7 @@ Follow the [design system](frontend/design-system.md) for any change under `fron
 
 ## Shared commands
 
-Run `make doctor` to inspect the toolchain and locked workspace. `make check` runs the release guard tests offline. `make test` uses the same locked launcher, mapping, payment, enum and Rust SDK suites as CI. `make verify` runs both and checks monitoring. Gateway, provider and UI work still needs the focused checks below and the full hosted jobs.
+Run `make doctor` to inspect the toolchain and locked workspace. `make check` runs the release guard tests offline. `make test` uses the same locked launcher, database, shared client, mapping, payment, enum and Rust SDK suites as CI. `make verify` runs both and checks monitoring. Gateway, provider and UI work still needs the focused checks below and the full hosted jobs.
 
 Use `make smoke` for the public TokenCraft readiness and release checks in JSON. It reads the checker in a trusted sibling checkout of [craft-service-infrastructure](https://github.com/storytold/craft-service-infrastructure). Set `CRAFT_INFRA` to override the checkout path. `make release` prints the production procedure and never deploys. Neither command runs during local verification.
 

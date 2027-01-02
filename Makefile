@@ -17,7 +17,7 @@ check: doctor
 	node --test deploy/cloudflare/gateway-runtime.test.mjs deploy/cloudflare/production-config.test.mjs deploy/cloudflare/production-profile.test.mjs deploy/cloudflare/production-release.test.mjs
 
 test:
-	cargo test --locked -p tokencraft -p provider_mapping -p payment_providers -p enums -p tokencraft_sdk
+	cargo test --locked -p tokencraft -p db -p client_core -p provider_mapping -p payment_providers -p enums -p tokencraft_sdk
 
 CRAFT_WALLET_ROOT ?= ../craft-wallet
 test-wallet:

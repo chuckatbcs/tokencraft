@@ -1,14 +1,7 @@
-//! Shared plumbing for provider clients (codebase_layout_backend.md §5).
+//! Shared provider HTTP defaults, JSON schema validation and cost types.
 //!
-//! Deliberately lean — the cross-cutting pieces live here ONCE so the per-service client
-//! crates don't each re-declare them:
-//!   - [`http_client`]          — the reqwest factory with our provider-call timeouts.
-//!   - [`cost`]                 — the pricing vocabulary: [`CostCalculator`]
-//!                                (certainty + component breakdown + renderable rate card).
-//!
-//! Everything else — errors, credentials, endpoint bindings, typed enums, and each client's
-//! own success/response types — is provider-specific and lives in the `{service}_client`
-//! crate.
+//! Provider clients own authentication, endpoint bindings, request types
+//! and response decoding. This crate re-exports the money types they share.
 
 use std::time::Duration;
 

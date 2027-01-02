@@ -62,7 +62,6 @@ dependencies = [
  "bucket_paths",
  "chrono",
  "chrono-tz",
- "client_core",
  "config",
  "db",
  "db_queries",
@@ -77,7 +76,6 @@ dependencies = [
  "ids",
  "image",
  "jsonwebtoken",
- "money",
  "payment_providers",
  "provider_mapping",
  "quick-xml 0.36.2",
@@ -434,7 +432,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "tracing",
 ]
 
 [[package]]
@@ -624,7 +621,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "tokio",
 ]
 
 [[package]]
@@ -2714,7 +2710,6 @@ dependencies = [
  "db_queries",
  "enums",
  "hex",
- "ids",
  "image",
  "reqwest",
  "sha2 0.10.9",

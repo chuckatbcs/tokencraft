@@ -49,8 +49,6 @@ quick-xml = "=0.36.2"
 provider_mapping.workspace = true
 payment_providers = { path = "../../../plugins/providers/payment" }
 # internal
-client_core.workspace = true
-money.workspace = true
 bucket_client.workspace = true
 bucket_paths.workspace = true
 config.workspace = true
