@@ -34,6 +34,30 @@ async function mockWorkspace(page: Page, email_verified = true) {
   await page.route("**/v1/projects/*/credentials?*", route => route.fulfill({ json: { principals: [], keys: [] } }));
 }
 
+test("signing out other devices works while the list is unavailable", async ({ page }) => {
+  await mockWorkspace(page);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let revoked = false;
+  await page.route("**/v1/auth/sessions**", async route => {
+    if (route.request().method() === "DELETE") {
+      revoked = true;
+      return route.fulfill({ json: { ok: true } });
+    }
+    if (!revoked) await pending;
+    return route.fulfill({ json: { sessions: [] } });
+  });
+  try {
+    await page.goto("/dashboard/user/settings?view=security");
+    const panel = page.locator("#settings-security");
+    await expect(panel.getByText("Loading sessions…")).toBeVisible();
+    await panel.getByRole("button", { name: "Sign out other sessions" }).click();
+    await expect(panel.getByText("All other sessions were signed out.")).toBeVisible();
+  } finally {
+    release();
+  }
+});
+
 test("device settings preserve the current device and surface failed refreshes", async ({ page }) => {
   await mockWorkspace(page);
   const current = { id: "current", this_device: true, created_at: "2026-01-01T00:00:00Z", user_agent: "iPhone" };

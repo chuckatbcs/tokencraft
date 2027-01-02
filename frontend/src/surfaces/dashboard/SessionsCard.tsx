@@ -5,7 +5,7 @@ import { api, ApiError, type ApiSession } from "@/lib/api";
 import { NoticeRow, type Notice } from "./SettingsNotice";
 
 function useDeviceSessions() {
-  const [sessions, setSessions] = useState<ApiSession[] | null>(null);
+  const [sessions, setSessions] = useState<ApiSession[] | "failed" | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const generation = useRef(0);
@@ -21,6 +21,7 @@ function useDeviceSessions() {
       if (success) setNotice({ tone: "ok", text: success });
     } catch (err) {
       if (request !== generation.current) return;
+      setSessions("failed");
       setNotice({ tone: "err", text: err instanceof ApiError ? err.message : "Couldn't load sessions." });
     }
   }, []);
@@ -36,7 +37,7 @@ function useDeviceSessions() {
     try {
       const result = id === undefined ? await api.revokeOtherSessions() : await api.revokeSession(id);
       if (result?.ok !== true) throw new Error("Missing sign-out confirmation");
-      await load(id === undefined ? "All other sessions were signed out." : undefined);
+      void load(id === undefined ? "All other sessions were signed out." : undefined);
     } catch (err) {
       const fallback = id === undefined ? "Couldn't sign out other sessions." : "Couldn't terminate that session.";
       setNotice({ tone: "err", text: err instanceof ApiError ? err.message : fallback });
@@ -50,21 +51,19 @@ function useDeviceSessions() {
 
 export function SessionsCard() {
   const { sessions, notice, busyId, load, terminate } = useDeviceSessions();
-  const failed = sessions === null && notice?.tone === "err";
-  const loading = sessions === null && !failed;
   return (
     <Card className="p-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-display font-semibold">Sessions</h3>
-        <Button variant="outline" size="sm" onClick={() => terminate()} disabled={loading || busyId !== null}>
+        <Button variant="outline" size="sm" onClick={() => terminate()} disabled={busyId !== null}>
           {busyId === "others" ? "Signing out…" : "Sign out other sessions"}
         </Button>
       </div>
       <p className="mt-1 text-sm text-muted">Everywhere you're currently signed in.</p>
       <NoticeRow notice={notice} />
 
-      {failed ? (
-        <Button variant="outline" size="sm" onClick={() => void load()}>Reload sessions</Button>
+      {sessions === "failed" ? (
+        <Button variant="outline" size="sm" disabled={busyId !== null} onClick={() => void load()}>Reload sessions</Button>
       ) : sessions === null ? (
         <div className="mt-4 flex items-center gap-2 text-sm text-muted">
           <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> Loading sessions…
