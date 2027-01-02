@@ -1336,7 +1336,7 @@ test("account menu opens verification and personal audit activity", async ({ pag
   await page.route("**/v1/user/audit_logs*", route => route.fulfill({ json: { items: [], next_before: null } }));
   await page.goto(workspace + "/requests");
   await page.getByRole("button", { name: "Account menu" }).click();
-  await expect(page.getByRole("menuitem", { name: "Account Manager" })).toHaveCount(0);
+  await expect(page.getByRole("menuitem", { name: "Manage Craft ID" })).toHaveCount(0);
   await page.getByRole("menuitem", { name: "Verify email" }).click();
   await expect(page).toHaveURL(/\/dashboard\/user\/settings#email-verification$/);
   await expect(page.getByRole("region", { name: "Verify your email" })).toBeFocused();
@@ -1972,7 +1972,9 @@ test("shared profile uses the existing me response and sends edits to Craft ID",
     await expect(menu.getByText("R", { exact: true })).toBeVisible();
     await menu.click();
     await expect(page.getByText("@river", { exact: true })).toBeVisible();
-    await expect(page.getByRole("menuitem", { name: "Account Manager" })).toHaveAttribute("href", issuer + "/account/credentials");
+    await expect(page.getByRole("menuitem", { name: "Sign out of TokenCraft" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Devices & activity" })).toHaveAttribute("href", issuer + "/account/credentials#sessions");
+    await expect(page.getByRole("menuitem", { name: "Manage Craft ID" })).toHaveAttribute("href", issuer + "/account/credentials");
     await page.setViewportSize({ width: 1440, height: 900 });
   }
 });
@@ -2014,7 +2016,9 @@ test.describe("TokenCraft public navigation", () => {
       expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetHeight === 49)).toBe(true);
     }
     await account.press("Enter");
-    await expect(page.getByRole("menuitem", { name: "Account Manager" })).toHaveAttribute("href", issuer + "/account/credentials");
+    await expect(page.getByRole("menuitem", { name: "Sign out of TokenCraft" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Devices & activity" })).toHaveAttribute("href", issuer + "/account/credentials#sessions");
+    await expect(page.getByRole("menuitem", { name: "Manage Craft ID" })).toHaveAttribute("href", issuer + "/account/credentials");
   });
 
   test("keeps sign-in and product navigation on one row on narrow phones", async ({ page }) => {

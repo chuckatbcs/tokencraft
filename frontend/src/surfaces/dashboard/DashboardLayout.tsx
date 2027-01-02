@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import { ApiStatusBanner } from "@/components/ApiStatusBanner";
 import { Button, Logo, Menu, MenuItem, MenuSeparator, ThemeToggle, Select, iconButton, skeleton } from "@/components/ui";
-import { AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
+import { accountName, accountText, AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
 import { accountDisplayName } from "@/lib/api";
 import { CommerceProvider, useCommerce } from "@/lib/commerce";
 import { FeatureProvider, useFeatures } from "@/lib/features";
@@ -231,7 +231,7 @@ function WorkspaceAccountMenu() {
 
   return (
     <Menu className="w-64" trigger={
-      <Button type="button" variant="ghost" aria-label="Account menu" className="relative min-w-9 shrink-0 px-1 md:pe-2.5"
+      <Button type="button" variant="ghost" aria-label={"Account menu for " + accountName(user)} className="relative min-h-11 min-w-11 shrink-0 px-1 md:pe-2.5"
         title={user.email_verified ? "Account menu" : "Account menu · Verify email"}>
         <AccountIdentity user={user} />
         {!user.email_verified && <span className="absolute right-0.5 top-0.5 size-2 rounded-full bg-amber-500 ring-2 ring-bg" aria-hidden />}
@@ -250,7 +250,7 @@ function WorkspaceAccountMenu() {
       </MenuItem>}
       <MenuSeparator />
       <MenuItem onClick={() => void logout("/")}>
-        <LogOut className="size-4" aria-hidden /> Sign out
+        <LogOut className="size-4" aria-hidden /> {accountText(user)("Sign out of TokenCraft")}
       </MenuItem>
     </Menu>
   );

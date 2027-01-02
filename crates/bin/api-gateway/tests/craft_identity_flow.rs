@@ -1020,6 +1020,9 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
   ))
   .await;
   assert_eq!(removed.status(), 200);
+  assert_eq!(get_cookie(&removed, SIGNED_OUT), format!("{SIGNED_OUT}=1"));
+  assert!(!removed.headers().get_all(header::SET_COOKIE).iter().any(|cookie|
+    cookie.to_str().unwrap().starts_with(&format!("{SESSION}="))));
   assert_eq!(
     request(get("/v1/auth/me", Some(&shared))).await.status(),
     401

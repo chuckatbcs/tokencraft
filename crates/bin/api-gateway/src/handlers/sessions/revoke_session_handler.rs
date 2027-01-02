@@ -2,7 +2,10 @@
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
+use crate::auth::craft_identity as craft;
+use crate::handlers::support::set_cookie_header;
 
 use crate::auth::service;
 use crate::error::{ApiError, ApiResult};
@@ -26,9 +29,16 @@ pub async fn revoke_session_handler(
   auth: AuthContext,
   headers: HeaderMap,
   Path(id): Path<String>,
-) -> ApiResult<Json<OkResponse>> {
+) -> ApiResult<Response> {
   let session_id: ids::SessionId = id.parse().map_err(|_| ApiError::BadRequest("invalid session id".into()))?;
   let meta = req_meta(&headers);
   service::revoke_session(&state.pool, &auth, &session_id, meta.ip.as_deref()).await?;
-  Ok(Json(OkResponse::ok()))
+  let mut response = Json(OkResponse::ok()).into_response();
+  // The browser menu revokes the displayed session by ID. Only that browser's
+  // own current session can opt out of silent sign-in. Never expire the cookie
+  // here, because a newer tab may already have signed in by the time we reply.
+  if auth.shared && session_id == auth.session_id {
+    set_cookie_header(&mut response, &craft::cookie(craft::SIGNED_OUT_COOKIE, "1", craft::BROWSER_MAX_AGE));
+  }
+  Ok(response)
 }
