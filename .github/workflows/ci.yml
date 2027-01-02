@@ -42,15 +42,9 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-      - name: Verify the authenticated smoke check readiness guard
-        run: python3 -B -m unittest discover -s scripts -p test_smoke_authenticated_gateway.py
       - &setup-postgres
         name: Install PostgreSQL 17 and jq
         run: bash .github/scripts/install-postgresql17-ubuntu.sh
-      - name: Verify the console and gateway release check
-        run: |
-          python3 -B -m unittest discover -s scripts -p test_smoke_hosted_console.py
-          node --test deploy/cloudflare/{gateway-runtime,production-config,production-profile,production-release}.test.mjs
       - name: Install Rust and verify PostgreSQL tools
         run: |
           rustup show
@@ -66,12 +60,8 @@ jobs:
         run: |
           python3 -B -m unittest discover -s deploy/autoscaling -p test_policy.py
           python3 -B deploy/autoscaling/verify_postgres.py --pg-bin-dir "$(dirname "$(command -v initdb)")"
-      - name: Verify the separate operations collector
-        run: |
-          python3 -B -m unittest discover -s deploy/monitoring
-          node --check deploy/monitoring/web/console.js
-      - name: Test the launcher, provider mappings, shared enums, and Rust SDK
-        run: cargo test --locked -p tokencraft -p provider_mapping -p payment_providers -p enums -p tokencraft_sdk
+      - name: Verify release guards, launcher, mappings, payment providers, enums, SDK and operations collector
+        run: make verify
       - name: Check gateway contracts and run the bundled connector
         shell: bash
         run: |

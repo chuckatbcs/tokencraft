@@ -15,7 +15,6 @@ path = "src/main.rs"
 config.workspace = true
 db.workspace = true
 db_queries.workspace = true
-ids.workspace = true
 enums.workspace = true
 client_core.workspace = true
 bucket_client.workspace = true
@@ -29,3 +28,6 @@ tracing-subscriber.workspace = true
 sha2.workspace = true
 hex.workspace = true
 image.workspace = true
+
+[lints.rust]
+unused_crate_dependencies = "deny"

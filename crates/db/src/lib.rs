@@ -1,6 +1,6 @@
-//! Data layer: the connection pool and the embedded migrator. The ONLY SQL in the
-//! codebase lives in `queries/` (not yet built out); migrations live in `migrations/`
-//! and are applied through administrative commands. The gateway only reads the migration ledger.
+//! Connection pools, administrative operations and schema management.
+//! Administrative commands apply the embedded migrations. Gateway startup
+//! checks the migration ledger. Product queries live in the db_queries crate.
 
 use anyhow::Result;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions, PgSslMode};

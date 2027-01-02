@@ -40,6 +40,10 @@ Workflows uses the existing persistent payload key by default. Each worker proce
 
 A single deployment can use direct ingress and omit the cell ID. Chat compute pools then use `dev-cell`.
 
+## Verify the hosted release pair
+
+Read `/release.json` with its response headers. The JSON `source_revision` identifies the console. The Worker sets `TokenCraft-Gateway-Revision` to the configured gateway commit. Require it to match `TokenCraft-Source-Revision` from a ready `/ready` response and the image selected by the workflow. A console-only rollout can retain the existing gateway. Verify both full revisions before clearing a rollout.
+
 ## Roll out compatible database changes
 
 Use the target build's migration CLI. Apply additive migrations during a rolling deployment only if every pending migration declares support for the deployed API and worker schema in `public.gateway_schema_compatibility`. Record `migration_version` and `oldest_gateway_schema` in the same transaction as the migration, after testing the oldest supported binaries against the changed schema. Review index builds and backfills for table locks and schedule a maintenance window when writes could be blocked. Use a coordinated cutover for incompatible changes.
