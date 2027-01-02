@@ -86,7 +86,7 @@ export class Gateway extends DurableObject {
         if (healthy) {
           if (!usesConnectors) return;
           const catalog = await port.fetch("http://container/v1/catalog/offers", { signal: AbortSignal.timeout(1_500) });
-          if (catalog.ok && matchesHostedCatalog(processEnv, await catalog.json())) return;
+          if (catalog.ok && await matchesHostedCatalog(processEnv, await catalog.json())) return;
           if (!catalog.ok) await catalog.body?.cancel();
         }
       } catch {

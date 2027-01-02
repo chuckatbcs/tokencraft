@@ -171,7 +171,7 @@ export interface ProjectProviderOffer {
   offer_id: string;
   model: string;
   provider: Provider;
-  adapter: Offer["adapter"];
+  adapter: "mock" | "openrouter_chat" | "fal_queue" | "kinovi_queue" | "openai_compatible_chat" | "connector_queue";
   service_tier: ServiceTier;
   consumer_funding_required: boolean;
   data_handling?: DataHandling;
@@ -201,15 +201,11 @@ export interface Offer {
   reasoning?: OfferReasoning;
   chat_limits?: ChatLimits;
   quantization?: ChatQuantization;
-  zero_rated?: boolean;
-  coding_priority?: number;
-  adapter: "mock" | "openrouter_chat" | "fal_queue" | "kinovi_queue" | "openai_compatible_chat" | "connector_queue";
-  upstream_model?: string;
-  mock_latency_ms?: number;
+  /** Older gateways may omit this flag. */
+  fixture?: boolean;
   pricing: Pricing;
   prompt_cache_rates?: PromptCacheRates;
   data_handling?: DataHandling;
-  artcraft_reference?: ArtCraftReference;
   capabilities?: OperationCapability[];
   image_edit?: boolean;
 }
@@ -231,6 +227,8 @@ export interface RateEvidence {
 
 export interface Catalog {
   revision: string;
+  base_revision?: string;
+  rate_valid_until?: Record<string, string>;
   offers: Offer[];
   cell_processing_regions?: string[];
 }
@@ -598,6 +596,8 @@ export interface Candidate {
   applied_aspect_ratio: string | null;
   offer_tolerance?: PolicySetting;
   rate_evidence?: RateEvidence;
+  /** Deadline returned by public quotes without the operator's source. */
+  rate_valid_until?: string;
   preference_rank?: number;
   coding_priority?: number;
   coding_benchmark?: CodingBenchmarkEvidence;

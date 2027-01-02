@@ -30,13 +30,6 @@ type Pricing =
   | { kind: "mesh"; usd_nanos_per_mesh: number; format: string }
   | { kind: "text"; usd_nanos_per_1000_input_tokens: number; usd_nanos_per_1000_output_tokens: number };
 
-type ArtCraftReference = {
-  offer_id: string;
-  revision: string;
-  sha256: string;
-  public_key_sha256?: string;
-};
-
 type ChatLimits = { context_length?: number; max_completion_tokens?: number };
 export const chatQuantizations = ["int4", "int8", "fp4", "mxfp4", "nvfp4", "fp6", "fp8", "mxfp8", "fp16", "bf16", "fp32"] as const;
 export type ChatQuantization = typeof chatQuantizations[number];
@@ -45,13 +38,11 @@ export type Offer = {
   id: string;
   model: string;
   provider: Provider;
-  adapter: "mock" | "openrouter_chat" | "fal_queue" | "kinovi_queue" | "openai_compatible_chat" | "connector_queue";
-  upstream_model?: string;
+  fixture?: boolean;
   pricing: Pricing;
   chat_limits?: ChatLimits;
   quantization?: ChatQuantization;
   data_handling?: DataHandling;
-  artcraft_reference?: ArtCraftReference;
   capabilities?: OperationCapability[];
   service_tier?: ServiceTier;
 };
@@ -130,6 +121,7 @@ export type Candidate = {
   available_after?: string;
   model_retire_at?: string;
   rate_evidence?: { valid_until: string };
+  rate_valid_until?: string;
   performance?: OfferPerformance;
   effective_cost?: { list_estimate_usd_nanos: number; samples?: number; p90_estimated_usd_nanos?: number };
   capability?: OperationCapability;

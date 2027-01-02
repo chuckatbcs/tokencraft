@@ -79,6 +79,19 @@ check() {
   printf 'PASS %s /%s\n' "$target" "$route"
 }
 
+matches_public_catalog() {
+  jq -es '
+    def conforms($schema):
+      type == "object" and (keys - ($schema.properties | keys) == []) and ($schema.required - keys == []);
+    .[0].components.schemas as $schemas |
+    length == 2 and (.[1] |
+      conforms($schemas.CatalogOffers) and (.offers | type == "array") and
+      all(.offers[]; conforms($schemas.PublicOffer) and (.fixture | type == "boolean")) and
+      all(.. | objects; (has("local_binding") or has("upstream_model") or has("adapter") or
+        has("artcraft_reference") or has("rate_evidence") or has("source_url") or has("assurance")) | not))
+  ' "$root/contracts/openapi.json" -
+}
+
 matches_contract() {
   jq -es 'length == 2 and .[0] == .[1]' "$root/contracts/openapi.json" -
 }
@@ -360,10 +373,12 @@ check "$gateway" gateway v1/schemas/primitives 'match the release connector prim
   cmp -s "$primitives" - || result=1
 check "$console" console catalog/artcraft-v1.json 'match the release ArtCraft catalog bytes' "" \
   cmp -s "$root/catalog/artcraft-v1.json" - || result=1
+check "$gateway" gateway v1/catalog/offers 'serve only public offer fields' "$gateway_revision" matches_public_catalog || result=1
 check_rate_limit_route "$gateway" gateway || result=1
 if (( separate_api )); then
   check_separate_origin || result=1
 else
+  check "$console" console v1/catalog/offers 'serve only public offer fields' "$gateway_revision" matches_public_catalog || result=1
   check "$console" console openapi.json 'serve the release OpenAPI contract' "" matches_contract || result=1
   check "$console" console v1/schemas/primitives 'proxy the release connector primitive registry' "$gateway_revision" \
     cmp -s "$primitives" - || result=1

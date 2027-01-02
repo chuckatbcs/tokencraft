@@ -136,7 +136,7 @@ class FalPilotSubmissionTest(unittest.TestCase):
         run = "release-smoke-fixture"
         usage = {"totals": {"requests": 0}}
         catalog = {"offers": [{"id": offer.id, "provider": offer.provider,
-                              "adapter": "connector_queue", "upstream_model": offer.upstream_model}]}
+                              "fixture": False, "model": offer.model, "pricing": self.image["pricing"]}]}
         quoted_input = {"model": offer.model, "provider": offer.provider,
                         "max_total_usd_nanos": offer.estimated_usd_nanos,
                         "workload": {"kind": "image", "count": 1, "aspect_ratio": offer.aspect_ratio}}
@@ -157,6 +157,14 @@ class FalPilotSubmissionTest(unittest.TestCase):
             }, idempotency_key=run),
         ])
         self.assertEqual(gateway.json.call_count, 4)
+
+        for extra in ({"local_binding": "private"}, {"upstream_model": "private/model"}, {"fixture": True}):
+            gateway.reset_mock()
+            leaked = {"offers": [dict(catalog["offers"][0], **extra)]}
+            gateway.json.side_effect = [(usage, {}), (leaked, {})]
+            with self.assertRaises(RuntimeError):
+                smoke.admit(gateway, gateway, run, offer, replay=False)
+            self.assertEqual(gateway.json.call_count, 2)
 
         gateway.reset_mock()
         quote["candidates"][0]["estimated_usd_nanos"] += 1

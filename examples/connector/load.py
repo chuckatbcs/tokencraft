@@ -271,8 +271,8 @@ def main():
 
     ready, _ = call(address, "/ready")
     catalog, _ = call(address, "/v1/catalog/offers")
-    offers = [(row["id"], row["provider"], row["adapter"]) for row in catalog["offers"]]
-    if not ready.get("ready") or offers != [("example_image", "self_hosted", "connector_queue")]:
+    offers = [(row["id"], row["provider"], row["fixture"]) for row in catalog["offers"]]
+    if not ready.get("ready") or offers != [("example_image", "self_hosted", False)]:
         parser.error("start the bundled connector with tokencraft dev")
 
     bearer = provision(address)

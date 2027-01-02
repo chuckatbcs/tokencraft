@@ -54,6 +54,12 @@ class ConsoleFixture(BaseHTTPRequestHandler):
             self.server.ready_calls += 1
             state, headers = self.server.ready_responses[min(index, len(self.server.ready_responses) - 1)]
             data = json.dumps({"ready": state}).encode()
+        elif route == "/v1/catalog/offers":
+            offer = {"id": "sample", "model": "sample", "provider": "self_hosted",
+                     "fixture": True, "pricing": {"kind": "image", "usd_nanos_per_image": 0, "aspect_ratios": ["1:1"]}}
+            if not self.server.gateway_origin:
+                offer.update(self.server.catalog_extra)
+            data = json.dumps({"revision": "example", "base_revision": "example", "offers": [offer]}).encode()
         elif route in ASSETS:
             data = (ROOT / ASSETS[route]).read_bytes()
         elif route == "/release.json":
@@ -96,11 +102,12 @@ def release_gate(console_ready, gateway_ready, revision=REVISION, *, console_ses
                  release_headers=None, asset_responses=None, asset_digests=None, build_manifest=None,
                  separate_api=False, cross_origin_allowed=True, stamped_api_origin=None,
                  static_preview=False, preview_headers=None, gateway_revision=None,
-                 require_craft_auth=False, craft_auth_availability=None, craft_auth_headers=None):
+                 require_craft_auth=False, craft_auth_availability=None, craft_auth_headers=None, catalog_extra=None):
     with ExitStack() as stack:
         servers = []
         for responses in (console_ready, gateway_ready):
             server = stack.enter_context(serve(ThreadingHTTPServer(("127.0.0.1", 0), ConsoleFixture)))
+            server.catalog_extra = catalog_extra or {}
             server.ready_calls = 0
             server.ready_responses = responses
             server.craft_auth_availability = craft_auth_availability
@@ -156,6 +163,14 @@ def release_gate(console_ready, gateway_ready, revision=REVISION, *, console_ses
 
 class HostedConsoleReadinessTest(unittest.TestCase):
     fresh = {"TokenCraft-Source-Revision": REVISION, "Cache-Control": "no-store"}
+
+    def test_rejects_operator_metadata_on_the_console_proxy(self):
+        for fields in ({"unexpected": "private"}, {"data_handling": {"assurance": {"evidence_url": "private"}}}):
+            with self.subTest(fields=fields):
+                result, _ = release_gate([(True, self.fresh)], [(True, self.fresh)], catalog_extra=fields)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("console /v1/catalog/offers must serve only public offer fields", result.stderr)
+                self.assertNotIn('"private"', result.stderr)
 
     def test_craft_auth_gate_requires_a_fresh_response_with_legacy_sign_in_disabled(self):
         cases = [

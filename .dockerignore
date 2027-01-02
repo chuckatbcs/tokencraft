@@ -216,6 +216,7 @@
 !deploy/container/run-demo.sh
 !deploy/container/provider-pilot.mjs
 !deploy/container/hosted-catalog.mjs
+!deploy/container/catalog-view.mjs
 !scripts/native_package.py
 !scripts/compute_plugins.py
 !scripts/postgres_tools.py

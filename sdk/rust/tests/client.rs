@@ -957,9 +957,14 @@ async fn chat_batch_preserves_retry_intent_and_native_row_receipts() {
 
 #[tokio::test]
 async fn public_requests_omit_keys_and_respect_base_path() {
-    let (origin, captured) = reply("200 OK", "", r#"{"revision":"fixture","offers":[]}"#).await;
+    let (origin, captured) = reply("200 OK", "", r#"{"revision":"fixture","base_revision":"reviewed",
+        "offers":[{"id":"example","provider":"self_hosted","model":"example","fixture":false,
+        "pricing":{"kind":"image","usd_nanos_per_image":0,"aspect_ratios":["1:1"]}}]}"#).await;
     let client = TokenCraftClient::new(&format!("{origin}/api"), Some("fixture")).unwrap();
-    assert_eq!(client.catalog().await.unwrap().revision, "fixture");
+    let catalog = client.catalog().await.unwrap();
+    assert_eq!(catalog.revision, "fixture");
+    assert_eq!(catalog.base_revision.as_deref(), Some("reviewed"));
+    assert_eq!(catalog.offers[0].fixture, Some(false));
     let (head, body) = captured.await.unwrap();
     assert!(head.starts_with("get /api/v1/catalog/offers"));
     assert!(!head.contains("authorization:"));

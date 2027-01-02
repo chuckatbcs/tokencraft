@@ -84,7 +84,8 @@ jobs:
             if curl -fsS --max-time 2 http://localhost:4000/ready >/dev/null 2>&1; then
               curl -fsS --max-time 5 http://localhost:4000/v1/catalog/offers | jq -e '
                 (.offers | length) == 1 and
-                (.offers[0] | .id == "example_image" and .provider == "self_hosted" and .adapter == "connector_queue")
+                (.offers[0] | .id == "example_image" and .provider == "self_hosted" and .fixture == false and
+                  (has("local_binding") or has("upstream_model") or has("adapter") | not))
               ' >/dev/null
               contract_dir="$RUNNER_TEMP/tokencraft-contracts"
               bash scripts/export_contracts.sh "$contract_dir"

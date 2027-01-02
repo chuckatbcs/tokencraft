@@ -8,6 +8,14 @@ The hosted console publishes its release contract at `/openapi.json` and `/docs/
 
 The [hosted release check](deployment.md#run-behind-an-https-ingress) compares all three contract URLs and confirms that the console's `/v1/` proxy reaches a protected route from the release. A passing readiness probe alone establishes service readiness. Contract and routing checks establish release alignment.
 
+## Public discovery and quote responses
+
+`GET /v1/catalog/offers` returns `PublicOffer` rows with stable offer IDs, gateway provider IDs, model aliases, a boolean `fixture` indicator, capabilities and customer quote prices. Public identifiers can identify a vendor. Choose them accordingly. The gateway applies the existing cell, account visibility and retirement checks before returning a row. An active rate feed can include per-offer deadlines in `rate_valid_until`.
+
+Connector bindings, adapter names, upstream model paths, import provenance, assurance evidence, mock latency and routing priorities belong to configuration. Public clients should use `fixture` for simulation labels and capabilities for workload selection. Upgrade clients that require `adapter` before this gateway rollout. Older gateways can omit `fixture`. The Rust and TypeScript SDKs model that case as an unknown value.
+
+`POST /v1/quotes` returns a public estimate. Both candidates and alternatives can include a `rate_valid_until` timestamp. They omit the supplier source and imported preset reference. The quote ID and normalized input still identify the original intent. Use `POST /v1/catalog/quotes` for a model-only estimate. Authorized scoped quotes, configuration, receipts and diagnostics keep their existing access controls and evidence.
+
 ## Entity IDs
 
 TokenCraft issues [Craft IDs](https://github.com/storytold/craft-conventions/blob/main/craft_id.md) for entity keys and API resource IDs. New IDs such as `user_01jgfjjz3vfvjc7v0b9vhvkzbp` use the ULID binary layout with 48 bits of Unix milliseconds and 80 cryptographically random bits encoded in lowercase Crockford Base32.

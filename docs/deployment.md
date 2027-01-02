@@ -235,23 +235,28 @@ export HOSTED_CATALOG_DIR="$PWD/../tokencraft-catalog/catalog"
 | `artcraft-inference.json` | `artcraft` | `TOKENCRAFT_BYOK_CATALOG` | Customer-key queues `fal-artcraft` and `kinovi-artcraft` |
 | `artcraft-suppliers.json` | Offline only | None | [Inventory refresh](provider-connectors.md#refresh-the-artcraft-model-inventory) |
 
-Each profile file contains only `version: 1` and a nonempty `offers` array in the [gateway catalog format](provider-connectors.md#curate-your-own-catalog). Keep IDs unique across both files. The gateway publishes active offers through `GET /v1/catalog/offers`, including provider, binding, upstream model and quote rate. Exclude confidential supplier terms and internal inventory from the offers.
+Each profile file contains only `version: 1` and a nonempty `offers` array in the [gateway catalog format](provider-connectors.md#curate-your-own-catalog). Keep IDs unique across both files. The [public offer view](api-contracts.md#public-discovery-and-quote-responses) publishes gateway provider IDs, offer IDs, model aliases, capabilities and quote rates. Never put private information into these identifiers or customer-facing fields. Keep raw supplier costs, research and supplier mappings offline.
 
 The release helper reads only the selected profile files named above. Keep research offers, supplier observations and draft changes outside those files. Record the reviewed private commit with the Worker version for rollback.
 
-Before the first release with private catalogs, compare the reviewed profiles with the live offers and run the [binding preflight](provider-connectors.md#check-catalog-bindings) for the intended combination. Preserve binding names and revisions for accepted jobs. Prepare the encrypted Worker secrets **before** merging a release that enables these profiles. The previous Worker ignores the new names.
+Before the first release, update SDK users that require the old `adapter` field. Compare the reviewed profiles with the live offers and run the [binding preflight](provider-connectors.md#check-catalog-bindings) for the intended combination. Preserve binding names and revisions for accepted jobs. Prepare the encrypted Worker secrets **before** merging a release that enables these profiles. The previous Worker ignores the new names.
 
-Run from a source checkout with Node.js 22 and the correct Cloudflare account. Use `fal` or `artcraft` in place of `both` to update a single profile. This command updates the production Worker immediately. Coordinate it with releases. Keep shell tracing off and pipe the generated values directly to Wrangler.
+Run from the reviewed source checkout with Node.js 22, Python 3.9+ and the correct Cloudflare account. Set `GATEWAY` to the path of the matching gateway executable. The private release command checks the review pins and generated profiles, runs binding checks for both profiles individually and together, then invokes the packer. These steps read no monitoring output.
+
+The following pipeline updates the production Worker immediately. Use it only during the approved release. Keep shell tracing off and pipe the generated values directly to Wrangler.
 
 ```sh
 set -o pipefail
-node deploy/container/hosted-catalog.mjs "$HOSTED_CATALOG_DIR" both |
+python3 -B "$HOSTED_CATALOG_DIR/../catalog.py" --gateway "$GATEWAY" \
+  --pack "$PWD/deploy/container/hosted-catalog.mjs" |
   npx --yes wrangler@4.172.0 secret bulk --name tokencraft-console
 ```
 
 The helper packs the selected profiles to fit the [Worker binding limit](https://developers.cloudflare.com/workers/platform/limits/). Compression provides no secrecy. Treat its output as sensitive and use [encrypted Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/). The inventory file stays offline. Public CI checks the required secret names. The generated Worker variables contain only the profile switches for inference. The container validates the selected catalogs and writes the combined gateway file with mode `0600`.
 
-Deploy the matching Worker and a newly built gateway image together. The first release recognizes the previous managed catalog and replaces its plaintext value with a switch. The Worker checks the complete offer ID list before admitting traffic to the instance. Verify readiness and public discovery after deployment. To undo a catalog update, restore the previous reviewed files and repeat the secret update. For a code rollback across the migration, restore the previous Worker version with its matching gateway image and original bindings.
+Deploy the matching Worker and a newly built gateway image together. The first release recognizes the previous managed catalog and replaces its plaintext value with a switch. The Worker checks the complete public offer rows against the fingerprints in the encrypted bindings before admitting traffic. Changed prices, capabilities, extra fields or a missing profile fail readiness. The hosted packer expects static rates and the reviewed public fields. An additional public field or active rate feed needs a matching release check before activation.
+
+Run the hosted console release check on the gateway and console proxy. Confirm the expected revisions, prices and capabilities with the private comparison tool. A secret update can start a new instance. Preserve prior bindings for in-flight work and allow accepted jobs to drain. To undo a catalog update, restore the previous approved profiles using the matching packer. Keep a known-good Worker and gateway with public field filtering available for rollback. A pre-migration gateway will expose operator fields again. If only that version is available, keep the affected public routes closed until filtering is restored.
 
 ### Enable the fal production pilot
 

@@ -136,9 +136,13 @@ def admit(first, peer, run_id, offer=FIXTURE, *, replay=True):
     usage, _ = peer.json("/v1/usage" + query)
     require(usage["totals"]["requests"] == 0, "The usage filter did not isolate the new smoke run")
     catalog, _ = first.json("/v1/catalog/offers")
-    require(any((entry["id"], entry["provider"], entry["adapter"], entry.get("upstream_model"))
-                == (offer.id, offer.provider, "connector_queue", offer.upstream_model)
-                for entry in catalog["offers"]), "The gateway does not expose the expected image connector")
+    require(all(not {"adapter", "upstream_model", "local_binding", "artcraft_reference"}.intersection(entry)
+                for entry in catalog["offers"]), "Public discovery exposed internal offer details")
+    require(any((entry["id"], entry["provider"], entry["model"]) == (offer.id, offer.provider, offer.model)
+                and entry.get("fixture") is False and entry["pricing"]["kind"] == "image"
+                and entry["pricing"]["usd_nanos_per_image"] == offer.estimated_usd_nanos
+                and offer.aspect_ratio in entry["pricing"]["aspect_ratios"]
+                for entry in catalog["offers"]), "The gateway does not expose the expected image offer and price")
     quote, _ = first.json(f"/v1/quotes/scoped?pinned_offer_id={offer.id}", body={
         "model": offer.model,
         "provider": offer.provider,

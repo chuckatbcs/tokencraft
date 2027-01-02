@@ -106,6 +106,7 @@ mod funding_access;
 mod commerce;
 mod provider_recheck;
 mod providers;
+mod public_catalog;
 pub(crate) use providers::completion as connector_completion;
 mod quote;
 mod quote_seals;

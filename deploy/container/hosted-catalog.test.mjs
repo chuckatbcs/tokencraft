@@ -54,19 +54,30 @@ test("the release CLI packs only the selected profiles from a private checkout",
   assert.match(linked.stderr, /regular hosted profile/);
 });
 
-test("round trips private profile data and checks exact visible IDs before readiness", () => {
+const revisions = { revision: "fixture", base_revision: "fixture" };
+
+test("round trips private profile data and checks the public projection before readiness", async () => {
   for (const [left, right] of [[managed, byok], [managed, undefined], [undefined, byok]]) {
     const secrets = catalogSecrets(left, right);
     const expected = [...(left?.offers ?? []), ...(right?.offers ?? [])];
     const offers = hostedOffers(secrets.TOKENCRAFT_MANAGED_CATALOG, secrets.TOKENCRAFT_BYOK_CATALOG);
     assert.deepEqual(offers, expected);
-    assert.ok(matchesHostedCatalog(secrets, { offers: offers.toReversed() }));
-    assert.ok(!matchesHostedCatalog(secrets, { offers: offers.slice(1) }));
-    assert.ok(!matchesHostedCatalog(secrets, { offers: [...offers, offers[0]] }));
-    assert.ok(!matchesHostedCatalog(secrets, { offers: [{ id: "wrong" }, ...offers.slice(1)] }));
+    const visible = offers.map(({ id, model, pricing, provider }) => ({ provider, id, model, fixture: false, pricing }));
+    assert.ok(await matchesHostedCatalog(secrets, { ...revisions, offers: visible.toReversed() }));
+    assert.ok(!await matchesHostedCatalog(secrets, { offers: visible }));
+    assert.ok(!await matchesHostedCatalog(secrets, { ...revisions, revision: "override", offers: visible }));
+    assert.ok(!await matchesHostedCatalog(secrets, { ...revisions, offers }));
+    assert.ok(!await matchesHostedCatalog(secrets, { ...revisions, offers: visible, internal: "private" }));
+    assert.ok(!await matchesHostedCatalog(secrets, { ...revisions, offers: visible.slice(1) }));
+    assert.ok(!await matchesHostedCatalog(secrets, { ...revisions, offers: [...visible, visible[0]] }));
+    for (const change of [{ id: "wrong" }, { model: "wrong" }, { local_binding: "private" },
+        { capabilities: [] }, { pricing: { ...visible[0].pricing, usd_nanos_per_image: 99 } }]) {
+      const changed = [{ ...visible[0], ...change }, ...visible.slice(1)];
+      assert.ok(!await matchesHostedCatalog(secrets, { ...revisions, offers: changed }));
+    }
   }
   assert.deepEqual(hostedOffers(), []);
-  assert.ok(matchesHostedCatalog({}, { offers: [] }));
+  assert.ok(await matchesHostedCatalog({}, { ...revisions, offers: [] }));
 });
 
 test("rejects malformed catalogs, wrong funding bindings and duplicate IDs", () => {
@@ -75,15 +86,17 @@ test("rejects malformed catalogs, wrong funding bindings and duplicate IDs", () 
     assert.throws(() => catalogSecrets(invalid, byok));
   }
   assert.throws(() => catalogSecrets(undefined, managed), /binding/);
+  assert.throws(() => catalogSecrets({ ...managed, offers: [{ ...managed.offers[0], supplier_cost: 1 }] }), /field/);
   assert.throws(() => catalogSecrets(managed, { ...byok, offers: [offer("image", "fal", "fal-artcraft")] }), /Duplicate/);
   assert.throws(() => catalogSecrets({ ...managed, offers: [offer("x".repeat(5001), "fal", "fal")] }), /binding limit/);
 });
 
-test("a damaged or swapped secret fails without echoing its contents", () => {
+test("a damaged or swapped secret fails without echoing its contents", async () => {
   const secrets = catalogSecrets(managed, byok);
   const value = JSON.parse(secrets.TOKENCRAFT_MANAGED_CATALOG);
-  for (const data of ["sensitive", "", JSON.stringify({ ...value, ids: ["other"] }), secrets.TOKENCRAFT_BYOK_CATALOG]) {
+  for (const data of ["sensitive", "", JSON.stringify({ ...value, ids: ["other"] }),
+      JSON.stringify({ ...value, publicSha256: "wrong" }), secrets.TOKENCRAFT_BYOK_CATALOG]) {
     assert.throws(() => hostedOffers(data), { message: "Invalid hosted catalog secret" });
   }
-  assert.equal(matchesHostedCatalog({ TOKENCRAFT_MANAGED_CATALOG: "sensitive" }, { offers: [] }), false);
+  assert.equal(await matchesHostedCatalog({ TOKENCRAFT_MANAGED_CATALOG: "sensitive" }, { ...revisions, offers: [] }), false);
 });

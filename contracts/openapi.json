@@ -6015,7 +6015,7 @@
           "catalog"
         ],
         "summary": "List this gateway's public offers",
-        "description": "Includes configured routing rates and their validity windows, when present. Offers restricted to an account are excluded. The ArtCraft reference catalog is distributed separately.",
+        "description": "Lists visible offer IDs, provider IDs, model aliases, capabilities, quote rates and applicable deadlines. Connection settings and supplier evidence stay private.",
         "operationId": "listPublicCatalogOffers",
         "responses": {
           "200": {
@@ -16162,7 +16162,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/GatewayQuote"
+                  "$ref": "#/components/schemas/PublicQuote"
                 }
               }
             }
@@ -25010,13 +25010,17 @@
           "workload": {}
         }
       },
-      "Catalog": {
+      "CatalogOffers": {
         "type": "object",
         "required": [
           "revision",
+          "base_revision",
           "offers"
         ],
         "properties": {
+          "base_revision": {
+            "type": "string"
+          },
           "cell_processing_regions": {
             "type": [
               "array",
@@ -25024,47 +25028,28 @@
             ],
             "items": {
               "type": "string"
-            },
-            "description": "Operator-reviewed processing regions for this gateway cell."
+            }
           },
           "offers": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Offer"
+              "$ref": "#/components/schemas/PublicOffer"
+            }
+          },
+          "rate_valid_until": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "propertyNames": {
+              "type": "string"
             }
           },
           "revision": {
             "type": "string"
           }
         }
-      },
-      "CatalogOffers": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Catalog"
-          },
-          {
-            "type": "object",
-            "required": [
-              "base_revision"
-            ],
-            "properties": {
-              "base_revision": {
-                "type": "string"
-              },
-              "rate_valid_until": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string",
-                  "format": "date-time"
-                },
-                "propertyNames": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        ]
       },
       "CatalogRateStatus": {
         "type": "string",
@@ -36513,145 +36498,6 @@
           }
         }
       },
-      "Offer": {
-        "type": "object",
-        "required": [
-          "id",
-          "provider",
-          "model",
-          "adapter",
-          "pricing"
-        ],
-        "properties": {
-          "adapter": {
-            "$ref": "#/components/schemas/Adapter"
-          },
-          "artcraft_reference": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ArtCraftReference"
-              }
-            ]
-          },
-          "capabilities": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/OperationCapability"
-            }
-          },
-          "chat_limits": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ChatLimits",
-                "description": "Operator-declared token limits for a text offer."
-              }
-            ]
-          },
-          "coding_priority": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32",
-            "description": "Operator-reviewed Auto Code priority. Lower values are preferred.",
-            "maximum": 100,
-            "minimum": 1
-          },
-          "data_handling": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DataHandling"
-              }
-            ]
-          },
-          "id": {
-            "type": "string"
-          },
-          "image_edit": {
-            "type": "boolean",
-            "description": "This offer requires a private source image and serves the image edit endpoint."
-          },
-          "local_binding": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "mock_latency_ms": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
-          },
-          "model": {
-            "type": "string"
-          },
-          "pricing": {
-            "$ref": "#/components/schemas/Pricing"
-          },
-          "prompt_cache_rates": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/PromptCacheRates",
-                "description": "Reviewed cache tariffs measured against this offer's uncached input rate."
-              }
-            ]
-          },
-          "provider": {
-            "$ref": "#/components/schemas/Provider"
-          },
-          "quantization": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ChatQuantization",
-                "description": "Operator-declared precision for the exact compatible chat binding and upstream model."
-              }
-            ]
-          },
-          "reasoning": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/OfferReasoning",
-                "description": "Explicitly supported upstream compatible chat reasoning settings."
-              }
-            ]
-          },
-          "service_tier": {
-            "$ref": "#/components/schemas/ServiceTier",
-            "description": "Operator-declared service tier of this priced chat binding."
-          },
-          "upstream_model": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "zero_rated": {
-            "type": "boolean",
-            "description": "Opt this operator-managed offer into the zero-rated chat router."
-          }
-        },
-        "additionalProperties": false
-      },
       "OfferHold": {
         "type": "object",
         "required": [
@@ -39487,6 +39333,304 @@
             "items": {
               "$ref": "#/components/schemas/VideoCapability"
             }
+          }
+        }
+      },
+      "PublicOffer": {
+        "type": "object",
+        "description": "A customer-facing offer. Unit prices are configured quotes for this gateway.",
+        "required": [
+          "id",
+          "provider",
+          "model",
+          "fixture",
+          "pricing"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OperationCapability"
+            }
+          },
+          "chat_limits": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChatLimits"
+              }
+            ]
+          },
+          "data_handling": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DataHandling"
+              }
+            ]
+          },
+          "fixture": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "image_edit": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string"
+          },
+          "pricing": {
+            "$ref": "#/components/schemas/Pricing"
+          },
+          "prompt_cache_rates": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PromptCacheRates"
+              }
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/Provider"
+          },
+          "quantization": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChatQuantization"
+              }
+            ]
+          },
+          "reasoning": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OfferReasoning"
+              }
+            ]
+          },
+          "service_tier": {
+            "$ref": "#/components/schemas/ServiceTier"
+          }
+        }
+      },
+      "PublicQuote": {
+        "type": "object",
+        "description": "Public estimates retain the original ID. Submission still checks the full internal quote.",
+        "required": [
+          "id",
+          "catalog_revision",
+          "currency",
+          "input",
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicQuoteCandidate"
+            }
+          },
+          "catalog_revision": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "image_edit": {
+            "type": "boolean"
+          },
+          "input": {
+            "$ref": "#/components/schemas/GatewayQuoteInput"
+          },
+          "model_rating": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ModelCommunityRating"
+              }
+            ]
+          },
+          "other_supported_offers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicQuoteCandidate"
+            }
+          },
+          "resolved_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "routing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Resolution"
+              }
+            ]
+          },
+          "selected_offer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PublicQuoteCandidate": {
+        "type": "object",
+        "required": [
+          "offer_id",
+          "provider",
+          "reason"
+        ],
+        "properties": {
+          "applied_aspect_ratio": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "applied_output": {
+            "$ref": "#/components/schemas/OutputOptions"
+          },
+          "capability": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OperationCapability"
+              }
+            ]
+          },
+          "catalog_rate_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CatalogRateStatus"
+              }
+            ]
+          },
+          "chat_limits": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChatLimits"
+              }
+            ]
+          },
+          "data_handling": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DataHandling"
+              }
+            ]
+          },
+          "estimated_usd_nanos": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "model_retire_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "offer_id": {
+            "type": "string"
+          },
+          "output_size": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ImageSize"
+              }
+            ]
+          },
+          "preference_rank": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "prompt_cache_rates": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PromptCacheRates"
+              }
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/Provider"
+          },
+          "quantization": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChatQuantization"
+              }
+            ]
+          },
+          "rate_valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/QuoteCandidateReason"
+          },
+          "self_hosted": {
+            "type": "boolean"
+          },
+          "service_tier": {
+            "$ref": "#/components/schemas/ServiceTier"
           }
         }
       },

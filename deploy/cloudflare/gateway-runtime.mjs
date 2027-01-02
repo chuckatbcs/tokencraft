@@ -1,3 +1,5 @@
+import { canonicalOffers } from "../container/catalog-view.mjs";
+
 export const gatewayPort = 4000;
 export const journalHost = "tokencraft-provider-state.invalid";
 export const walletHost = "tokencraft-wallet.invalid";
@@ -193,20 +195,31 @@ export function gatewayRuntime(env) {
 }
 
 // Check the selected secrets against the gateway before this instance serves traffic.
-export function matchesHostedCatalog(processEnv, catalog) {
-  const ids = [];
+export async function matchesHostedCatalog(processEnv, catalog) {
+  if (!Array.isArray(catalog?.offers) || typeof catalog.revision !== "string" || !catalog.revision ||
+      catalog.revision !== catalog.base_revision ||
+      Object.keys(catalog).some((key) => !["offers", "revision", "base_revision"].includes(key))) return false;
+  const remaining = new Map(catalog.offers.map((offer) => [offer?.id, offer]));
+  if (remaining.size !== catalog.offers.length) return false;
   for (const value of [processEnv.TOKENCRAFT_MANAGED_CATALOG, processEnv.TOKENCRAFT_BYOK_CATALOG]) {
     if (value === undefined) continue;
     try {
-      const expected = JSON.parse(value).ids;
-      if (!Array.isArray(expected) || !expected.length) return false;
-      ids.push(...expected);
+      const { ids, publicSha256 } = JSON.parse(value);
+      if (!Array.isArray(ids) || !ids.length) return false;
+      const rows = [];
+      for (const id of ids) {
+        if (!remaining.has(id)) return false;
+        rows.push(remaining.get(id));
+        remaining.delete(id);
+      }
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalOffers(rows)));
+      const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      if (hex !== publicSha256) return false;
     } catch {
       return false;
     }
   }
-  return Array.isArray(catalog?.offers) && ids.length === catalog.offers.length &&
-    JSON.stringify(ids.sort()) === JSON.stringify(catalog.offers.map((offer) => offer.id).sort());
+  return remaining.size === 0;
 }
 
 const names = new WeakMap();

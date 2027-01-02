@@ -152,6 +152,21 @@ def verify(gateway, directory, settings, session, account, project):
         assert "model_metadata" not in by_public_id[UNKNOWN]
         raw, _ = call(port, "/v1/catalog/offers", 200)
         assert "model_metadata" not in raw and PRIVATE_AUTHOR not in json.dumps(raw)
+        assert {row["id"] for row in raw["offers"]} == {"compact", "extended", "largest", "unmeasured"}
+        assert all(row["fixture"] is False for row in raw["offers"])
+        assert set(raw["rate_valid_until"]) == {"extended", "unmeasured"}
+        public_input = {"model": MODEL, "workload": {"kind": "text", "max_input_tokens": 64, "max_output_tokens": 8}}
+        quote, _ = call(port, "/v1/quotes", 200, method="POST", body=public_input)
+        assert quote["selected_offer_id"] and quote["other_supported_offers"]
+        extended = next(row for row in quote["candidates"] if row["offer_id"] == "extended")
+        assert extended["rate_valid_until"] == raw["rate_valid_until"]["extended"]
+        model_quote, _ = call(port, "/v1/catalog/quotes", 200, method="POST", body=public_input)
+        assert quote["id"] == model_quote["id"]
+        for response in (public, raw, quote, model_quote):
+            serialized = json.dumps(response)
+            for field in ("local_binding", "upstream_model", "adapter", "artcraft_reference",
+                          "rate_evidence", "source_url", "rates.example.test", PRIVATE_BINDING):
+                assert field not in serialized, field
         family_public, _ = call(port, "/v1/catalog/models?" + urlencode({"arch": FAMILY, "model_authors": OTHER_AUTHOR}), 200)
         assert [row["id"] for row in family_public["models"]] == [KNOWN]
         invisible, _ = call(port, "/v1/catalog/models?" + urlencode({"model_authors": PRIVATE_AUTHOR}), 200)

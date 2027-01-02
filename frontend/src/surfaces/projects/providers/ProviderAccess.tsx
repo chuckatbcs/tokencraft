@@ -3,14 +3,15 @@ import { Link } from "react-router-dom";
 import { Checkbox, Badge, Button, Select } from "@/components/ui";
 import { errorMessage, gatewayRequest, isGatewayEndpointUnavailable, withProject, type ProjectScope } from "@/lib/gateway";
 import { useOrg } from "@/lib/org";
-import { providerLabel } from "@/surfaces/comparison/api";
+import { providerLabel, type Offer as PublicOffer } from "@/surfaces/comparison/api";
 import { ConnectorProviderKeys, ProjectProviderKeys } from "../ProjectProviderKeys";
 import { ProjectDisclosure } from "../ProjectDisclosure";
 import type { Project } from "../api";
 import { kindLabel, providerOnboarding, type Inventory, type Offer, type ProviderScope } from "./provider-onboarding";
 
-export function providerTitle(offer: Pick<Offer, "provider" | "adapter">) {
-  return offer.adapter === "mock" ? "Synthetic fixture" : providerLabel(offer.provider);
+export function providerTitle(offer: Pick<Offer, "provider" | "adapter"> | Pick<PublicOffer, "provider" | "fixture">) {
+  const fixture = "adapter" in offer ? offer.adapter === "mock" : offer.fixture;
+  return fixture ? "Synthetic fixture" : providerLabel(offer.provider);
 }
 
 export function groupConnections(offers: Offer[]) {
