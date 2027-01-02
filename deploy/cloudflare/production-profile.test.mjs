@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activeGateway, activeVersion, cellIdentity, productionProfile, stripeProfile } from "./production-profile.mjs";
+import { activeGateway, activeVersion, cellIdentity, checkCatalog, productionProfile, stripeProfile } from "./production-profile.mjs";
 
 const legacyImage = { id: "fixture_image", provider: "fal", local_binding: "fal", adapter: "connector_queue" };
 const legacyChat = { id: "fixture_chat", provider: "fal", local_binding: "fal-chat", adapter: "openai_compatible_chat" };
@@ -13,6 +13,29 @@ const account = "a".repeat(32);
 const revision = "b".repeat(40);
 const image = `registry.cloudflare.com/${account}/tokencraft-gateway@sha256:${"c".repeat(64)}`;
 const gateway = [plain("SOURCE_REVISION", revision), plain("TOKENCRAFT_GATEWAY_IMAGE", image)];
+
+test("release verification uses deployed flags and encrypted bindings for all four catalog modes", () => {
+  const managed = plain("TOKENCRAFT_PROVIDER_CATALOG", "true");
+  const secrets = ["TOKENCRAFT_MANAGED_CATALOG", "TOKENCRAFT_BYOK_CATALOG"].map((name) => ({ name, type: "secret_text" }));
+  for (const mode of ["none", "fal", "artcraft", "both"]) {
+    const profile = productionProfile(mode);
+    const env = {
+      TOKENCRAFT_GATEWAY_SOURCE_REVISION: revision,
+      TOKENCRAFT_PROVIDER_PILOT: String(profile.fal),
+      TOKENCRAFT_ARTCRAFT_INFERENCE: String(profile.artcraft),
+    };
+    const flags = [...(profile.fal ? [managed] : []), ...(profile.artcraft ? [artcraft] : [])];
+    const active = worker([...gateway, ...flags, ...secrets]);
+    checkCatalog(active, env);
+    assert.throws(() => checkCatalog(active, { ...env, TOKENCRAFT_GATEWAY_SOURCE_REVISION: "old" }), /gateway/);
+    assert.throws(() => checkCatalog(active, { ...env, TOKENCRAFT_PROVIDER_PILOT: String(!profile.fal) }), /setting/);
+    assert.throws(() => checkCatalog(worker([...gateway, fal]), env), /setting/);
+    if (flags.length) {
+      assert.throws(() => checkCatalog(worker([...gateway, ...flags]), env), /encrypted/);
+      assert.throws(() => checkCatalog(worker([...gateway, ...flags, ...secrets.map(({ name }) => plain(name, "private"))]), env), /encrypted/);
+    }
+  }
+});
 
 test("release planning recovers the active image and feature setting from Worker metadata", () => {
   assert.deepEqual(activeGateway(worker(gateway), account), { revision, image, disabled: false });

@@ -49,6 +49,26 @@ export function cellIdentity(version) {
   return { id, epoch };
 }
 
+export function checkCatalog(version, env) {
+  if (plainBinding(version, "SOURCE_REVISION") !== env.TOKENCRAFT_GATEWAY_SOURCE_REVISION) {
+    throw new Error("The active Worker does not point to the expected gateway");
+  }
+  for (const [enabled, flag, secret] of [
+    [env.TOKENCRAFT_PROVIDER_PILOT, "TOKENCRAFT_PROVIDER_CATALOG", "TOKENCRAFT_MANAGED_CATALOG"],
+    [env.TOKENCRAFT_ARTCRAFT_INFERENCE, "TOKENCRAFT_ARTCRAFT_INFERENCE", "TOKENCRAFT_BYOK_CATALOG"],
+  ]) {
+    if (!["true", "false"].includes(enabled) || plainBinding(version, flag) !== (enabled === "true" ? "true" : undefined)) {
+      throw new Error("The active Worker has an unexpected catalog setting");
+    }
+    if (enabled === "true") {
+      const bindings = version.resources.bindings.filter((binding) => binding.name === secret);
+      if (bindings.length !== 1 || bindings[0].type !== "secret_text") {
+        throw new Error("The active Worker needs the selected encrypted catalog");
+      }
+    }
+  }
+}
+
 export function productionProfile(mode, version) {
   if (mode === "none") return { fal: false, artcraft: false };
   if (mode === "fal") return { fal: true, artcraft: false };
@@ -110,6 +130,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       console.log(activeVersion(JSON.parse(readFileSync(0, "utf8"))));
     } else if (mode === "active-gateway") {
       console.log(JSON.stringify(activeGateway(JSON.parse(readFileSync(0, "utf8")), process.env.CLOUDFLARE_ACCOUNT_ID)));
+    } else if (mode === "check-catalog") {
+      checkCatalog(JSON.parse(readFileSync(0, "utf8")), process.env);
     } else if (mode === "cell-identity") {
       const cell = cellIdentity(JSON.parse(readFileSync(0, "utf8")));
       if (cell) console.log(`TOKENCRAFT_CELL_ID=${cell.id}\nTOKENCRAFT_CELL_EPOCH=${cell.epoch}`);

@@ -42,11 +42,47 @@ function checkCombined(offers) {
   return offers;
 }
 
-// Pin the entire public view of the reviewed hosted profiles. New fields need explicit review.
+// Match Catalog::load and OperationCapability serialization on the reviewed input only.
+// The Worker still hashes the entire response without dropping unexpected fields.
+function reducedRatio(value) {
+  if (!/^\d{1,3}:\d{1,3}$/.test(value)) throw new Error("Invalid hosted aspect ratio");
+  const [width, height] = value.split(":").map(Number);
+  if (!width || !height || width > 100 || height > 100) throw new Error("Invalid hosted aspect ratio");
+  let a = width, b = height;
+  while (b) [a, b] = [b, a % b];
+  return `${width / a}:${height / a}`;
+}
+
+function publicPricing(pricing) {
+  const result = { ...pricing };
+  if (pricing.aspect_ratios) result.aspect_ratios = [...new Set(pricing.aspect_ratios.map(reducedRatio))].sort();
+  if (pricing.durations_seconds) result.durations_seconds = [...new Set(pricing.durations_seconds)].sort((a, b) => a - b);
+  return result;
+}
+
+function publicCapability(capability) {
+  const result = structuredClone(capability);
+  if (!Object.keys(result.inputs ?? {}).length) delete result.inputs;
+  for (const input of Object.values(result.inputs ?? {})) {
+    input.media_types = [...new Set(input.media_types)].sort();
+    if (!input.dimensions?.length) delete input.dimensions;
+  }
+  if (!result.features?.length) delete result.features;
+  else result.features = [...new Set(result.features)];
+  result.output ??= {};
+  for (const [key, value] of Object.entries(result.output)) {
+    if (value === null || value === false || (Array.isArray(value) && !value.length)) delete result.output[key];
+  }
+  for (const key of ["speech_voices", "transcription_language_hints", "max_output_count"]) {
+    if (result[key] === null) delete result[key];
+  }
+  return result;
+}
+
 function publicDigest(offers) {
   const rows = offers.map(({ id, model, provider, pricing, capabilities }) => ({
-    id, model, provider, pricing, fixture: false,
-    ...(capabilities?.length && { capabilities }),
+    id, model, provider, pricing: publicPricing(pricing), fixture: false,
+    ...(capabilities?.length && { capabilities: capabilities.map(publicCapability) }),
   }));
   return createHash("sha256").update(canonicalOffers(rows)).digest("hex");
 }

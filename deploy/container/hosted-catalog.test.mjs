@@ -80,6 +80,37 @@ test("round trips private profile data and checks the public projection before r
   assert.ok(await matchesHostedCatalog({}, { ...revisions, offers: [] }));
 });
 
+test("readiness expects normalized pricing and omitted capability defaults without rewriting the profile", async () => {
+  const image = offer("image", "fal", "fal");
+  image.pricing.aspect_ratios = ["4:3", "1:1", "8:6"];
+  image.capabilities = [{
+    kind: "text_to_image", inputs: {}, features: [], output: { formats: ["png"], dimensions: [], seed: false },
+  }];
+  const video = offer("video", "fal", "fal");
+  video.pricing = { kind: "video", usd_nanos_per_second: 100, durations_seconds: [10, 5, 10],
+    aspect_ratios: ["16:9"], resolution: "720p" };
+  const chat = structuredClone(managed.offers[1]);
+  chat.capabilities = [{ kind: "chat", features: ["text_output", "tool_calls"], output: { formats: ["json"] } }];
+  const original = structuredClone([image, video, chat]);
+  const packed = catalogSecrets({ version: 1, offers: [image, video, chat] });
+  assert.deepEqual(hostedOffers(packed.TOKENCRAFT_MANAGED_CATALOG), original);
+  const offers = [
+    { id: "image", model: "fixture", provider: "fal", fixture: false,
+      pricing: { ...image.pricing, aspect_ratios: ["1:1", "4:3"] },
+      capabilities: [{ kind: "text_to_image", output: { formats: ["png"] } }] },
+    { id: "video", model: "fixture", provider: "fal", fixture: false,
+      pricing: { ...video.pricing, durations_seconds: [5, 10] } },
+    { id: "chat", model: "fixture", provider: "fal", fixture: false, pricing: chat.pricing,
+      capabilities: [{ kind: "chat", features: ["tool_calls", "text_output"], output: { formats: ["json"] } }] },
+  ];
+  assert.ok(await matchesHostedCatalog(packed, { ...revisions, offers }));
+  offers[0].capabilities[0].inputs = {};
+  assert.ok(!await matchesHostedCatalog(packed, { ...revisions, offers }));
+  delete offers[0].capabilities[0].inputs;
+  offers[2].capabilities[0].features.pop();
+  assert.ok(!await matchesHostedCatalog(packed, { ...revisions, offers }));
+});
+
 test("rejects malformed catalogs, wrong funding bindings and duplicate IDs", () => {
   for (const invalid of [null, false, { version: 1, offers: [] }, { ...managed, version: 2 },
     { ...managed, connection_access: {} }, byok, { ...managed, offers: [...managed.offers, managed.offers[1]] }]) {
