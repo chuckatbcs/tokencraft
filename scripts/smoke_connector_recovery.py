@@ -155,13 +155,14 @@ def wait_for_status(port, receipt, auth, status, timeout, *, phase="operation"):
     polls = 0
     slowest = 0
     observed = Counter()
+    known = ("queued", "pending", "running", "processing", "awaiting_reconciliation",
+             "failed", "canceled", "succeeded")
     while (before := monotonic()) < deadline:
         state, _ = call(port, receipt["status_url"], 200, headers=auth)
         now = monotonic()
         slowest = max(slowest, now - before)
         polls += 1
         current = state["status"]
-        known = ("queued", "pending", "running", "processing", "failed", "canceled", "succeeded")
         observed[current if current in known else "other"] += 1
         if now > deadline:
             break

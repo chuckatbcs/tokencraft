@@ -16,12 +16,14 @@ class DeadlineTests(unittest.TestCase):
         self.assertIs(self.wait(state, 19.99), state)
 
     def test_late_success_fails_and_does_not_leak_payload(self):
-        for status in ("succeeded", "private-state", "running"):
+        for status in ("succeeded", "private-state", "running", "awaiting_reconciliation"):
             with self.subTest(status=status), self.assertRaises(AssertionError) as raised:
                 self.wait({"status": status, "body": "private-body"}, 20.01)
             message = str(raised.exception)
             self.assertIn("asset animation", message)
             self.assertIn("polls=1 longest_read=20.010s", message)
+            bucket = "other" if status == "private-state" else status
+            self.assertIn(f"counts={{'{bucket}': 1}}", message)
             self.assertNotIn("private", message)
 
     def test_terminal_failure_stops_polling(self):
