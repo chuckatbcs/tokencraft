@@ -200,6 +200,7 @@ jobs:
             [[ "$disabled" == true || "$disabled" == false ]]
           fi
           version_file=$(mktemp)
+          trap 'rm -f "$version_file"' EXIT
           version=$(npx --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
             node deploy/cloudflare/production-profile.mjs active-version)
           npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$version" --name tokencraft-console --json > "$version_file"
@@ -318,11 +319,10 @@ jobs:
             flags+=(--keep-vars)
           fi
           # Wrangler's dashboard diff can contain plaintext variable values.
-          trap 'rm -f "$version_file"' EXIT
+          trap 'echo "::error::Stop rollout. Check active version and compatibility before manual recovery. Prior $version, candidate ${candidate:-unknown}. See docs/deployment.md"' ERR
           WRANGLER_LOG=error WRANGLER_OUTPUT_FILE_PATH="$RUNNER_TEMP/production-deploy.jsonl" \
             npx --offline --yes "wrangler@$WRANGLER_VERSION" deploy \
             --config "$RUNNER_TEMP/wrangler.json" --message "TokenCraft $RELEASE_REVISION" "${flags[@]}"
-          trap 'echo "::error::Stop rollout. Check active version and compatibility before manual recovery. Prior $version, candidate ${candidate:-unknown}. See docs/deployment.md"' ERR
           candidate=$(jq -ser '[.[] | select(.type == "deploy" and .worker_name == "tokencraft-console")] |
             select(length == 1) | .[0].version_id | select(test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"))' "$RUNNER_TEMP/production-deploy.jsonl")
           export EXPECTED_IMAGE
@@ -332,6 +332,9 @@ jobs:
             npx --offline --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
               node deploy/cloudflare/production-profile.mjs active-version
           }
+          # Let the new deployment propagate before sampling both public endpoints.
+          sleep 5
+          test "$(active_version)" = "$candidate"
           node deploy/cloudflare/production-release.mjs verify
           test "$(active_version)" = "$candidate"
           npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$candidate" --name tokencraft-console --json |

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { releasePlan, verifyRelease } from "./production-release.mjs";
@@ -60,4 +61,15 @@ test("two failed cold starts stop for manual recovery even if retries remain", a
   }), /budget exhausted/);
   assert.equal(time, 105_000);
   assert.equal(calls, 2);
+});
+
+test("the production job cleans up private metadata in the step that creates it", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/cloudflare-production.yml", import.meta.url), "utf8");
+  const steps = workflow.split(/^      - name:/m);
+  const planning = steps.filter(step => step.includes("$version_file"));
+  assert.equal(planning.length, 1);
+  assert.match(planning[0], /version_file=\$\(mktemp\)\s+trap '[^']*\$version_file[^']*' EXIT/);
+  const publish = steps.find(step => step.includes("production-release.mjs verify"));
+  assert.ok(publish.includes("Stop rollout") && publish.indexOf("Stop rollout") < publish.indexOf("WRANGLER_OUTPUT_FILE_PATH"));
+  assert.doesNotMatch(publish, /wrangler[^\n]* rollback /);
 });
