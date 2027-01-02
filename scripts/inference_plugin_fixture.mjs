@@ -32,44 +32,54 @@ function pauseFirstRead(name, response, status, useDate = false) {
   send(response, status, { details: 'synthetic supplier overload' });
   return true;
 }
+const kinoviModel = 'seedance-20';
+const chatModel = 'fixture/chat';
 const falModels = new Map([
   ['/fal-ai/flux/dev', {
+    scenario: 'generate',
     statusPath: '/fal-ai/flux', artifact: '/image',
     input: { image_size: { width: 1024, height: 1024 }, num_images: 1, output_format: 'png' },
     result: (url) => ({ images: [{ url }] }),
   }],
   ['/fal-ai/flux-general/image-to-image', {
+    scenario: 'edit',
     statusPath: '/fal-ai/flux-general', artifact: '/image', attachments: { image_url: 'edit-source.png' },
     input: { image_size: { width: 1024, height: 1024 }, num_images: 1, output_format: 'png' },
     result: (url) => ({ images: [{ url }] }),
   }],
   ['/fal-ai/flux-pro/v1/fill', {
+    scenario: 'mask',
     statusPath: '/fal-ai/flux-pro', artifact: '/image', safetyChecker: false,
     attachments: { image_url: 'fixture.png', mask_url: 'mask.png' },
     input: { num_images: 1, output_format: 'png', safety_tolerance: '2' },
     result: (url) => ({ images: [{ url }] }),
   }],
   ['/fal-ai/pixverse/v6/text-to-video', {
+    scenario: 'video',
     statusPath: '/fal-ai/pixverse', artifact: '/video',
     input: { aspect_ratio: '16:9', resolution: '720p', duration: 5 },
     result: (url) => ({ video: { url } }),
   }],
   ['/fal-ai/pixverse/v6/image-to-video', {
+    scenario: 'frame',
     statusPath: '/fal-ai/pixverse', artifact: '/video', attachments: { image_url: 'fixture.png' },
     input: { resolution: '720p', duration: 5, style: 'anime' },
     result: (url) => ({ video: { url } }),
   }],
   ['/fal-ai/pixverse/v6/transition', {
+    scenario: 'transition',
     statusPath: '/fal-ai/pixverse', artifact: '/video',
     attachments: { first_image_url: 'fixture.png', end_image_url: 'mask.png' },
     input: { resolution: '720p', duration: 5, aspect_ratio: '16:9', style: 'comic' },
     result: (url) => ({ video: { url } }),
   }],
   ['/fal-ai/stable-audio-25/text-to-audio', {
+    scenario: 'audio',
     statusPath: '/fal-ai/stable-audio-25', artifact: '/audio', input: { seconds_total: 5 },
     result: (url) => ({ audio: { url } }),
   }],
   ['/fal-ai/meshy/v6/text-to-3d', {
+    scenario: 'mesh',
     statusPath: '/fal-ai/meshy', artifact: '/mesh',
     input: { mode: 'preview', should_remesh: true, target_polycount: 10_000 },
     result: (url) => ({ model_glb: { url } }),
@@ -143,7 +153,7 @@ const supplier = createServer(async (request, response) => {
     if (path.pathname === '/api/v1/jobs/createTask' && request.method === 'POST') {
       assert.equal(request.headers.authorization, 'Bearer synthetic-kinovi');
       const job = await readJson(request);
-      assert.equal(job.model, 'seedance-20');
+      assert.equal(job.model, kinoviModel);
       assert.equal(job.inputs.duration, '5');
       assert.equal(job.inputs.aspectRatio, '16:9');
       assert.equal(job.inputs.outputResolution, '720p');
@@ -168,14 +178,14 @@ const supplier = createServer(async (request, response) => {
       assert.equal(request.headers.authorization, 'Bearer synthetic-kinovi');
       if (path.searchParams.get('taskId') === 'kinovi-1' && pauseFirstRead('kinovi_status', response, 429)) return;
       return send(response, 200, {
-        taskId: path.searchParams.get('taskId'), model: 'seedance-20', status: 'success',
+        taskId: path.searchParams.get('taskId'), model: kinoviModel, status: 'success',
         output: [{ url: supplierOrigin + '/video' }], creditsUsed: 2.17,
       });
     }
     if (path.pathname === '/api/v1/chat/completions' && request.method === 'POST') {
       assert.equal(request.headers.authorization, 'Bearer synthetic-openrouter');
       const job = await readJson(request, 2 * 1024 * 1024);
-      assert.equal(job.model, 'openai/gpt-4.1-mini');
+      assert.equal(job.model, chatModel);
       const prompt = job.messages[0].content;
       if (Array.isArray(prompt)) {
         assert.deepEqual(prompt.map(({ type }) => type), ['text', 'image_url', 'input_audio', 'video_url', 'file']);
@@ -250,10 +260,15 @@ const kinoviOrigin = await listen(await kinoviServer({
 }));
 const openrouterOrigin = await listen(openRouterProxy({
   endpoint: supplierOrigin + '/api/v1/chat/completions', upstreamKey: 'synthetic-openrouter',
-  gatewayKey: process.env.TOKENCRAFT_LOCAL_CHAT_KEY_OPENROUTER, models: new Set(['openai/gpt-4.1-mini']),
+  gatewayKey: process.env.TOKENCRAFT_LOCAL_CHAT_KEY_OPENROUTER, models: new Set([chatModel]),
 }));
 await writeFile('addresses.tmp', JSON.stringify({
   supplier: supplierOrigin, fal: falOrigin, falAlternate: alternateFalOrigin,
   kinovi: kinoviOrigin, openrouter: openrouterOrigin,
+  // Send the model keys accepted by this loopback server to the test driver.
+  models: {
+    ...Object.fromEntries([...falModels].map(([path, spec]) => [spec.scenario, path.slice(1)])),
+    kinovi: kinoviModel, chat: chatModel,
+  },
 }));
 await rename('addresses.tmp', 'addresses.json');

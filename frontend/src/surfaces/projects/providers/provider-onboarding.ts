@@ -1,5 +1,4 @@
 import { gatewayRequest, withProject, type Provider } from "@/lib/gateway";
-import type { Offer as CatalogOffer } from "@/surfaces/comparison/api";
 
 export type ProviderScope = { account_id: string; project_id?: string };
 
@@ -19,7 +18,7 @@ export type Offer = {
   id: string;
   model: string;
   provider: Provider;
-  adapter: CatalogOffer["adapter"];
+  adapter: "mock" | "openrouter_chat" | "fal_queue" | "kinovi_queue" | "openai_compatible_chat" | "connector_queue";
   binding: string | null;
   pricing: Pricing;
   reviewed_pricing: Pricing;

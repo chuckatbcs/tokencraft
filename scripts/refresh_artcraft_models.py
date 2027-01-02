@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refresh the public ArtCraft inventory and published price observations."""
+"""Refresh the private ArtCraft inventory and published price observations."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -8,11 +8,10 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import re
-import sys
+from tempfile import TemporaryDirectory
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-ROOT = Path(__file__).resolve().parents[1]
 API = "https://api.storyteller.ai/v1/omni_gen"
 KINDS = ("image", "video", "audio", "mesh", "splat")
 PROMPT = "A blue sphere on a plain background"
@@ -204,19 +203,25 @@ def snapshot(suppliers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--suppliers", type=Path, required=True, help="Private supplier mapping file")
+    parser.add_argument("--output", type=Path, required=True, help="Private inventory destination")
     args = parser.parse_args()
-    suppliers = json.loads((ROOT / "catalog/artcraft-suppliers.json").read_text())
+    source = args.suppliers.resolve()
+    if source == args.output.resolve():
+        parser.error("Use a separate inventory destination")
+    if (source.parts[-2:] == ("catalog", "artcraft-suppliers.json")
+            and args.output.parent.resolve().is_relative_to(source.parent)):
+        parser.error("Keep generated inventory outside the hosted catalog directory")
     try:
+        suppliers = json.loads(args.suppliers.read_text(encoding="utf-8"))
         output = json.dumps(snapshot(suppliers), indent=2, ensure_ascii=False) + "\n"
-    except (URLError, TimeoutError, ValueError) as error:
-        parser.exit(1, f"ArtCraft catalog refresh failed: {error}\n")
-    if args.output:
-        temporary = args.output.with_suffix(".next")
-        temporary.write_text(output, encoding="utf-8")
-        temporary.replace(args.output)
-    else:
-        sys.stdout.write(output)
+        with TemporaryDirectory(dir=args.output.parent) as directory:
+            temporary = Path(directory) / "inventory.json"
+            temporary.write_text(output, encoding="utf-8")
+            temporary.chmod(0o600)
+            temporary.replace(args.output)
+    except (OSError, URLError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f"ArtCraft catalog refresh failed ({type(error).__name__}). Check the private map and public listings.\n")
 
 
 if __name__ == "__main__":

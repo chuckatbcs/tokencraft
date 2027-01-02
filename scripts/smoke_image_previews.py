@@ -10,6 +10,7 @@ from secrets import token_hex
 from tempfile import TemporaryDirectory
 from threading import Event
 
+from inference_fixture import image_offer
 from postgres_tools import postgres_bin
 from smoke_cell_faults import eventually, serve
 from smoke_connector_recovery import fixture_png, wait_for_status
@@ -73,9 +74,8 @@ class Vendor(BaseHTTPRequestHandler):
 
 def configure(directory, settings, plugin_port, token):
     catalog = json.loads(Path(settings["TOKENCRAFT_CORE_CATALOG"]).read_bytes())
-    offer, = json.loads((PLUGIN / "catalog.example.json").read_text())["offers"]
-    offer["upstream_model"] = MODEL
-    offer["pricing"]["usd_nanos_per_image"] = 101
+    offer = image_offer("fixture_preview", "openai", "openai-images", MODEL, 101, ["1:1", "3:2", "2:3"],
+                        {"formats": ["png"]}, features=["image_previews"])
     catalog["offers"].append(offer)
     (directory / "image-catalog.json").write_text(json.dumps(catalog))
     bindings = json.loads((PLUGIN / "bindings.example.json").read_text())

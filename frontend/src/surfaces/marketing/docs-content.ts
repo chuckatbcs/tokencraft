@@ -490,7 +490,7 @@ const fixtureReference: Topic[] = [
   {
     id: "quote-reference", title: "Catalog, quotes, and policy", paragraphs: [], endpoints: [
       ["GET", "/v1/catalog/models", "List configured model IDs and supported workloads."],
-      ["GET", "/v1/catalog/offers", "List fixture offers and the catalog revision."],
+      ["GET", "/v1/catalog/offers", "List public offers, capabilities, quote prices and the catalog revision."],
       ["POST", "/v1/quotes", "Estimate public costs and eligibility without private policy."],
       ["POST", "/v1/quotes/scoped", "Quote with inherited project defaults and effective limits."],
       ["GET", "/v1/routing-policy", "Read the current organization or project policy revision as an administrator."],

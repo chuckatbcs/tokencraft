@@ -9,6 +9,7 @@ from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
 
+from inference_fixture import inference_offer
 from smoke_cell_faults import serve
 from smoke_connector_recovery import wait_for_status
 from smoke_workflow_contract import HOST, ROOT, assert_private_response, call, loopback_port, ready, rehearse, service
@@ -17,10 +18,15 @@ from smoke_workflow_contract import HOST, ROOT, assert_private_response, call, l
 PLUGIN = ROOT / "plugins/providers/inference/exa-search"
 KEY = "synthetic-exa-search-key"
 MODEL = "reviewed-web-search"
-OFFER = "exa-reviewed-search"
+OFFER = "fixture-search"
+ALIAS = "synthetic-search"
 UNCERTAIN = "Synthetic query with interrupted acknowledgement."
 QUERY = "What is useful evidence for this synthetic search?"
 RATE = 17_000
+
+
+def search_fixture():
+    return inference_offer(OFFER, "exa", "exa-search", ALIAS, "web_search", "search_requests", RATE, model=MODEL)
 
 
 class Exa(BaseHTTPRequestHandler):
@@ -63,8 +69,7 @@ def verify(gateway, directory, settings, session, account, project):
     state = directory / "exa-search-state"
     query = f"?account_id={account}"
     catalog = json.loads(Path(settings["TOKENCRAFT_CORE_CATALOG"]).read_bytes())
-    offer, = json.loads((PLUGIN / "catalog.example.json").read_text())["offers"]
-    offer["pricing"]["usd_nanos_per_unit"] = RATE
+    offer = search_fixture()
     today = datetime.now(timezone.utc).date()
     offer["data_handling"] = {"processing_regions": ["us-east"], "assurance": {
         "reviewed_on": (today - timedelta(days=1)).isoformat(), "expires_on": (today + timedelta(days=30)).isoformat(),
@@ -85,6 +90,7 @@ def verify(gateway, directory, settings, session, account, project):
         plugin_env = {
             "PATH": settings["PATH"], "PORT": str(plugin_port), "TOKENCRAFT_CONNECTOR_TOKEN_EXA_SEARCH": token,
             "TOKENCRAFT_EXA_SEARCH_STATE": str(state), "TOKENCRAFT_EXA_SEARCH_STATE_KEY": token_hex(32),
+            "TOKENCRAFT_EXA_SEARCH_ALIAS": ALIAS,
             "TOKENCRAFT_EXA_SEARCH_DOMAINS": "www.example.org,example.com", "EXA_API_KEY": KEY,
             "TOKENCRAFT_EXA_SEARCH_API_ORIGIN": f"http://{HOST}:{vendor.server_port}",
         }

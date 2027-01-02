@@ -14,7 +14,7 @@ from time import monotonic, sleep
 from smoke_cell_faults import serve
 from smoke_chat_session_affinity import SessionProvider
 from smoke_provider_throttle import database_fixture
-from smoke_web_search import Exa, KEY, MODEL, OFFER, PLUGIN, QUERY, RATE
+from smoke_web_search import ALIAS, Exa, KEY, MODEL, OFFER, PLUGIN, QUERY, RATE, search_fixture
 from smoke_workflow_contract import HOST, call, loopback_port, ready, rehearse, service, wait_for_run
 
 
@@ -54,8 +54,8 @@ def verify(gateway, directory, settings, session, account, project):
             "reviewed_on": today.isoformat(), "expires_on": (today + timedelta(days=15)).isoformat(),
             "reviewed_fields": ["processing_regions"], "evidence_url": "https://www.example.org/review",
         }}
-        search_offer, = json.loads((PLUGIN / "catalog.example.json").read_text())["offers"]
-        search_offer.update(data_handling=handling, pricing={**search_offer["pricing"], "usd_nanos_per_unit": RATE})
+        search_offer = search_fixture()
+        search_offer["data_handling"] = handling
         chat_offer = {
             "id": "workflow-chat-reviewed", "model": CHAT_MODEL, "provider": "self_hosted", "adapter": "openai_compatible_chat",
             "local_binding": "workflow-chat", "upstream_model": CHAT_MODEL, "data_handling": handling,
@@ -78,6 +78,7 @@ def verify(gateway, directory, settings, session, account, project):
                    TOKENCRAFT_LOCAL_CHAT_BINDINGS=str(chat_path))
         plugin_env = dict(PATH=settings["PATH"], PORT=str(plugin_port), TOKENCRAFT_CONNECTOR_TOKEN_EXA_SEARCH=binding_token,
                           TOKENCRAFT_EXA_SEARCH_STATE=str(directory / "search-state"), TOKENCRAFT_EXA_SEARCH_STATE_KEY=token_hex(32),
+                          TOKENCRAFT_EXA_SEARCH_ALIAS=ALIAS,
                           TOKENCRAFT_EXA_SEARCH_DOMAINS="www.example.org", EXA_API_KEY=KEY,
                           TOKENCRAFT_EXA_SEARCH_API_ORIGIN=f"http://{HOST}:{vendor.server_port}")
         stack.enter_context(service("workflow-search-plugin", ["node", PLUGIN / "index.mjs"], directory, plugin_env,

@@ -121,12 +121,22 @@ class ScopedResponseFreshnessTest(unittest.TestCase):
 
 
 class FalPilotSubmissionTest(unittest.TestCase):
+    image = {"id": "managed_fixture", "provider": "fal", "adapter": "connector_queue", "local_binding": "fal",
+             "upstream_model": "example/image", "model": "example",
+             "pricing": {"kind": "image", "aspect_ratios": ["1:1"], "usd_nanos_per_image": 3_000_000}}
+
+    def test_pilot_rejects_ambiguous_and_unapproved_private_offers(self):
+        for offers in ([], [self.image, self.image], [dict(self.image, local_binding="fal-artcraft")],
+                       [dict(self.image, pricing=dict(self.image["pricing"], usd_nanos_per_image=4_000_000))]):
+            with self.assertRaises(ValueError):
+                smoke.fal_pilot_offer({"version": 1, "offers": offers})
+
     def test_paid_smoke_pins_cost_and_submits_one_request(self):
-        offer = smoke.FAL_PILOT
+        offer = smoke.fal_pilot_offer({"version": 1, "offers": [self.image]})
         run = "release-smoke-fixture"
         usage = {"totals": {"requests": 0}}
         catalog = {"offers": [{"id": offer.id, "provider": offer.provider,
-                              "adapter": "connector_queue", "upstream_model": offer.upstream_model}]}
+                              "fixture": False, "model": offer.model, "pricing": self.image["pricing"]}]}
         quoted_input = {"model": offer.model, "provider": offer.provider,
                         "max_total_usd_nanos": offer.estimated_usd_nanos,
                         "workload": {"kind": "image", "count": 1, "aspect_ratio": offer.aspect_ratio}}
@@ -147,6 +157,14 @@ class FalPilotSubmissionTest(unittest.TestCase):
             }, idempotency_key=run),
         ])
         self.assertEqual(gateway.json.call_count, 4)
+
+        for extra in ({"local_binding": "private"}, {"upstream_model": "private/model"}, {"fixture": True}):
+            gateway.reset_mock()
+            leaked = {"offers": [dict(catalog["offers"][0], **extra)]}
+            gateway.json.side_effect = [(usage, {}), (leaked, {})]
+            with self.assertRaises(RuntimeError):
+                smoke.admit(gateway, gateway, run, offer, replay=False)
+            self.assertEqual(gateway.json.call_count, 2)
 
         gateway.reset_mock()
         quote["candidates"][0]["estimated_usd_nanos"] += 1

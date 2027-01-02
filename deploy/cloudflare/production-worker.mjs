@@ -1,6 +1,9 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { consolePage, gatewayRoutes, releaseManifest, releaseManifestRoute } from "./production-routes.mjs";
-import { craftAuthHost, forwardCraftAuth, gatewayName, gatewayPort, gatewayRuntime, journalHost, stagesStripeCheckout, walletHost } from "./gateway-runtime.mjs";
+import {
+  craftAuthHost, forwardCraftAuth, gatewayName, gatewayPort, gatewayRuntime, journalHost,
+  matchesHostedCatalog, stagesStripeCheckout, walletHost,
+} from "./gateway-runtime.mjs";
 import { bridgeKey, craftRequest, proofHeader } from "./craft-access.mjs";
 import { forwardWalletRead } from "./wallet-outbound.mjs";
 
@@ -80,7 +83,12 @@ export class Gateway extends DurableObject {
         const ready = await port.fetch("http://container/ready", { signal: AbortSignal.timeout(1_500) });
         const healthy = ready.ok && ready.headers.get("TokenCraft-Source-Revision") === this.env.SOURCE_REVISION;
         await ready.body?.cancel();
-        if (healthy) return;
+        if (healthy) {
+          if (!usesConnectors) return;
+          const catalog = await port.fetch("http://container/v1/catalog/offers", { signal: AbortSignal.timeout(1_500) });
+          if (catalog.ok && await matchesHostedCatalog(processEnv, await catalog.json())) return;
+          if (!catalog.ok) await catalog.body?.cancel();
+        }
       } catch {
         // A cold container may take time to bind its HTTP port.
       }

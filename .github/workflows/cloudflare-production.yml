@@ -300,8 +300,8 @@ jobs:
             jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
               --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --arg wallet "$CRAFT_WALLET_SERVICE_ID" --argjson stripeSecrets "$stripe_secrets" '
               (["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_CRAFT_IDENTITY_SECRET"] +
-                (if $pilot == "true" then ["FAL_KEY"] else [] end) +
-                (if $artcraft == "true" then ["TOKENCRAFT_PROVIDER_CREDENTIAL_KEY"] else [] end) +
+                (if $pilot == "true" then ["FAL_KEY", "TOKENCRAFT_MANAGED_CATALOG"] else [] end) +
+                (if $artcraft == "true" then ["TOKENCRAFT_PROVIDER_CREDENTIAL_KEY", "TOKENCRAFT_BYOK_CATALOG"] else [] end) +
                 (if $wallet != "" then ["TOKENCRAFT_CRAFT_WALLET_KEY"] else [] end) +
                 (if $stripe == "paused" then $stripeSecrets else [] end)) as $required |
               ($required - [.[] | select(.type == "secret_text") | .name]) == []' >/dev/null; then
@@ -335,14 +335,11 @@ jobs:
               bash scripts/smoke_hosted_console.sh --require-craft-auth "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
                 "$RELEASE_REVISION" frontend/dist/release.json; then
               node scripts/smoke_craft_auth.mjs --production-start
-              curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/catalog/offers" |
-                jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
-                  --slurpfile profile deploy/cloudflare/artcraft-inference.json \
-                  --slurpfile managed deploy/cloudflare/provider-pilot.json '
-                  ([.offers[].id] | sort) == (
-                    (if $pilot == "true" then [$managed[0].offers[].id] else [] end) +
-                    (if $artcraft == "true" then [$profile[0].offers[].id] else [] end) | sort
-                  )' >/dev/null
+              # Readiness checks the exact public rows. Verify the selected profiles privately.
+              active=$(npx --offline --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
+                node deploy/cloudflare/production-profile.mjs active-version)
+              npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$active" --name tokencraft-console --json |
+                node deploy/cloudflare/production-profile.mjs check-catalog
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/features" |
                 jq -e --arg disabled "$TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS" '
                   ($disabled == "false") as $enabled | .byok == $enabled and .workflows == $enabled

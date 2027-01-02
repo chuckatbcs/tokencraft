@@ -341,7 +341,12 @@ const providerInventory = object({
 const providerPreviewFields = {
   base_revision: string, base_catalog_revision: string, proposed_revision: string, provider_name: nullable(string),
   catalog: object({
-    version: integer, offers: array(ref("Offer")), connection_access: map(object({ account: string, projects: nullable(array(string)) })),
+    version: integer,
+    offers: array(object({
+      id: string, provider: string, model: string, adapter: ref("Adapter"), pricing: ref("Pricing"),
+      upstream_model: string, local_binding: string, capabilities: array(ref("OperationCapability")),
+    }, ["upstream_model", "local_binding", "capabilities"])),
+    connection_access: map(object({ account: string, projects: nullable(array(string)) })),
     rate_feed_offers: array(string),
   }, ["connection_access", "rate_feed_offers"]),
   binding: nullable(binding), changed_offer_ids: array(string), rate_feed_active: boolean, catalog_patch: boolean,

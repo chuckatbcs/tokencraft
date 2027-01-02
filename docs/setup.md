@@ -104,7 +104,7 @@ tokencraft dev --profile ./reviewed-models --state-dir ./.tokencraft-reviewed
 
 The profile starts a private PostgreSQL cluster and gateway. It uses the supplied connector services in place of the bundled image connector. The launcher reads the catalog and binding files once at startup and supplies the referenced binding credentials. Restart to apply catalog or binding changes or to add a rate feed to a profile that started without one. When `rates.json` is present at startup, the gateway checks it every 15 seconds. Use an atomic file replacement after validating it with `catalog check-rate-feed`. Reuse the state directory to keep accounts, encryption keys, and request history. Let in-flight work finish before retiring its original binding.
 
-Check the loaded models at `GET /v1/catalog/models`. Use `GET /v1/catalog/models/scoped` with a project credential that has `requests:submit` to discover private models shared with that project. [Import ArtCraft presets into the catalog](provider-connectors.md#prepare-offers-from-the-artcraft-catalog)
+Check the loaded models at `GET /v1/catalog/models`. Use `GET /v1/catalog/models/scoped` with a project credential that has `requests:submit` to discover private models shared with that project. [Import the example image preset](provider-connectors.md#prepare-offers-from-the-artcraft-catalog)
 
 ### Attach a workflow tool to the native gateway
 

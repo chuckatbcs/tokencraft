@@ -9,6 +9,7 @@ from secrets import token_hex
 from struct import pack
 from tempfile import TemporaryDirectory
 
+from inference_fixture import queue_offer
 from smoke_cell_faults import serve
 from smoke_connector_recovery import wait_for_status
 from smoke_video_generation import box
@@ -77,8 +78,12 @@ class Vendor(BaseHTTPRequestHandler):
 def configure(directory, settings, connector_port, token):
     catalog_path = directory / "video-seed-catalog.json"
     document = json.loads(Path(settings["TOKENCRAFT_CORE_CATALOG"]).read_text())
-    offer, = json.loads((PLUGIN / "wan-seed.catalog.example.json").read_text())["offers"]
-    offer["pricing"]["usd_nanos_per_second"] = 100
+    offer = queue_offer("fixture_seed", "fal", "fal-wan-video-seed", MODEL, {
+        "kind": "video", "usd_nanos_per_second": 100, "durations_seconds": [5],
+        "aspect_ratios": ["16:9"], "resolution": "720p",
+    }, capability={"kind": "text_to_video", "output": {
+        "formats": ["mp4"], "dimensions": [{"width": 1280, "height": 720}], "seed": True,
+    }})
     document["offers"].append(offer)
     catalog_path.write_text(json.dumps(document))
     bindings_path = directory / "video-seed-bindings.json"

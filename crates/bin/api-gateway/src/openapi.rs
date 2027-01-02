@@ -440,6 +440,16 @@ mod tests {
     let catalog = &doc["paths"]["/v1/catalog/offers"]["get"];
     assert_eq!(catalog["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
       "#/components/schemas/CatalogOffers");
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(schemas["CatalogOffers"]["properties"]["offers"]["items"]["$ref"], "#/components/schemas/PublicOffer");
+    let quote = &doc["paths"]["/v1/quotes"]["post"]["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(quote["$ref"], "#/components/schemas/PublicQuote");
+    for name in ["PublicOffer", "PublicQuoteCandidate"] {
+      let fields = schemas[name]["properties"].as_object().unwrap();
+      for private in ["local_binding", "upstream_model", "adapter", "artcraft_reference", "rate_evidence", "mock_latency_ms"] {
+        assert!(!fields.contains_key(private));
+      }
+    }
     let public = &doc["paths"]["/v1/catalog/quotes"]["post"];
     let scoped = &doc["paths"]["/v1/catalog/quotes/scoped"]["post"];
     assert!(public.get("security").is_none());

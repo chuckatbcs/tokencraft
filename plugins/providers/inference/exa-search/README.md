@@ -4,7 +4,7 @@ This queued connector runs bounded public-source searches on an exact TokenCraft
 
 ## Configure
 
-Use Node.js 22. Start from `catalog.example.json` and `bindings.example.json`, use the same binding name in both files, and replace the illustrative per-search estimate with the approved estimate in USD nanos for this offer. Declare processing regions, retention, training, and assurance only where verified for the actual service.
+Use Node.js 22. Create a `web_search` offer with JSON output using the [search binding](bindings.example.json). Set `inference` pricing with `search_requests` units, one request per job and your reviewed rate. Declare processing regions, retention, training, and assurance only where verified for the actual service.
 
 | Variable | Purpose |
 | --- | --- |
@@ -25,6 +25,6 @@ Use one active connector process per state directory and preserve that directory
 
 ## Configure cached page fetch
 
-Use `fetch.catalog.example.json` and `fetch.bindings.example.json` as the starting point for a separate reviewed `web_fetch` offer. Replace the illustrative per-request estimate. Start a separate connector instance with `TOKENCRAFT_EXA_OPERATION=web_fetch`. Configure `TOKENCRAFT_EXA_FETCH_STATE`, `TOKENCRAFT_EXA_FETCH_STATE_KEY`, and `TOKENCRAFT_EXA_FETCH_DOMAINS` for that instance, using a distinct persistent journal and the reviewed public hostname list. Set `TOKENCRAFT_CONNECTOR_TOKEN_EXA_FETCH` in the binding and connector. The model alias defaults to `exa-contents`, the port to `4028`, and `EXA_API_KEY` stays in the connector. `TOKENCRAFT_EXA_FETCH_API_ORIGIN` permits a loopback fixture and defaults to `https://api.exa.ai`.
+Create a separate `web_fetch` offer with JSON output using the [fetch binding](fetch.bindings.example.json). Set `inference` pricing with `fetch_requests` units, one request per job and your reviewed rate. Start a separate connector instance with `TOKENCRAFT_EXA_OPERATION=web_fetch`. Configure `TOKENCRAFT_EXA_FETCH_STATE`, `TOKENCRAFT_EXA_FETCH_STATE_KEY`, and `TOKENCRAFT_EXA_FETCH_DOMAINS` for that instance, using a distinct persistent journal and the reviewed public hostname list. Set `TOKENCRAFT_CONNECTOR_TOKEN_EXA_FETCH` in the binding and connector. The model alias defaults to `exa-contents`, the port to `4028`, and `EXA_API_KEY` stays in the connector. `TOKENCRAFT_EXA_FETCH_API_ORIGIN` permits a loopback fixture and defaults to `https://api.exa.ai`.
 
 The connector sends exactly one URL to Exa `/contents` in cache-only mode and returns only text for the requested URL. It requires a matching cached status and result URL. The fixed supplier connection rejects redirects and requests only the selected page's text. The gateway applies the fetch offer's scoped routing, retention, and budget controls. Deploy updated gateway APIs and workers and check the reviewed binding before publishing the offer. [Exa Contents API](https://exa.ai/docs/reference/get-contents) · [TokenCraft Web Fetch API](../../../../docs/api-schema.md#fetch-a-cached-public-page)

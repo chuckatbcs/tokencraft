@@ -1,6 +1,14 @@
 /target/
 /.tokencraft-dev/
 /.tokencraft-hosted/
+# Keep private catalog files out of the public checkout at both current and legacy paths.
+/catalog/provider-pilot.json
+/catalog/artcraft-inference.json
+/catalog/artcraft-suppliers.json
+/catalog/artcraft-models.json
+/plugins/providers/inference/*/*catalog*.json
+/deploy/cloudflare/artcraft-inference.json
+/deploy/cloudflare/provider-pilot.json
 /.tokencraft-fixture/
 .env
 .env.*

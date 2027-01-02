@@ -11,6 +11,7 @@ from secrets import token_hex
 from tempfile import TemporaryDirectory
 from threading import Event
 
+from inference_fixture import inference_offer
 from postgres_tools import postgres_bin
 from smoke_cell_faults import eventually, serve
 from smoke_connector_recovery import wait_for_status
@@ -90,9 +91,8 @@ class Vendor(BaseHTTPRequestHandler):
 
 def configure(directory, settings, plugin_port, token):
     catalog = json.loads(Path(settings["TOKENCRAFT_CORE_CATALOG"]).read_bytes())
-    offer, = json.loads((PLUGIN / "catalog.example.json").read_text())["offers"]
-    offer.update(id=ROUTE, model=ROUTE, upstream_model=MODEL)
-    offer["pricing"]["usd_nanos_per_unit"] = RATE
+    offer = inference_offer(ROUTE, "openai", "openai-batch", MODEL, "chat_batch", "token_budget", RATE,
+                            max_units=131072)
     catalog["offers"].append(offer)
     (directory / "batch-catalog.json").write_text(json.dumps(catalog))
     bindings = json.loads((PLUGIN / "bindings.example.json").read_text())

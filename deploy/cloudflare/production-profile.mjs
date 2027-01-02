@@ -49,6 +49,26 @@ export function cellIdentity(version) {
   return { id, epoch };
 }
 
+export function checkCatalog(version, env) {
+  if (plainBinding(version, "SOURCE_REVISION") !== env.TOKENCRAFT_GATEWAY_SOURCE_REVISION) {
+    throw new Error("The active Worker does not point to the expected gateway");
+  }
+  for (const [enabled, flag, secret] of [
+    [env.TOKENCRAFT_PROVIDER_PILOT, "TOKENCRAFT_PROVIDER_CATALOG", "TOKENCRAFT_MANAGED_CATALOG"],
+    [env.TOKENCRAFT_ARTCRAFT_INFERENCE, "TOKENCRAFT_ARTCRAFT_INFERENCE", "TOKENCRAFT_BYOK_CATALOG"],
+  ]) {
+    if (!["true", "false"].includes(enabled) || plainBinding(version, flag) !== (enabled === "true" ? "true" : undefined)) {
+      throw new Error("The active Worker has an unexpected catalog setting");
+    }
+    if (enabled === "true") {
+      const bindings = version.resources.bindings.filter((binding) => binding.name === secret);
+      if (bindings.length !== 1 || bindings[0].type !== "secret_text") {
+        throw new Error("The active Worker needs the selected encrypted catalog");
+      }
+    }
+  }
+}
+
 export function productionProfile(mode, version) {
   if (mode === "none") return { fal: false, artcraft: false };
   if (mode === "fal") return { fal: true, artcraft: false };
@@ -70,16 +90,20 @@ export function productionProfile(mode, version) {
   if (artcraft !== undefined && artcraft !== "true") {
     throw new Error("The active Worker has an unsupported ArtCraft inference setting");
   }
-  if (catalog !== undefined) {
+  // Older versions used the managed flag to hold an inline catalog. Read only its mode.
+  if (catalog !== undefined && catalog !== "true") {
     let managed;
     try {
       managed = JSON.parse(catalog);
     } catch {
       throw new Error("The active Worker has an invalid managed catalog");
     }
-    const offers = Array.isArray(managed?.offers) ? managed.offers.map((offer) => offer?.id).sort() : [];
-    if (managed?.version !== 1 || offers[0] !== "fal_flux_schnell" ||
-        (offers.length !== 1 && !(offers.length === 2 && offers[1] === "fal_gpt_41_mini"))) {
+    const offers = Array.isArray(managed?.offers) ? managed.offers : [];
+    const queue = offers.filter((offer) => offer?.provider === "fal" && offer.local_binding === "fal"
+      && offer.adapter === "connector_queue");
+    const chat = offers.filter((offer) => offer?.provider === "fal" && offer.local_binding === "fal-chat"
+      && offer.adapter === "openai_compatible_chat");
+    if (managed?.version !== 1 || queue.length !== 1 || chat.length > 1 || offers.length !== 1 + chat.length) {
       throw new Error("The active Worker has an unsupported managed catalog");
     }
   }
@@ -106,6 +130,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       console.log(activeVersion(JSON.parse(readFileSync(0, "utf8"))));
     } else if (mode === "active-gateway") {
       console.log(JSON.stringify(activeGateway(JSON.parse(readFileSync(0, "utf8")), process.env.CLOUDFLARE_ACCOUNT_ID)));
+    } else if (mode === "check-catalog") {
+      checkCatalog(JSON.parse(readFileSync(0, "utf8")), process.env);
     } else if (mode === "cell-identity") {
       const cell = cellIdentity(JSON.parse(readFileSync(0, "utf8")));
       if (cell) console.log(`TOKENCRAFT_CELL_ID=${cell.id}\nTOKENCRAFT_CELL_EPOCH=${cell.epoch}`);

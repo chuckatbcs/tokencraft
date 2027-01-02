@@ -11,6 +11,7 @@ from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
 
+from inference_fixture import image_input, image_offer
 from smoke_cell_faults import serve
 from smoke_connector_recovery import fixture_png, wait_for_status
 from smoke_workflow_contract import HOST, ROOT, assert_private_response, call, command, loopback_port, ready, rehearse, service
@@ -75,9 +76,10 @@ class Vendor(BaseHTTPRequestHandler):
 
 def configure(directory, settings, plugin_port, token):
     catalog = json.loads(Path(settings["TOKENCRAFT_CORE_CATALOG"]).read_text())
-    offer, = json.loads((PLUGIN / "edit.catalog.example.json").read_text())["offers"]
-    offer["upstream_model"] = MODEL
-    offer["pricing"]["usd_nanos_per_image"] = 57
+    offer = image_offer("fixture_edit", "openai", "openai-images-edit", MODEL, 57, ["1:1", "3:2", "2:3"], {
+        "formats": ["png"], "qualities": ["low", "standard", "high"], "backgrounds": ["opaque", "transparent"],
+        "dimensions": [{"width": w, "height": h} for w, h in ((1024, 1024), (1536, 1024), (1024, 1536))],
+    }, inputs={"source_image": image_input(), "mask": image_input(min_count=0)})
     catalog["offers"].append(offer)
     catalog_path = directory / "openai-edit-catalog.json"
     catalog_path.write_text(json.dumps(catalog))

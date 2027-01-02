@@ -112,7 +112,7 @@ export function OfferComparison({ quote, loading, publicEstimate = false }: {
       ...row, key: String(index), offer_tolerance: undefined, rateDeadline: row.rate_valid_until,
       name: row.selected ? measuredSelection ?? (row.coding_priority != null ? "Selected coding route" : row.preference_rank ? "Preferred route" : "Lowest eligible") : "Alternate route",
     }))
-    : quote.candidates.map((row) => ({ ...row, key: row.offer_id, rateDeadline: row.rate_evidence?.valid_until,
+    : quote.candidates.map((row) => ({ ...row, key: row.offer_id, rateDeadline: row.rate_valid_until ?? row.rate_evidence?.valid_until,
       name: row.model ? `${row.model} · ${providerLabel(row.provider)}` : providerLabel(row.provider), selected: row.offer_id === quote.selected_offer_id }));
   const now = useDeadlineClock([quote?.expires_at, ...rows.map(row => row.rateDeadline)]);
   const expired = Date.parse(quote?.expires_at ?? "") <= now

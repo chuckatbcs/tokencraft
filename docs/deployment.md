@@ -223,34 +223,68 @@ Run `codex mcp login tokencraft`, sign in to TokenCraft, and choose a project. T
 
 After a release, check that both OAuth discovery endpoints advertise the production origin, the authorization server supports S256 PKCE, and an unauthenticated JSON-RPC request to `POST /mcp` returns a `401` with a Bearer challenge pointing to `/.well-known/oauth-protected-resource/mcp`.
 
-### Enable the fal production pilot
+### Manage private hosted catalogs
 
-Set the encrypted `FAL_KEY` in the production Worker. Select the `fal` or `both` inference profile in **Cloudflare production**, or set `TOKENCRAFT_PROVIDER_PILOT=true` when generating Wrangler config manually. The Worker starts separate fal image and chat connectors and gives the gateway an independent loopback token for each.
+Keep the hosted profiles and supplier map together in a separate private repository. Review the catalog revision there and verify its generated profiles before release. Public builds and CI need no access to the private checkout. Store credentials in the Worker secret store. The console and native package ship a [synthetic example](../catalog/artcraft-v1.json) independently of these files.
 
-- `flux_schnell` generates one 512×512 PNG per request at the reviewed list rate of $0.003 per image. Its Durable Object allowance covers 1,000 upstream attempts and existing receipts can still be polled after the allowance runs out. [fal pricing](https://fal.ai/models/fal-ai/flux/schnell)
-- `gpt_41_mini` serves GPT‑4.1 mini through fal's Chat Completions endpoint. The pilot accepts text requests up to 16 KiB and 1,024 output tokens. Its separate Durable Object allowance covers 100 upstream attempts. The pilot uses the upstream model's published OpenRouter token rates for TokenCraft quotes. [fal chat API](https://fal.ai/models/openrouter/router/openai/v1/chat/completions) · [OpenRouter model pricing](https://openrouter.ai/openai/gpt-4.1-mini)
-
-The allowances persist across restarts and releases and reserve each attempt before upstream I/O. A minute-by-minute trigger keeps the gateway available for polling and queued work.
-
-Verify the bindings with the [catalog preflight](provider-connectors.md#check-catalog-bindings). Send a limited request from a scoped project key. For chat, set `model` to `gpt_41_mini`, `stream` to `true`, and `stream_options.include_usage` to `true` on `POST /v1/chat/completions`. Check for incremental text, a final usage frame, and `[DONE]`. Drain accepted jobs before disabling the pilot.
-
-For an image check, inject a dedicated project key with `requests:submit`, `requests:read`, and `usage:read` into `TOKENCRAFT_SMOKE_API_KEY`. Use the expected revision of the deployed gateway image. The check submits one request pinned to `fal_flux_schnell` at an estimated $0.003, then verifies the received PNG digest, trace, history, and usage.
+Set `HOSTED_CATALOG_DIR` to the private checkout's `catalog/` directory. For sibling checkouts, run this from the TokenCraft source root.
 
 ```sh
-python3 -B scripts/smoke_authenticated_gateway.py --fal-pilot \
+export HOSTED_CATALOG_DIR="$PWD/../tokencraft-catalog/catalog"
+```
+
+| Private file | Profile | Worker secret | Supported bindings |
+| --- | --- | --- | --- |
+| `provider-pilot.json` | `fal` | `TOKENCRAFT_MANAGED_CATALOG` | Managed `fal` queue and at most one `fal-chat` offer |
+| `artcraft-inference.json` | `artcraft` | `TOKENCRAFT_BYOK_CATALOG` | Customer-key queues `fal-artcraft` and `kinovi-artcraft` |
+| `artcraft-suppliers.json` | Offline only | None | [Inventory refresh](provider-connectors.md#refresh-the-artcraft-model-inventory) |
+
+Each profile file contains only `version: 1` and a nonempty `offers` array in the [gateway catalog format](provider-connectors.md#curate-your-own-catalog). Keep IDs unique across both files. The [public offer view](api-contracts.md#public-discovery-and-quote-responses) publishes gateway provider IDs, offer IDs, model aliases, capabilities and quote rates. Never put private information into these identifiers or customer-facing fields. Keep raw supplier costs, research and supplier mappings offline.
+
+The release helper reads only the selected profile files named above. Keep research offers, supplier observations and draft changes outside those files. Record the reviewed private commit with the Worker version for rollback.
+
+Before the first release, update SDK users that require the old `adapter` field. Compare the reviewed profiles with the live offers and run the [binding preflight](provider-connectors.md#check-catalog-bindings) for the intended combination. Preserve binding names and revisions for accepted jobs. Prepare the encrypted Worker secrets **before** merging a release that enables these profiles. The previous Worker ignores the new names.
+
+Run from the reviewed source checkout with Node.js 22, Python 3.9+ and the correct Cloudflare account. Set `GATEWAY` to the path of the matching gateway executable. The private release command checks the review pins and generated profiles, runs binding checks for both profiles individually and together, then invokes the packer. These steps read no monitoring output.
+
+The following pipeline updates the production Worker immediately. Use it only during the approved release. Keep shell tracing off and pipe the generated values directly to Wrangler.
+
+```sh
+set -o pipefail
+python3 -B "$HOSTED_CATALOG_DIR/../catalog.py" --gateway "$GATEWAY" \
+  --pack "$PWD/deploy/container/hosted-catalog.mjs" |
+  npx --yes wrangler@4.172.0 secret bulk --name tokencraft-console
+```
+
+The helper packs the selected profiles to fit the [Worker binding limit](https://developers.cloudflare.com/workers/platform/limits/). Compression provides no secrecy. Treat its output as sensitive and use [encrypted Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/). The inventory file stays offline. Public CI checks the required secret names. The generated Worker variables contain only the profile switches for inference. The container validates the selected catalogs and writes the combined gateway file with mode `0600`.
+
+Deploy the matching Worker and a newly built gateway image together. The first release recognizes the previous managed catalog and replaces its plaintext value with a switch. The Worker checks the complete public offer rows against the fingerprints in the encrypted bindings before admitting traffic. Changed prices, capabilities, extra fields or a missing profile fail readiness. The hosted packer expects static rates and the reviewed public fields. An additional public field or active rate feed needs a matching release check before activation.
+
+Run the hosted console release check on the gateway and console proxy. Confirm the expected revisions, prices and capabilities with the private comparison tool. A secret update can start a new instance. Preserve prior bindings for in-flight work and allow accepted jobs to drain. To undo a catalog update, restore the previous approved profiles using the matching packer. Keep a known-good Worker and gateway with public field filtering available for rollback. A pre-migration gateway will expose operator fields again. If only that version is available, keep the affected public routes closed until filtering is restored.
+
+### Enable the fal production pilot
+
+Set the encrypted `FAL_KEY` in the production Worker. Select `fal` or `both` in **Cloudflare production**, or set `TOKENCRAFT_PROVIDER_PILOT=true` when generating the config manually. The Worker starts a fal queue connector and, if configured, a separate chat connector. Each uses an independent gateway token.
+
+The Durable Object allows 1,000 image attempts and 100 chat attempts across restarts. It reserves each attempt before upstream I/O. Existing receipts can still be polled when the allowance is exhausted. A minute-by-minute trigger keeps the gateway available for polling and queued work. Check chat streaming and usage with the configured model. Drain accepted jobs before disabling the pilot.
+
+For a paid smoke check, inject a dedicated project key with `requests:submit`, `requests:read` and `usage:read` into `TOKENCRAFT_SMOKE_API_KEY`. The check requires a single managed square image offer priced at $0.003. It pins the reviewed offer and cost and verifies the received PNG, trace, history and usage.
+
+```sh
+TOKENCRAFT_MANAGED_CATALOG_FILE="$HOSTED_CATALOG_DIR/provider-pilot.json" \
+  python3 -B scripts/smoke_authenticated_gateway.py --fal-pilot \
   --api https://token.craft.ing \
   --revision "$TOKENCRAFT_GATEWAY_SOURCE_REVISION"
 ```
 
 ### Enable ArtCraft inference presets
 
-To enable generation for the reviewed [fal and Kinovi presets](../deploy/cloudflare/artcraft-inference.json),
-set the encrypted Worker secret `TOKENCRAFT_PROVIDER_CREDENTIAL_KEY` to an independently
+Set the encrypted Worker secret `TOKENCRAFT_PROVIDER_CREDENTIAL_KEY` to an independently
 generated 32-byte hex value and retain it for the life of the credential vault.
 Select `artcraft` or `both` when dispatching **Cloudflare production** or set
 `TOKENCRAFT_ARTCRAFT_INFERENCE=true` when generating a manual release. These
 presets use the customer's provider key and the provider bills that account.
-The `both` profile also enables the existing managed fal offer.
+The `both` profile also enables the managed fal catalog.
 
 Start by checking gateway readiness and the offer IDs at `GET /v1/catalog/offers`.
 In a test account, use **Settings → Connected providers** with a dedicated
@@ -552,12 +586,12 @@ Each observation includes the vendor's original billing unit and price, the exac
 
 ### Review Kinovi credit estimates
 
-Create a probe for a Kinovi queue offer in your operator catalog. Use synthetic text and the same media settings that the plugin sends for the workload you are reviewing. For the example `kinovi_sample` offer, a probe can look like this. [Seedance 2.0 input contract](https://dev.kinovi.ai/docs/models/seedance-20)
+Create a probe for a Kinovi queue offer in your operator catalog. Use synthetic text and the same media settings that the plugin sends for the workload you are reviewing. Replace `my_video_offer` with your local offer ID. [Seedance 2.0 input contract](https://dev.kinovi.ai/docs/models/seedance-20)
 
 ```json
 {
   "version": 1,
-  "offer": "kinovi_sample",
+  "offer": "my_video_offer",
   "inputs": {
     "prompt": "A blue square rotating on a plain white background",
     "duration": "5",

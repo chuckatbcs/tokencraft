@@ -8,6 +8,7 @@ from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
 
+from inference_fixture import inference_offer
 from smoke_cell_faults import serve
 from smoke_connector_recovery import wait_for_status
 from smoke_web_search import PLUGIN
@@ -16,13 +17,18 @@ from smoke_workflow_contract import HOST, assert_private_response, call, command
 
 KEY = "synthetic-exa-fetch-key"
 MODEL = "reviewed-web-fetch"
-OFFER = "exa-reviewed-fetch"
+OFFER = "fixture-fetch"
+ALIAS = "synthetic-fetch"
 PAGE = "https://www.example.org/synthetic-evidence"
 MISSING = "https://www.example.org/cache-miss"
 CHANGED = "https://www.example.org/canonical-redirect"
 REDIRECT = "https://www.example.org/supplier-redirect"
 RATE = 23_000
 EXCERPT = "Synthetic title and body preserved.\nA second paragraph.\n"
+
+
+def fetch_fixture():
+    return inference_offer(OFFER, "exa", "exa-fetch", ALIAS, "web_fetch", "fetch_requests", RATE, model=MODEL)
 
 
 class ExaContents(BaseHTTPRequestHandler):
@@ -61,13 +67,12 @@ def verify(gateway, directory, settings, session, account, project):
     port = int(settings["API_GATEWAY_PORT"])
     token = token_hex(32)
     state = directory / "exa-fetch-state"
-    offer, = json.loads((PLUGIN / "fetch.catalog.example.json").read_text())["offers"]
+    offer = fetch_fixture()
     today = datetime.now(timezone.utc).date()
     offer["data_handling"] = {"processing_regions": ["us-east"], "assurance": {
         "reviewed_on": today.isoformat(), "expires_on": (today + timedelta(days=10)).isoformat(),
         "reviewed_fields": ["processing_regions"], "evidence_url": "https://www.example.org/review",
     }}
-    offer["pricing"]["usd_nanos_per_unit"] = RATE
     catalog = directory / "web-fetch-catalog.json"
     catalog.write_text(json.dumps({"version": 1, "offers": [offer]}))
     bindings = json.loads((PLUGIN / "fetch.bindings.example.json").read_text())
@@ -84,7 +89,8 @@ def verify(gateway, directory, settings, session, account, project):
         vendor.requests = []
         plugin_env = {"PATH": settings["PATH"], "PORT": str(connector_port), "TOKENCRAFT_EXA_OPERATION": "web_fetch",
                       "TOKENCRAFT_CONNECTOR_TOKEN_EXA_FETCH": token, "TOKENCRAFT_EXA_FETCH_STATE": str(state),
-                      "TOKENCRAFT_EXA_FETCH_STATE_KEY": token_hex(32), "TOKENCRAFT_EXA_FETCH_DOMAINS": "www.example.org",
+                      "TOKENCRAFT_EXA_FETCH_STATE_KEY": token_hex(32), "TOKENCRAFT_EXA_FETCH_ALIAS": ALIAS,
+                      "TOKENCRAFT_EXA_FETCH_DOMAINS": "www.example.org",
                       "EXA_API_KEY": KEY, "TOKENCRAFT_EXA_FETCH_API_ORIGIN": f"http://{HOST}:{vendor.server_port}"}
         connector_auth = {"Authorization": "Bearer " + token}
 

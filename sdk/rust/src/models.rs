@@ -202,20 +202,16 @@ pub struct Offer {
     pub id: String,
     pub model: String,
     pub provider: Provider,
-    pub adapter: String,
+    /// Older gateways may omit this flag.
+    pub fixture: Option<bool>,
     #[serde(default)]
     pub service_tier: ServiceTier,
     pub reasoning: Option<OfferReasoning>,
     pub chat_limits: Option<ChatLimits>,
     pub quantization: Option<ChatQuantization>,
-    #[serde(default)]
-    pub zero_rated: bool,
-    pub coding_priority: Option<u16>,
     pub pricing: Pricing,
     pub prompt_cache_rates: Option<PromptCacheRates>,
-    pub upstream_model: Option<String>,
     pub data_handling: Option<DataHandling>,
-    pub artcraft_reference: Option<ArtCraftReference>,
     #[serde(default)]
     pub capabilities: Vec<OperationCapability>,
     #[serde(default)]
@@ -335,6 +331,8 @@ pub struct RateEvidence {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Catalog {
     pub revision: String,
+    pub base_revision: Option<String>,
+    pub rate_valid_until: Option<BTreeMap<String, String>>,
     pub offers: Vec<Offer>,
     pub cell_processing_regions: Option<Vec<String>>,
 }
@@ -1099,6 +1097,9 @@ pub struct Candidate {
     pub offer_tolerance: Option<PolicySetting<u16>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_evidence: Option<RateEvidence>,
+    /// Public quotes carry the deadline without the operator's source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_valid_until: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preference_rank: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]

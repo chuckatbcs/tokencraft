@@ -9,6 +9,7 @@ from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
 
+from inference_fixture import image_offer
 from smoke_cell_faults import serve
 from smoke_connector_recovery import wait_for_status
 from smoke_workflow_contract import HOST, ROOT, assert_private_response, call, loopback_port, ready, rehearse, service
@@ -60,9 +61,10 @@ class Vendor(BaseHTTPRequestHandler):
 
 def configure(directory, settings, plugin_port, token):
     catalog = json.loads(Path(settings["TOKENCRAFT_CORE_CATALOG"]).read_text())
-    offer, = json.loads((PLUGIN / "compressed.catalog.example.json").read_text())["offers"]
-    offer["upstream_model"] = MODEL
-    offer["pricing"]["usd_nanos_per_image"] = 57
+    offer = image_offer("fixture_raster", "openai", "openai-images-raster", MODEL, 57, ["1:1", "3:2", "2:3"], {
+        "formats": ["png", "jpeg", "webp"], "backgrounds": ["opaque", "transparent"],
+        "compression_formats": ["jpeg", "webp"],
+    })
     catalog["offers"].append(offer)
     uncompressed = json.loads(json.dumps(offer))
     uncompressed.update(id="no_compression_fixture", model="no-compression-fixture")
