@@ -485,7 +485,7 @@ test('validates pinned image model contracts and maps TokenCraft OutputOptions a
   // seedream-5.0-pro defaults to png, supports jpeg, rejects webp/seed/count!=1/preview
   assert.deepEqual(
     provider.input({ model: 'seedream-5.0-pro', input: { kind: 'image', prompt: 'a cat', count: 1, aspect_ratio: '3:2' } }),
-    { model: 'seedream-5.0-pro', inputs: { prompt: 'a cat', aspectRatio: '3:2', outputFormat: 'png' }, autoFix: false },
+    { model: 'seedream-5.0-pro', inputs: { prompt: 'a cat', aspectRatio: '3:2', outputFormat: 'png', resolution: '1k' }, autoFix: false },
   );
   assert.equal(provider.input({ model: 'seedream-5.0-pro', input: { kind: 'image', prompt: 'a cat', count: 2, aspect_ratio: '1:1' } }), undefined);
   assert.equal(provider.input({ model: 'seedream-5.0-pro', input: { kind: 'image', prompt: 'a cat', count: 1, aspect_ratio: '1:1', preview: true } }), undefined);
@@ -542,6 +542,7 @@ test('enforces per-model image artifact MIME type, image/jpg alias, and 2 MiB si
       const body = await readJson(request);
       assert.equal(body.model, 'seedream-5.0-pro');
       assert.equal(body.inputs.outputFormat, 'jpeg');
+      assert.equal(body.inputs.resolution, undefined);
       return send(response, 200, { taskId: 'img-task' });
     }
     if (request.url === '/api/v1/jobs/recordInfo?taskId=img-task') {
@@ -599,18 +600,21 @@ test('enforces per-model image artifact MIME type, image/jpg alias, and 2 MiB si
   assert.equal(tooLargeHeader.status, 502);
 });
 
-test('aborts chunked image artifact stream exceeding 2 MiB without Content-Length', { timeout: 5000 }, async (t) => {
+test('pins Seedream PNG to 1K and aborts chunked streams exceeding 2 MiB', { timeout: 5000 }, async (t) => {
   const state = await mkdtemp(join(tmpdir(), 'tokencraft-kinovi-chunked-'));
   const chunk = Buffer.alloc(512 * 1024, 0xaa);
   const vendor = createServer(async (request, response) => {
     if (request.url === submitPath) {
+      const body = await readJson(request);
+      assert.equal(body.inputs.resolution, '1k');
+      assert.equal(body.inputs.outputFormat, 'png');
       return send(response, 200, { taskId: 'chunked-img-task' });
     }
     if (request.url === '/api/v1/jobs/recordInfo?taskId=chunked-img-task') {
-      return send(response, 200, { taskId: 'chunked-img-task', model: 'seedream-5.0-pro', status: 'success', output: [{ url: `${vendorOrigin}/stream.jpg` }] });
+      return send(response, 200, { taskId: 'chunked-img-task', model: 'seedream-5.0-pro', status: 'success', output: [{ url: `${vendorOrigin}/stream.png` }] });
     }
-    if (request.url === '/stream.jpg') {
-      response.writeHead(200, { 'content-type': 'image/jpeg' });
+    if (request.url === '/stream.png') {
+      response.writeHead(200, { 'content-type': 'image/png' });
       for (let i = 0; i < 5; i += 1) {
         if (!response.writable) break;
         response.write(chunk);
@@ -639,11 +643,12 @@ test('aborts chunked image artifact stream exceeding 2 MiB without Content-Lengt
       version: 1,
       request_id: 'chunked-img-1',
       model: 'seedream-5.0-pro',
-      input: { kind: 'image', prompt: 'sunset', count: 1, aspect_ratio: '1:1', output: { format: 'jpeg' } },
+      input: { kind: 'image', prompt: 'sunset', count: 1, aspect_ratio: '1:1', output: { format: 'png' } },
     }),
   });
   assert.equal(submit.status, 200);
 
   const response = await fetch(`${pluginOrigin}/v1/jobs/chunked-img-1/artifacts/0`, { headers: { authorization: 'Bearer test-gateway-key' } });
+  assert.equal(response.status, 200);
   await assert.rejects(response.arrayBuffer());
 });
