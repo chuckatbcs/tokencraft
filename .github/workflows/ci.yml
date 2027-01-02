@@ -379,6 +379,7 @@ jobs:
         run: python3 -B scripts/smoke_content_key_rotation.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify webhook backlog isolation and recovery
         run: |
+          python3 -B -m unittest discover -s scripts -p test_gateway_fixture.py
           python3 -B scripts/smoke_webhook_backlog.py target/debug/api-gateway target/debug/admin-cli
           python3 -B scripts/smoke_webhook_backlog.py target/debug/api-gateway target/debug/admin-cli --case cooldown
           python3 -B scripts/smoke_webhook_backlog.py target/debug/api-gateway target/debug/admin-cli --case overload
@@ -432,7 +433,9 @@ jobs:
           python3 -B -m unittest discover -s plugins/tools/media -p test_media.py
           python3 -B scripts/smoke_media_finishing.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify all media and chat routes through inference plugins
-        run: python3 -B scripts/smoke_inference_plugins.py target/debug/api-gateway target/debug/admin-cli
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_smoke_media_deadlines.py
+          python3 -B scripts/smoke_inference_plugins.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify governed web retrieval, citations, and scoped receipt replay
         run: |
           npm --prefix plugins/providers/inference/exa-search test

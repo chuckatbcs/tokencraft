@@ -142,13 +142,13 @@ async fn settle(
     job: &db_queries::gateway_craft_wallet::Job,
     settlement: Settlement,
 ) -> anyhow::Result<()> {
-    let action = match settlement {
-        Settlement::Capture => "capture",
-        Settlement::Release => "release",
+    let item = match settlement {
+        Settlement::Capture => super::WalletItem::Capture,
+        Settlement::Release => super::WalletItem::Release,
     };
-    ensure!(super::safe_receipt_segment(&job.request_id), "invalid Wallet operation ID");
     let response = wallet
-        .endpoint(Method::POST, "/v2/holds", &[&job.request_id, action])
+        .item_request(item, &job.request_id)
+        .ok_or_else(|| anyhow::anyhow!("invalid Wallet operation ID"))?
         .send()
         .await
         .map_err(|_| anyhow::anyhow!("Craft Wallet settlement unavailable"))?

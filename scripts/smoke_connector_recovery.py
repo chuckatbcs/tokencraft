@@ -149,16 +149,33 @@ def connector_server(token, *, stall_lookups=False, stall_submission=False):
             thread.join(timeout=2)
 
 
-def wait_for_status(port, receipt, auth, status, timeout):
-    deadline = monotonic() + timeout
-    while monotonic() < deadline:
+def wait_for_status(port, receipt, auth, status, timeout, *, phase="operation"):
+    started = monotonic()
+    deadline = started + timeout
+    polls = 0
+    slowest = 0
+    observed = Counter()
+    known = ("queued", "pending", "running", "processing", "awaiting_reconciliation",
+             "failed", "canceled", "succeeded")
+    while (before := monotonic()) < deadline:
         state, _ = call(port, receipt["status_url"], 200, headers=auth)
-        if state["status"] == status:
-            return state
-        if state["status"] in ("failed", "canceled", "succeeded"):
+        now = monotonic()
+        slowest = max(slowest, now - before)
+        polls += 1
+        current = state["status"]
+        observed[current if current in known else "other"] += 1
+        if now > deadline:
             break
-        sleep(0.1)
-    raise AssertionError(f"Expected {status} within {timeout}s, observed {state['status']}")
+        if current == status:
+            return state
+        if current in ("failed", "canceled", "succeeded"):
+            break
+        sleep(min(0.1, deadline - now))
+    # Only fixture labels and bounded counters belong in retained CI diagnostics.
+    raise AssertionError(
+        f"{phase} expected {status} within {timeout}s, elapsed={monotonic()-started:.3f}s "
+        f"polls={polls} longest_read={slowest:.3f}s counts={dict(observed)}"
+    )
 
 
 def read_image(port, receipt, auth):

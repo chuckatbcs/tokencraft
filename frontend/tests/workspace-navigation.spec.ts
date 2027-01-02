@@ -34,6 +34,100 @@ async function mockWorkspace(page: Page, email_verified = true) {
   await page.route("**/v1/projects/*/credentials?*", route => route.fulfill({ json: { principals: [], keys: [] } }));
 }
 
+test("signing out other devices works while the list is unavailable", async ({ page }) => {
+  await mockWorkspace(page);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let revoked = false;
+  await page.route("**/v1/auth/sessions**", async route => {
+    if (route.request().method() === "DELETE") {
+      revoked = true;
+      return route.fulfill({ json: { ok: true } });
+    }
+    if (!revoked) await pending;
+    return route.fulfill({ json: { sessions: [] } });
+  });
+  try {
+    await page.goto("/dashboard/user/settings?view=security");
+    const panel = page.locator("#settings-security");
+    await expect(panel.getByText("Loading sessions…")).toBeVisible();
+    await panel.getByRole("button", { name: "Sign out other sessions" }).click();
+    await expect(panel.getByText("All other sessions were signed out.")).toBeVisible();
+  } finally {
+    release();
+  }
+});
+
+test("a pending sessions refresh cannot overwrite a later sign-out error", async ({ page }) => {
+  await mockWorkspace(page);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let changes = 0;
+  await page.route("**/v1/auth/sessions**", async route => {
+    if (route.request().method() === "DELETE") {
+      if (++changes === 1) return route.fulfill({ json: { ok: true } });
+      return route.fulfill({ status: 503, json: {
+        error: { code: "unavailable", message: "Sign-out temporarily unavailable" },
+      } });
+    }
+    if (changes) await pending;
+    return route.fulfill({ json: { sessions: [] } });
+  });
+  const panel = page.locator("#settings-security");
+  const signOut = panel.getByRole("button", { name: "Sign out other sessions" });
+  try {
+    await page.goto("/dashboard/user/settings?view=security");
+    await expect(panel.getByText("No live sessions found.")).toBeVisible();
+    await signOut.click();
+    await expect(panel.getByText("Loading sessions…")).toBeVisible();
+    await signOut.click();
+    await expect(panel.getByText("Sign-out temporarily unavailable")).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(panel.getByText("No live sessions found.")).toBeVisible();
+  await expect(panel.getByText("Sign-out temporarily unavailable")).toBeVisible();
+  await expect(panel.getByText("All other sessions were signed out.")).toHaveCount(0);
+});
+
+test("device settings preserve the current device and surface failed refreshes", async ({ page }) => {
+  await mockWorkspace(page);
+  const current = { id: "current", this_device: true, created_at: "2026-01-01T00:00:00Z", user_agent: "iPhone" };
+  const other = { ...current, id: "second", this_device: false, user_agent: "Android" };
+  const changes: string[] = [];
+  let unavailable = false;
+  await page.route("**/v1/auth/sessions**", route => {
+    const req = route.request();
+    if (req.method() === "DELETE") {
+      const url = new URL(req.url());
+      changes.push(url.pathname + url.search);
+      unavailable = changes.length === 2;
+      return route.fulfill({ json: { ok: true } });
+    }
+    if (unavailable) return route.fulfill({ status: 503, json: {
+      error: { code: "unavailable", message: "Device list temporarily unavailable" },
+    } });
+    return route.fulfill({ json: { sessions: changes.length ? [current] : [current, other] } });
+  });
+  await page.goto("/dashboard/user/settings?view=security");
+  const panel = page.locator("#settings-security");
+  await expect(panel.getByText("this device", { exact: true })).toBeVisible();
+  const terminate = panel.getByRole("button", { name: "Terminate", exact: true });
+  await expect(terminate).toHaveCount(1);
+  await terminate.click();
+  await expect(terminate).toHaveCount(0);
+  await expect(panel.getByText("iPhone", { exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "Sign out other sessions" }).click();
+  await expect(panel.getByRole("button", { name: "Reload sessions" })).toBeVisible();
+  await expect(panel.getByText("All other sessions were signed out.")).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "Sign out other sessions" })).toBeEnabled();
+  await expect(panel.getByText("No live sessions found.")).toHaveCount(0);
+  unavailable = false;
+  await panel.getByRole("button", { name: "Reload sessions" }).click();
+  await expect(panel.getByText("iPhone", { exact: true })).toBeVisible();
+  expect(changes).toEqual(["/v1/auth/sessions/second", "/v1/auth/sessions?others=true"]);
+});
+
 test("personal language follows Craft ID and a failed save preserves the current language", async ({ page }) => {
   await mockWorkspace(page);
   let preferred_locale: string | null = "es";

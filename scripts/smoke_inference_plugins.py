@@ -357,7 +357,7 @@ def verify_image_edit(port, directory, shared, other_client, session, account, s
     """)
     assert payload_fits == "t", "The escaped prompt should exercise the expanded encrypted job limit"
     start_worker()
-    wait_for_status(port, receipt, shared, "succeeded", 20)
+    wait_for_status(port, receipt, shared, "succeeded", 20, phase="queued attachment")
     removed = query_fixture_database(directory, settings, f"""
         SELECT NOT EXISTS (SELECT 1 FROM gateway_provider_workflow_frames WHERE request_id = '{request_id}')
     """)
@@ -560,7 +560,7 @@ def verify_asset_chain(port, directory, shared, client_b, session, account, proj
     assert preview["current"] is None and preview["unavailable_reason"] == "workload_unavailable"
     assert preview["recorded"]["selected_offer_id"] == image_quote["selected_offer_id"]
     print("PASS scoped upload metadata verifies image dimensions, repairs an existing receipt and denies other scopes")
-    wait_for_status(port, image, shared, "succeeded", 20)
+    wait_for_status(port, image, shared, "succeeded", 20, phase="asset image")
     assert image == submit(image_quote, "Edit the uploaded reference", "asset-chain-image", "image_prompt", status=200)
     detail, _ = call(port, f"/v1/model-requests/{image['id']}", 200, headers=shared)
     assert detail["requested_output"] == {"dimensions": {"width": 1024, "height": 1024}}
@@ -591,7 +591,7 @@ def verify_asset_chain(port, directory, shared, client_b, session, account, proj
     animated = verify_asset_admission_budget(port, account, session, db, hold, "gateway_artifacts",
         *admission(video_quote, "Animate the edited image", "asset-chain-video", "video_prompt"))
     print("PASS busy asset submissions left credits intact and recovered the original receipts after admission")
-    wait_for_status(port, animated, shared, "succeeded", 20)
+    wait_for_status(port, animated, shared, "succeeded", 20, phase="asset animation")
     result, _ = call(port, animated["status_url"] + "/result", 200, headers=shared)
     output = result["result"]["video"]
     measured, _ = call(port, output["url"], 200, headers=shared)
@@ -746,7 +746,7 @@ def verify_additional_media(port, directory, shared):
                            headers={**shared, "Idempotency-Key": key},
                            body={"quote_id": quoted["id"], "input": quoted["input"], "client_ref": "studio_a",
                                  prompt_field: "Generate from two private assets"})
-        wait_for_status(port, accepted, shared, "succeeded", 20)
+        wait_for_status(port, accepted, shared, "succeeded", 20, phase="paired assets")
         return accepted
 
     source_bytes = (directory / "fixture.png").read_bytes()

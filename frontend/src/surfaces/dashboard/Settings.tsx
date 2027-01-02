@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
-import { Image as ImageIcon, Laptop, Loader2, Palette, RefreshCw, ShieldCheck } from "lucide-react";
+import { Image as ImageIcon, Palette, RefreshCw, ShieldCheck } from "lucide-react";
 import { useBrowserLanguage } from "@craft/i18n/react";
 import { Badge, Button, Card, Input, Label, Checkbox, Select } from "@/components/ui";
 import { AccountManager } from "@/components/AccountIdentity";
 import { AvatarEditorModal } from "@/components/AvatarEditorModal";
 import { UserAvatar, userInitials } from "@/components/UserAvatar";
-import { api, ApiError, type ApiLoginMethods, type ApiSession } from "@/lib/api";
+import { api, ApiError, type ApiLoginMethods } from "@/lib/api";
 import { artcraftNotice, startArtcraftSignIn, useArtcraftAvailability } from "@/lib/artcraft";
 import { useAuth } from "@/lib/auth";
 import { MONOGRAM_GRADIENTS, monogramGradientCss } from "@/lib/gradients";
@@ -16,6 +16,8 @@ import { useOrg } from "@/lib/org";
 import { ConnectedProviders } from "@/surfaces/providers/ConnectedProviders";
 import { EmailVerificationPrompt } from "@/surfaces/auth/EmailVerificationPrompt";
 import { useCraftSignInOptions } from "@/surfaces/auth/AuthCard";
+import { NoticeRow, type Notice } from "./SettingsNotice";
+import { SessionsCard } from "./SessionsCard";
 import { WorkspaceHeader, sectionLinkClass, sectionNavClass } from "./WorkspacePage";
 
 const settingsTabs = [
@@ -812,150 +814,4 @@ function LoginMethodsCard() {
       } : null)} />
     </Card>
   );
-}
-
-/* ── Sessions ── */
-
-function SessionsCard() {
-  const [sessions, setSessions] = useState<ApiSession[] | null>(null);
-  const [notice, setNotice] = useState<Notice>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    try {
-      const r = await api.listSessions();
-      setSessions(r.sessions);
-    } catch (err) {
-      setNotice({ tone: "err", text: err instanceof ApiError ? err.message : "Couldn't load sessions." });
-      setSessions([]);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const terminate = async (id: string) => {
-    setBusyId(id);
-    setNotice(null);
-    try {
-      await api.revokeSession(id);
-      await load();
-    } catch (err) {
-      setNotice({ tone: "err", text: err instanceof ApiError ? err.message : "Couldn't terminate that session." });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const terminateOthers = async () => {
-    setBusyId("others");
-    setNotice(null);
-    try {
-      await api.revokeOtherSessions();
-      await load();
-      setNotice({ tone: "ok", text: "All other sessions were signed out." });
-    } catch (err) {
-      setNotice({ tone: "err", text: err instanceof ApiError ? err.message : "Couldn't sign out other sessions." });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  return (
-    <Card className="p-6">
-      <div className="flex items-center justify-between">
-        <h3 className="font-display font-semibold">Sessions</h3>
-        <Button variant="outline" size="sm" onClick={terminateOthers} disabled={busyId !== null}>
-          {busyId === "others" ? "Signing out…" : "Sign out other sessions"}
-        </Button>
-      </div>
-      <p className="mt-1 text-sm text-muted">Everywhere you're currently signed in.</p>
-      <NoticeRow notice={notice} />
-
-      {sessions === null ? (
-        <div className="mt-4 flex items-center gap-2 text-sm text-muted">
-          <Loader2 className="h-4 w-4 animate-spin" /> Loading sessions…
-        </div>
-      ) : sessions.length === 0 ? (
-        <p className="mt-4 text-sm text-muted">No live sessions found.</p>
-      ) : (
-        <div className="mt-4 space-y-2">
-          {sessions.map((s) => (
-            <div
-              key={s.id}
-              className="flex items-center justify-between rounded-lg border border-border bg-surface2/40 px-4 py-3"
-            >
-              <div className="flex min-w-0 items-center gap-3">
-                <Laptop className="h-4 w-4 shrink-0 text-muted" />
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-sm font-medium text-fg">
-                    <span className="truncate">{describeAgent(s.user_agent)}</span>
-                    {s.this_device && <Badge tone="brand">this device</Badge>}
-                  </div>
-                  <div className="truncate text-xs text-muted">
-                    {s.ip ?? "unknown ip"} · signed in {shortDate(s.created_at)}
-                  </div>
-                </div>
-              </div>
-              {!s.this_device && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => terminate(s.id)}
-                  disabled={busyId !== null}
-                  className="shrink-0 border-rose-500/40 text-rose-500 hover:border-rose-500"
-                >
-                  {busyId === s.id ? "…" : "Terminate"}
-                </Button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </Card>
-  );
-}
-
-/* ── Small helpers ── */
-
-type Notice = { tone: "ok" | "err"; text: string } | null;
-
-function NoticeRow({ notice }: { notice: Notice }): ReactNode {
-  if (!notice) return null;
-  return (
-    <p
-      className={
-        notice.tone === "ok"
-          ? "mt-3 rounded-lg bg-emerald-500/10 px-3 py-2 text-sm text-emerald-500"
-          : "mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-500"
-      }
-    >
-      {notice.text}
-    </p>
-  );
-}
-
-function describeAgent(ua: string | null): string {
-  if (!ua) return "Unknown device";
-  if (ua.includes("iPhone")) return "iPhone";
-  if (ua.includes("Android")) return "Android";
-  if (ua.includes("Macintosh")) return uaBrowser(ua, "Mac");
-  if (ua.includes("Windows")) return uaBrowser(ua, "Windows");
-  if (ua.includes("Linux")) return uaBrowser(ua, "Linux");
-  return ua.slice(0, 48);
-}
-
-function uaBrowser(ua: string, os: string): string {
-  if (ua.includes("Edg/")) return `Edge on ${os}`;
-  if (ua.includes("Firefox/")) return `Firefox on ${os}`;
-  if (ua.includes("Chrome/")) return `Chrome on ${os}`;
-  if (ua.includes("Safari/")) return `Safari on ${os}`;
-  return os;
-}
-
-function shortDate(iso: string): string {
-  const d = new Date(iso);
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " +
-    d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
