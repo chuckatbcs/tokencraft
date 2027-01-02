@@ -58,6 +58,38 @@ test("signing out other devices works while the list is unavailable", async ({ p
   }
 });
 
+test("a pending sessions refresh cannot overwrite a later sign-out error", async ({ page }) => {
+  await mockWorkspace(page);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let changes = 0;
+  await page.route("**/v1/auth/sessions**", async route => {
+    if (route.request().method() === "DELETE") {
+      if (++changes === 1) return route.fulfill({ json: { ok: true } });
+      return route.fulfill({ status: 503, json: {
+        error: { code: "unavailable", message: "Sign-out temporarily unavailable" },
+      } });
+    }
+    if (changes) await pending;
+    return route.fulfill({ json: { sessions: [] } });
+  });
+  const panel = page.locator("#settings-security");
+  const signOut = panel.getByRole("button", { name: "Sign out other sessions" });
+  try {
+    await page.goto("/dashboard/user/settings?view=security");
+    await expect(panel.getByText("No live sessions found.")).toBeVisible();
+    await signOut.click();
+    await expect(panel.getByText("Loading sessions…")).toBeVisible();
+    await signOut.click();
+    await expect(panel.getByText("Sign-out temporarily unavailable")).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(panel.getByText("No live sessions found.")).toBeVisible();
+  await expect(panel.getByText("Sign-out temporarily unavailable")).toBeVisible();
+  await expect(panel.getByText("All other sessions were signed out.")).toHaveCount(0);
+});
+
 test("device settings preserve the current device and surface failed refreshes", async ({ page }) => {
   await mockWorkspace(page);
   const current = { id: "current", this_device: true, created_at: "2026-01-01T00:00:00Z", user_agent: "iPhone" };

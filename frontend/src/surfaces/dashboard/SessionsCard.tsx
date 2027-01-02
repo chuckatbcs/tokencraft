@@ -9,36 +9,46 @@ function useDeviceSessions() {
   const [notice, setNotice] = useState<Notice>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const generation = useRef(0);
+  // A later sign-out owns the notice even when a previous list is still useful.
+  const noticeGeneration = useRef(0);
 
   const load = useCallback(async (success?: string) => {
     const request = ++generation.current;
+    const message = ++noticeGeneration.current;
     setNotice(null);
     setSessions(null);
     try {
       const result = await api.listSessions();
       if (request !== generation.current) return;
       setSessions(result.sessions);
-      if (success) setNotice({ tone: "ok", text: success });
+      if (success && message === noticeGeneration.current) setNotice({ tone: "ok", text: success });
     } catch (err) {
       if (request !== generation.current) return;
       setSessions("failed");
+      if (message !== noticeGeneration.current) return;
       setNotice({ tone: "err", text: err instanceof ApiError ? err.message : "Couldn't load sessions." });
     }
   }, []);
 
   useEffect(() => {
     void load();
-    return () => { generation.current++; };
+    return () => {
+      generation.current++;
+      noticeGeneration.current++;
+    };
   }, [load]);
 
   async function terminate(id?: string) {
+    const action = ++noticeGeneration.current;
     setBusyId(id ?? "others");
     setNotice(null);
     try {
       const result = id === undefined ? await api.revokeOtherSessions() : await api.revokeSession(id);
+      if (action !== noticeGeneration.current) return;
       if (result?.ok !== true) throw new Error("Missing sign-out confirmation");
       void load(id === undefined ? "All other sessions were signed out." : undefined);
     } catch (err) {
+      if (action !== noticeGeneration.current) return;
       const fallback = id === undefined ? "Couldn't sign out other sessions." : "Couldn't terminate that session.";
       setNotice({ tone: "err", text: err instanceof ApiError ? err.message : fallback });
     } finally {
