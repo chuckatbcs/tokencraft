@@ -41,7 +41,13 @@ PLUGIN_FILES = {
     "fal": ("chat.mjs", "chat.test.mjs", "fal-webhooks.mjs", "models.mjs", "provider.mjs", "provider.test.mjs", "queue.mjs", "recraft-vector.catalog.example.json",
             "wan-seed.bindings.example.json", "wan-seed.catalog.example.json",
             "tenant-keys.mjs", "tenant-keys.test.mjs"),
-    "kinovi": ("provider.mjs", "provider.test.mjs", "queue.mjs", "tenant-keys.mjs", "tenant-keys.test.mjs"),
+    "kinovi": (
+        "models.mjs", "models/specs.mjs",
+        "models/alibaba/happyhorse.mjs", "models/alibaba/wan.mjs",
+        "models/byteplus/seedance.mjs", "models/byteplus/seedream.mjs",
+        "models/minimax/minimax-h3.mjs", "models/openai/gpt-image.mjs",
+        "provider.mjs", "provider.test.mjs", "queue.mjs", "tenant-keys.mjs", "tenant-keys.test.mjs",
+    ),
     "openrouter": ("proxy.mjs", "proxy.test.mjs"),
 }
 MEDIA_WORKER = "plugins/tools/media"

@@ -1,6 +1,14 @@
 # TokenCraft Kinovi plugin
 
-This service connects TokenCraft queued video to Kinovi's Seedance 2.0 task API. The sample offer is five-second, 16:9, 720p MP4 generation.
+This service connects TokenCraft queued video and image generation to Kinovi's task API. The sample catalog includes Seedance 2.0 MP4 video and GPT Image 2 image offers.
+
+## Supported models
+
+- **Video (`video/mp4`, ≤ 8 MiB)**: `seedance-20`, `seedance2-fast` (`480p`/`720p`), `seedance2.0-mini` (`480p`/`720p`), `seedance2-5`, `wan3.0-text-to-video`, `wan3.0-prime-text-to-video`, `happyhorse1.0` (`720p`/`1080p`), `minimax-h3-text-to-video` (`768p`, 4–15s)
+- **Image (`image/png` default, ≤ 2 MiB)**: `seedream-5.0-pro` (`png`/`jpeg`), `gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst` (`png`/`jpeg`/`webp`)
+
+Text-to-video and text-to-image only: `first_frame`, `source_image`, and base64 `assets` are rejected until presigned upload integration is added.
+
 
 ## Run locally
 

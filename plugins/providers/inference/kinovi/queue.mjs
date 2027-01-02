@@ -144,7 +144,14 @@ export async function queueServer({ state: statePath, token, provider, tenantKey
     if (refusal) return send(response, refusal.status, { error: refusal.error });
     const fingerprint = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     const reserved = await serialize(id, async () => {
-      const intent = { fingerprint, credentialTag, model: payload.model, createdAt: Date.now() };
+      const artifactSpec = provider.artifactSpec?.(job);
+      const intent = {
+        fingerprint,
+        credentialTag,
+        model: payload.model,
+        ...(artifactSpec?.mediaType && { mediaType: artifactSpec.mediaType }),
+        createdAt: Date.now(),
+      };
       // An unreadable receipt may belong to an already-submitted job.
       let recorded = await load(id).catch(() => null);
       if (recorded === undefined) {
@@ -217,23 +224,30 @@ export async function queueServer({ state: statePath, token, provider, tenantKey
     if (fetched.error) return send(response, 502, { error: 'unrecognized artifact origin' });
     const upstreamResponse = fetched.response;
     checkReadBackoff(upstreamResponse);
-    if (!upstreamResponse.ok || upstreamResponse.headers.get('content-type')?.split(';')[0] !== provider.mediaType
-        || !upstreamResponse.body) {
+    const policy = provider.artifactPolicy?.(job.model, job.mediaType) ?? {
+      mediaType: provider.mediaType,
+      maxBytes: provider.maxBytes,
+    };
+    const mediaType = upstreamResponse.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+    const length = upstreamResponse.headers.get('content-length');
+    if (!upstreamResponse.ok || !upstreamResponse.body || Number(length) > policy.maxBytes
+        || (mediaType !== policy.mediaType && !policy.mediaAliases?.includes(mediaType))) {
       cancelUnusedBody(upstreamResponse);
       return send(response, 502, { error: 'invalid upstream artifact' });
     }
     let bytes = 0;
-    response.writeHead(200, { ...baseHeaders, 'content-type': provider.mediaType });
+    response.writeHead(200, { ...baseHeaders, 'content-type': policy.mediaType });
     await pipeline(Readable.fromWeb(upstreamResponse.body), async function* (chunks) {
       for await (const chunk of chunks) {
         bytes += chunk.length;
-        if (bytes > provider.maxBytes) throw new Error('artifact exceeds limit');
+        if (bytes > policy.maxBytes) throw new Error('artifact exceeds limit');
         yield chunk;
       }
     }, response);
   }
 
-  return createServer(async (request, response) => {
+  const limits = { requestTimeout: 12_000, headersTimeout: 8_000, connectionsCheckingInterval: 1_000 };
+  return createServer(limits, async (request, response) => {
     if (monitor?.handle(request, response)) return;
     try {
       if (!authorize(request)) return send(response, 401, { error: 'unauthorized' });

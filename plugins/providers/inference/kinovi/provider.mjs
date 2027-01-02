@@ -1,7 +1,7 @@
 import { cancelUnusedBody, checkReadBackoff, readJson, submitUpstream, upstream } from './queue.mjs';
+import { legacyModel, maxVideoBytes, models } from './models.mjs';
 
-const legacyModel = 'seedance-20';
-const models = new Set([legacyModel, 'seedance2-fast', 'seedance2.0-mini', 'seedance2-5']);
+export { models };
 
 function creditQuantity(source) {
   if (!source || source.length > 48) return undefined;
@@ -23,14 +23,22 @@ export function kinovi({ origin, key, artifactOrigins }) {
   return {
     artifactOrigins,
     mediaType: 'video/mp4',
-    maxBytes: 8 * 1024 * 1024,
+    maxBytes: maxVideoBytes,
+    artifactSpec({ model: name, input }) {
+      const spec = models.get(name);
+      if (!spec) return undefined;
+      const mediaType = spec.resolveMediaType ? spec.resolveMediaType(input) : spec.mediaType;
+      return { mediaType };
+    },
+    artifactPolicy(name = legacyModel, mediaType) {
+      const spec = models.get(name);
+      if (!spec) return { mediaType: 'video/mp4', mediaAliases: [], maxBytes: maxVideoBytes };
+      return spec.artifactPolicy(mediaType);
+    },
     input({ model: name, input }) {
-      if (!models.has(name) || input?.kind !== 'video' || input.duration_seconds !== 5
-          || input.aspect_ratio !== '16:9' || input.resolution !== '720p'
-          || typeof input.prompt !== 'string' || !input.prompt.trim()
-          || Buffer.byteLength(input.prompt) > 2000 || input.first_frame || input.assets?.length) return undefined;
-      return { model: name, inputs: { prompt: input.prompt, duration: name === legacyModel ? '5' : 5,
-        outputResolution: '720p', aspectRatio: '16:9' }, autoFix: false };
+      const spec = models.get(name);
+      if (!spec || input?.kind !== spec.kind) return undefined;
+      return spec.build(name, input);
     },
     submit(body, delegated) {
       return submitUpstream(new URL('/api/v1/jobs/createTask', origin), `Bearer ${delegated ?? key}`, body, (result) => result.taskId);
@@ -49,11 +57,13 @@ export function kinovi({ origin, key, artifactOrigins }) {
         return value;
       });
       if (result.taskId !== id || result.model !== model) throw new Error('unexpected Kinovi task');
-      if (result.status === 'waiting') return { status: 'queued' };
-      if (result.status === 'generating') return { status: 'running' };
-      if (result.status === 'fail') return { status: 'failed' };
+      if (result.status === 'waiting' || result.status === 'queued') return { status: 'queued' };
+      if (result.status === 'generating' || result.status === 'running') return { status: 'running' };
+      if (result.status === 'fail' || result.status === 'failed') return { status: 'failed' };
       if (result.status !== 'success' || result.output?.length !== 1
-          || typeof result.output[0]?.url !== 'string') throw new Error('unexpected Kinovi video result');
+          || typeof result.output[0]?.url !== 'string' || !result.output[0].url) {
+        throw new Error('unexpected Kinovi result');
+      }
       const providerCharge = result.creditsUsed === undefined ? undefined : { unit: 'credit', quantity: result.creditsUsed };
       return { status: 'succeeded', files: [result.output[0].url], providerCharge };
     },
