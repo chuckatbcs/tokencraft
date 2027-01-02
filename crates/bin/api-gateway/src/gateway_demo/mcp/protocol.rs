@@ -53,10 +53,13 @@ struct ErrorBody {
 // Require an object at the transport boundary. Keep syntax errors separate
 // from valid JSON that cannot represent a single JSON-RPC request.
 fn request_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, (i32, &'static str)> {
-    match Json::<Value>::from_bytes(body) {
-        Ok(Json(Value::Object(fields))) => Ok(fields),
-        Ok(_) => Err((-32600, "Invalid request")),
-        Err(_) => Err((-32700, "Parse error")),
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let syntax_error = |_| (-32700, "Parse error");
+    let frame = Value::deserialize(&mut decoder).map_err(syntax_error)?;
+    decoder.end().map_err(syntax_error)?;
+    match frame {
+        Value::Object(fields) => Ok(fields),
+        _ => Err((-32600, "Invalid request")),
     }
 }
 

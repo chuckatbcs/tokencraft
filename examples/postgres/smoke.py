@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 from secrets import token_hex, token_urlsafe
 import subprocess
 import sys
@@ -87,7 +88,7 @@ EXPORT_HEADERS = (
 def export_headers(headers):
     for name in EXPORT_HEADERS:
         for value in headers.get_all(name, []):
-            if not value.isascii() or not value.isprintable():
+            if not re.fullmatch(r"[\x20-\x7e]{1,4096}", value):
                 raise ValueError("Invalid export metadata")
             yield name, value
 
@@ -135,6 +136,8 @@ def relay_live_export(origin):
                     release_retry.wait(timeout=8)
             self.send_response(status)
             for name, value in response_headers:
+                if "\r" in value or "\n" in value:
+                    raise ValueError("Multiline header")
                 self.send_header(name, value)
             self.send_header("Content-Length", str(size))
             self.send_header("Connection", "close")
