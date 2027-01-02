@@ -41,6 +41,13 @@ pub(super) struct Settings {
     read_only: bool,
 }
 
+#[derive(Clone, Copy)]
+enum WalletItem {
+    Topup,
+    Capture,
+    Release,
+}
+
 impl Settings {
     pub(super) fn load(console: &str, development: bool) -> anyhow::Result<Option<Arc<Self>>> {
         let origin = std::env::var("TOKENCRAFT_CRAFT_WALLET_ORIGIN").ok();
@@ -151,19 +158,40 @@ impl Settings {
     }
 
     fn request(&self, method: Method, path: &'static str) -> reqwest::RequestBuilder {
-        self.endpoint(method, path, &[])
-    }
-
-    // Only the trusted configuration supplies the origin. Dynamic identifiers
-    // are individual path segments, never relative URLs or routing prefixes.
-    fn endpoint(&self, method: Method, path: &'static str, segments: &[&str]) -> reqwest::RequestBuilder {
         let mut url = self.origin.clone();
         url.set_path(path);
-        url.path_segments_mut().expect("validated HTTP origin").extend(segments);
-        self.http
-            .request(method, url)
+        self.authorize(reqwest::Request::new(method, url))
+    }
+
+    fn authorize(&self, request: reqwest::Request) -> reqwest::RequestBuilder {
+        reqwest::RequestBuilder::from_parts(self.http.clone(), request)
             .bearer_auth(&self.key)
             .header("X-Craft-Client", "tokencraft")
+    }
+
+    // Choose the destination and operation before admitting one opaque identifier.
+    // Recheck the final address before attaching the service credential.
+    fn item_request(&self, item: WalletItem, id: &str) -> Option<reqwest::RequestBuilder> {
+        if !safe_receipt_segment(id) {
+            return None;
+        }
+        let (method, prefix, suffix) = match item {
+            WalletItem::Topup => (Method::GET, "/v1/topups", None),
+            WalletItem::Capture => (Method::POST, "/v2/holds", Some("capture")),
+            WalletItem::Release => (Method::POST, "/v2/holds", Some("release")),
+        };
+        let mut request = reqwest::Request::new(method, self.origin.clone());
+        let url = request.url_mut();
+        url.set_path(prefix);
+        url.path_segments_mut().ok()?.push(id).extend(suffix);
+        if url.origin() != self.origin.origin()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.path_segments()?.eq(prefix[1..].split('/').chain([id]).chain(suffix))
+        {
+            return None;
+        }
+        Some(self.authorize(request))
     }
 
     fn owner_request(&self, method: Method, path: &'static str, owner: &Owner) -> reqwest::RequestBuilder {
@@ -486,11 +514,9 @@ pub(super) async fn status(
     Path(id): Path<String>,
     Query(query): Query<ScopeQuery>,
 ) -> ApiResult<Json<TopupReceipt>> {
-    if !safe_receipt_segment(&id) {
-        return Err(ApiError::NotFound("Craft Wallet top-up not found.".into()));
-    }
+    let request = wallet.item_request(WalletItem::Topup, &id)
+        .ok_or_else(|| ApiError::NotFound("Craft Wallet top-up not found.".into()))?;
     let owner = owner(&state, auth, query).await?;
-    let request = wallet.endpoint(Method::GET, "/v1/topups", &[&id]);
     let mut receipt: TopupReceipt = wallet
         .billing_response(linked(request, &owner.user_id, &owner.linked_subject))
         .await?;

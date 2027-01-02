@@ -27,14 +27,20 @@ fn wallet_requests_preserve_the_configured_authority_and_route() {
         console: origin.clone(), origin: origin.clone(), key: String::new(),
         http: Client::new(), read_only: true,
     };
-    for id in ["topup_01", "order-2", "embedded/slash", "name?field", "part#two"] {
-        let req = wallet.endpoint(Method::GET, "/v1/topups", &[id]).build().unwrap();
+    for (item, method, path) in [
+        (WalletItem::Topup, Method::GET, "/v1/topups/ref_1"),
+        (WalletItem::Capture, Method::POST, "/v2/holds/ref_1/capture"),
+        (WalletItem::Release, Method::POST, "/v2/holds/ref_1/release"),
+    ] {
+        let req = wallet.item_request(item, "ref_1").unwrap().build().unwrap();
+        assert_eq!(req.method(), method);
         assert_eq!(req.url().origin(), origin.origin());
-        assert_eq!(req.url().path_segments().unwrap().count(), 3);
+        assert_eq!(req.url().path(), path);
         assert!(req.url().query().is_none() && req.url().fragment().is_none());
+        for invalid in ["", "embedded/slash", "name?field", "part#two", &"a".repeat(129)] {
+            assert!(wallet.item_request(item, invalid).is_none());
+        }
     }
-    let hold = wallet.endpoint(Method::POST, "/v2/holds", &["job-1", "release"]);
-    assert_eq!(hold.build().unwrap().url().path(), "/v2/holds/job-1/release");
 }
 
 #[tokio::test]
