@@ -53,9 +53,9 @@ struct ErrorBody {
 // Require an object at the transport boundary. Keep syntax errors separate
 // from valid JSON that cannot represent a single JSON-RPC request.
 fn request_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, (i32, &'static str)> {
-    match Json::<serde_json::Map<String, Value>>::from_bytes(body) {
-        Ok(Json(fields)) => Ok(fields),
-        Err(axum::extract::rejection::JsonRejection::JsonDataError(_)) => Err((-32600, "Invalid request")),
+    match Json::<Value>::from_bytes(body) {
+        Ok(Json(Value::Object(fields))) => Ok(fields),
+        Ok(_) => Err((-32600, "Invalid request")),
         Err(_) => Err((-32700, "Parse error")),
     }
 }
@@ -69,7 +69,7 @@ fn rpc_accepts_single_objects_and_distinguishes_invalid_frames() {
     for body in ["[]", "null", "42"] {
         assert_eq!(request_object(body.as_bytes()).unwrap_err().0, -32600);
     }
-    for body in ["{", "{} {}"] {
+    for body in ["{", "[", "{} {}"] {
         assert_eq!(request_object(body.as_bytes()).unwrap_err().0, -32700);
     }
 }
