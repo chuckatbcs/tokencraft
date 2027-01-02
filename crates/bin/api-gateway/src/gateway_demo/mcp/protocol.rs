@@ -50,6 +50,30 @@ struct ErrorBody {
     message: &'static str,
 }
 
+// Require an object at the transport boundary. Keep syntax errors separate
+// from valid JSON that cannot represent a single JSON-RPC request.
+fn request_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, (i32, &'static str)> {
+    match Json::<serde_json::Map<String, Value>>::from_bytes(body) {
+        Ok(Json(fields)) => Ok(fields),
+        Err(axum::extract::rejection::JsonRejection::JsonDataError(_)) => Err((-32600, "Invalid request")),
+        Err(_) => Err((-32700, "Parse error")),
+    }
+}
+
+#[test]
+fn rpc_accepts_single_objects_and_distinguishes_invalid_frames() {
+    let fields = request_object(br#"{"jsonrpc":"2.0","method":"ping","id":null}"#).unwrap();
+    assert_eq!(fields["method"], "ping");
+    assert_eq!(fields.get("id"), Some(&Value::Null));
+    assert!(!request_object(br#"{"method":"ping"}"#).unwrap().contains_key("id"));
+    for body in ["[]", "null", "42"] {
+        assert_eq!(request_object(body.as_bytes()).unwrap_err().0, -32600);
+    }
+    for body in ["{", "{} {}"] {
+        assert_eq!(request_object(body.as_bytes()).unwrap_err().0, -32700);
+    }
+}
+
 pub(super) async fn handle(
     State(state): State<AppState>,
     Extension(settings): Extension<SharedSettings>,
@@ -83,9 +107,9 @@ pub(super) async fn handle(
         Ok(grant) => grant,
         Err(error) => return error,
     };
-    let frame: Value = match serde_json::from_slice(&body) {
+    let frame = match request_object(&body) {
         Ok(frame) => frame,
-        Err(_) => return error(None, -32700, "Parse error"),
+        Err((code, message)) => return error(None, code, message),
     };
     let Some(method) = frame.get("method").and_then(Value::as_str) else {
         return error(None, -32600, "Invalid request");

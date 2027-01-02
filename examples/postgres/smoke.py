@@ -76,6 +76,22 @@ def execute(token, app):
     return receipt["id"]
 
 
+# Only export metadata consumed by the importer belongs on the local relay.
+EXPORT_HEADERS = (
+    "Content-Type", "Retry-After", "X-TokenCraft-Content-Sha256", "X-TokenCraft-Next-After",
+    "X-TokenCraft-Has-More", "X-TokenCraft-Schema-Version", "X-TokenCraft-Project",
+    "X-TokenCraft-Client-Ref", "X-TokenCraft-Publication-Pending", "X-TokenCraft-Feed-As-Of",
+)
+
+
+def export_headers(headers):
+    for name in EXPORT_HEADERS:
+        for value in headers.get_all(name, []):
+            if not value.isascii() or not value.isprintable():
+                raise ValueError("Invalid export metadata")
+            yield name, value
+
+
 @contextmanager
 def relay_live_export(origin):
     armed = Event()
@@ -99,7 +115,7 @@ def relay_live_export(origin):
                 reply = upstream.getresponse()
                 payload = reply.read()
                 status = reply.status
-                response_headers = reply.getheaders()
+                response_headers = list(export_headers(reply.headers))
             finally:
                 upstream.close()
             size = len(payload)
@@ -119,8 +135,7 @@ def relay_live_export(origin):
                     release_retry.wait(timeout=8)
             self.send_response(status)
             for name, value in response_headers:
-                if name.lower() not in {"connection", "content-length", "transfer-encoding", "date", "server"}:
-                    self.send_header(name, value)
+                self.send_header(name, value)
             self.send_header("Content-Length", str(size))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -138,6 +153,20 @@ def relay_live_export(origin):
             release_retry.set()
             server.shutdown()
             thread.join(timeout=5)
+
+
+def verify_export_headers():
+    headers = Message()
+    headers["Retry-After"] = "2"
+    headers["X-TokenCraft-Has-More"] = "true"
+    headers["Set-Cookie"] = "private"
+    assert dict(export_headers(headers)) == {"Retry-After": "2", "X-TokenCraft-Has-More": "true"}
+    headers["Content-Type"] = "text/plain\ninvalid"
+    try:
+        list(export_headers(headers))
+    except ValueError:
+        return
+    raise AssertionError("Relay accepted malformed metadata")
 
 
 def verify_retry_hints():
@@ -175,6 +204,7 @@ def main():
                AND to_regnamespace('export_smoke_app') IS NULL
                AND to_regclass('public.gateway_requests') IS NULL;""", {}
     ) == "t", "Point the smoke at a fresh disposable destination database."
+    verify_export_headers()
     verify_retry_hints()
     importer.postgres("""
         CREATE SCHEMA export_smoke_app;
