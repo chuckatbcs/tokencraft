@@ -21,6 +21,9 @@ use crate::{
     state::AppState,
 };
 
+#[cfg(test)]
+mod reader_contract;
+mod reads;
 mod settlement;
 #[cfg(test)]
 mod tests;
@@ -258,6 +261,8 @@ struct WalletEntry {
 #[derive(Deserialize, Serialize, ToSchema)]
 pub(super) struct WalletHistory {
     entries: Vec<WalletEntry>,
+    // An explicit null is the end of history. A missing field is contract drift.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     next: Option<String>,
 }
 
@@ -377,13 +382,7 @@ pub(super) async fn history(
         return Err(ApiError::BadRequest("Supply a valid wallet activity cursor.".into()));
     }
     let owner = owner(&state, auth, query.scope()).await?;
-    let mut history: WalletHistory = wallet.billing_response(query.page_request(&wallet, "/v2/wallet/history", &owner)?).await?;
-    for entry in &mut history.entries {
-        if entry.caller != "tokencraft" || !matches!(entry.kind.as_str(), "capture" | "job_refund") {
-            entry.reference = None;
-        }
-    }
-    Ok(Json(history))
+    Ok(Json(reads::history_page(&wallet, &owner, &query).await?))
 }
 
 #[utoipa::path(get, path = "/v1/billing/craft-wallet/topups", tag = "billing", params(WalletPageQuery),
@@ -525,5 +524,8 @@ pub(super) async fn linked_balance(
     user: &str,
     subject: &str,
 ) -> ApiResult<WalletBalance> {
-    wallet.billing_response(wallet.linked_request(Method::GET, "/v2/wallet", user, subject)).await
+    let balance: WalletBalance = wallet.billing_response(
+        wallet.linked_request(Method::GET, "/v2/wallet", user, subject),
+    ).await?;
+    balance.checked()
 }

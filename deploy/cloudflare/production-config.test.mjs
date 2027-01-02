@@ -24,10 +24,23 @@ test("the release manifest keeps the asset bytes and overrides edge revalidation
     assert.equal(input, request);
     return Response.json(release, { headers: { "Cache-Control": "public, max-age=0, must-revalidate" } });
   } };
-  const response = await releaseManifest(assets, request);
+  const gateway = "c".repeat(40);
+  const response = await releaseManifest(assets, request, gateway);
+  assert.equal(response.headers.get("TokenCraft-Gateway-Revision"), gateway);
   assert.equal(response.headers.get("Cache-Control"), "no-store");
   assert.equal(response.headers.get("Content-Type"), "application/json");
   assert.equal(await response.text(), JSON.stringify(release));
+});
+
+test("only a valid configured gateway revision can identify the manifest pairing", async () => {
+  for (const [status, configured] of [[200, "bad"], [200, undefined], [503, revision]]) {
+    const assets = { fetch: () => new Response("", {
+      status, headers: { "TokenCraft-Gateway-Revision": revision },
+    }) };
+    const response = await releaseManifest(assets, new Request("https://example.test/release.json"), configured);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.has("TokenCraft-Gateway-Revision"), false);
+  }
 });
 
 test("old bookmarks redirect to the fixed production origin and retain the path and query", async () => {

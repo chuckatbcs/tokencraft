@@ -46,6 +46,12 @@ Follow the [design system](frontend/design-system.md) for any change under `fron
 - When changing configuration, check defaults and validation in each process that consumes it. Update the corresponding examples and document prerequisites, rollout order, and any impact on existing installations.
 - Update docs where a command, contract, or supported behavior changes. Keep recurring operating and contribution instructions with the relevant code or guide. Record one-off results and feature proposals in the associated issue or pull request. Keep examples runnable from the checkout or package named in the guide.
 
+## Shared commands
+
+Run `make doctor` to inspect the toolchain and locked workspace. `make check` runs the release guard tests offline. `make test` uses the same locked launcher, mapping, payment, enum and Rust SDK suites as CI. `make verify` runs both and checks monitoring. Gateway, provider and UI work still needs the focused checks below and the full hosted jobs.
+
+Use `make smoke` for the public TokenCraft readiness and release checks in JSON. It reads the checker in a trusted sibling checkout of [craft-service-infrastructure](https://github.com/storytold/craft-service-infrastructure). Set `CRAFT_INFRA` to override the checkout path. `make release` prints the production procedure and never deploys. Neither command runs during local verification.
+
 ## Verify the change
 
 Select checks for the affected path and use the [CI workflow](.github/workflows/ci.yml) for prerequisites and integration commands. Extend an existing test when it can demonstrate the change. Add a focused regression test when existing coverage misses the failure.
@@ -62,3 +68,7 @@ Select checks for the affected path and use the [CI workflow](.github/workflows/
 | Interactive backend design | `python3 -B -m unittest discover -s scripts -p test_design_contract.py` |
 
 Review the final diff and run `git diff --check`. Report the checks you ran and any relevant checks you could not run.
+
+For changes to the billing reader, run `make test-wallet` with a migrated local SQLx compile database and a trusted sibling craft-wallet checkout with Node 24 dependencies installed. Override `CRAFT_WALLET_ROOT` for a different location. The test owns its loopback server and in-memory ledger. Normal CI also tests malformed amounts, missing fields, cursor drift and ownership headers without requiring sibling access.
+
+The gateway keeps input fingerprinting and quote encoding in `gateway_demo/requests/intent.rs`. Preserve tuple order, tags and the original input before clipping. Admission in `requests.rs` owns authorization, locking, replay and the database transaction.

@@ -411,3 +411,7 @@ if metadata.phase == ContentPhase::Archived {
 ```
 
 A cold object can return HTTP 409 with `archive_retrieval_required`. A project administrator can start a restore in Requests. Call `content_metadata` again to check its progress. Artifact downloads read from the configured gateway and verify the saved byte length and SHA-256. [Retention and restore guide](../../docs/chat-history.md)
+
+## Maintaining the client
+
+Keep route construction and endpoint-specific receipt validation in `src/client.rs`. The HTTP transport in `src/client/transport.rs` owns request construction, authentication, response decoding and deadlines. Retry policy in `src/client/retry.rs` owns attempt limits, backoff and parsing of server hints. New operations get one attempt unless they explicitly support replay. Run `cargo test --locked -p tokencraft_sdk` from the workspace root to verify the public wire fixtures.
