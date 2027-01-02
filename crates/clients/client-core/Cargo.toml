@@ -10,4 +10,6 @@ reqwest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 money.workspace = true
-tracing.workspace = true
+
+[lints.rust]
+unused_crate_dependencies = "deny"
