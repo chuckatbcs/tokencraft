@@ -4,6 +4,7 @@ from contextlib import redirect_stderr
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -235,6 +236,45 @@ class NativeBinaryVersionsTest(unittest.TestCase):
                         smoke_package(archive, package.name, pg_bin=None)
                     write_binary(name, revision)
 
+
+class PackagedKinoviImportTest(unittest.TestCase):
+    def test_packaged_kinovi_provider_imports_every_shipped_model(self):
+        inference = "plugins/providers/inference/"
+        assets = native_package.package_assets()
+        packaged = sorted(
+            path for path in assets
+            if path.startswith(inference + "kinovi/")
+            or (path.startswith(inference) and path.count("/") == 3)
+        )
+        self.assertIn(inference + "kinovi/provider.mjs", packaged)
+
+        with TemporaryDirectory() as directory:
+            package = Path(directory)
+            for relative in packaged:
+                destination = package / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(assets[relative].read_bytes())
+            loaded = self._import_models(package / inference / "kinovi" / "provider.mjs")
+
+        source = native_package.ROOT / inference / "kinovi" / "provider.mjs"
+        expected = self._import_models(source)
+        self.assertGreater(len(expected), 0)
+        self.assertEqual(loaded, expected)
+
+    def _import_models(self, provider):
+        script = "\n".join([
+            "import { pathToFileURL } from 'node:url';",
+            "const provider = await import(pathToFileURL(process.argv[1]).href);",
+            "const names = [...provider.models.keys()].sort();",
+            "if (names.length === 0) throw new Error('packaged Kinovi provider loaded no models');",
+            "process.stdout.write(JSON.stringify(names));",
+        ])
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script, str(provider)],
+            check=False, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
 
 if __name__ == "__main__":
     unittest.main()

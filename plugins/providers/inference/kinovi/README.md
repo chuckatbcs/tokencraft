@@ -1,6 +1,16 @@
 # TokenCraft Kinovi plugin
 
-This service connects TokenCraft queued video to Kinovi's Seedance 2.0 task API. For a five-second, 16:9, 720p MP4 request, set matching video constraints and a per-second rate in your operator catalog.
+This service connects TokenCraft to Kinovi's task API for text-to-video and text-to-image requests. The [model registry](models.mjs) lists the supported upstream IDs. Configure the offers and rates separately in your operator catalog.
+
+## Supported models
+
+| Output | Models | Constraints |
+| --- | --- | --- |
+| MP4 video up to 8 MiB | `seedance-20`, `seedance2-fast`, `seedance2.0-mini`, `seedance2-5` | The fast and mini variants support 480p and 720p. |
+| MP4 video up to 8 MiB | `wan3.0-text-to-video`, `wan3.0-prime-text-to-video`, `happyhorse1.0`, `minimax-h3-text-to-video` | HappyHorse supports 720p and 1080p. MiniMax H3 accepts 4–15 seconds at 768p. |
+| Images up to 2 MiB | `seedream-5.0-pro`, `gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst` | PNG is the default. Seedream also supports JPEG. Check each [GPT Image model](models/openai/gpt-image.mjs) for JPEG and WebP support. |
+
+The connector rejects `first_frame`, `source_image` and base64 `assets`. Use a text prompt without input media.
 
 ## Run locally
 
@@ -13,7 +23,7 @@ npm start
 
 The listener defaults to `127.0.0.1:4023`. Set `PORT` to override it. Keep `.state/` or set `TOKENCRAFT_PLUGIN_STATE` to a persistent directory with mode `0700` on a filesystem that supports hard links and atomic renames. Point to the directory itself. Run one process with its own state directory per binding.
 
-Copy the [example binding](bindings.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). Create a `connector_queue` offer in your own catalog with provider `kinovi`. Use a supported upstream ID, declare its verified capabilities and set your reviewed rates. Set the same service token on the gateway and plugin. Keep `KINOVI_KEY` in the plugin environment.
+Copy the [example binding](bindings.example.json) into your [TokenCraft profile](../README.md#start-a-plugin). Use the [synthetic example](../../../../examples/connector/catalog.json) as a template for a `connector_queue` offer with provider `kinovi` in your own catalog. Use a supported upstream ID, declare its verified capabilities and set your reviewed rates. Set the same service token on the gateway and plugin. Keep `KINOVI_KEY` in the plugin environment.
 
 The plugin publishes a complete submission intent before contacting Kinovi and saves the task handle before acknowledging the gateway. The example binding enables [receipt lookup](../../../../docs/provider-connectors.md#recover-a-lost-submission-receipt) for saved jobs whose gateway acknowledgement was lost. A task without a confirmed supplier handle remains in reconciliation. The loopback tests cover task creation, an interrupted write, result polling, restart and file retrieval. Verify the API contract and artifact origin with your Kinovi account before a live rollout.
 

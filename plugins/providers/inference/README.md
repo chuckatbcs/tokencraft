@@ -8,7 +8,7 @@ When adding model support, include connector code, setup instructions and tests 
 | --- | --- | --- | --- |
 | [fal](fal/README.md) | Image, video, audio, and 3D generation | `127.0.0.1:4021` | `connector_queue` |
 | [fal chat](fal/README.md#stream-chat) | Chat completions with JSON or SSE | `127.0.0.1:4024` | `openai_compatible_chat` |
-| [Kinovi](kinovi/README.md) | Seedance video generation | `127.0.0.1:4023` | `connector_queue` |
+| [Kinovi](kinovi/README.md) | Text-to-image and text-to-video generation | `127.0.0.1:4023` | `connector_queue` |
 | [OpenAI Batch](openai-batch/README.md) | Provider-native asynchronous Chat Completions | `127.0.0.1:4024` | `connector_queue` |
 | [Exa Search](exa-search/README.md) | Scoped indexed web search with reviewed domains | `127.0.0.1:4027` | `connector_queue` |
 | [Exa Web Fetch](exa-search/README.md#configure-cached-page-fetch) | Cached text from one reviewed public page | `127.0.0.1:4028` | `connector_queue` |

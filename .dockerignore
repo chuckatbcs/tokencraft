@@ -147,6 +147,14 @@
 !plugins/providers/inference/kinovi/bindings.example.json
 !plugins/providers/inference/kinovi/index.mjs
 !plugins/providers/inference/kinovi/package.json
+!plugins/providers/inference/kinovi/models.mjs
+!plugins/providers/inference/kinovi/models/specs.mjs
+!plugins/providers/inference/kinovi/models/alibaba/happyhorse.mjs
+!plugins/providers/inference/kinovi/models/alibaba/wan.mjs
+!plugins/providers/inference/kinovi/models/byteplus/seedance.mjs
+!plugins/providers/inference/kinovi/models/byteplus/seedream.mjs
+!plugins/providers/inference/kinovi/models/minimax/minimax-h3.mjs
+!plugins/providers/inference/kinovi/models/openai/gpt-image.mjs
 !plugins/providers/inference/kinovi/provider.mjs
 !plugins/providers/inference/kinovi/provider.test.mjs
 !plugins/providers/inference/kinovi/queue.mjs

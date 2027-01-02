@@ -334,3 +334,316 @@ test('maps queued work, persists the handle on restart, and fetches artifact byt
     await rm(state, { recursive: true });
   }
 });
+
+test('validates pinned video model contracts and rejects unsupported options', () => {
+  const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
+
+  assert.deepEqual(
+    provider.input({
+      model: 'seedance-20',
+      input: { kind: 'video', prompt: 'sunrise', duration_seconds: 10, aspect_ratio: '9:16', resolution: '1080p', output: { seed: 42 } },
+    }),
+    { model: 'seedance-20', inputs: { prompt: 'sunrise', duration: '10', outputResolution: '1080p', aspectRatio: '9:16', seed: 42 }, autoFix: false },
+  );
+
+  // seedance2-fast only supports 480p and 720p
+  assert.equal(
+    provider.input({ model: 'seedance2-fast', input: { kind: 'video', prompt: 'fast', duration_seconds: 5, aspect_ratio: '16:9', resolution: '1080p' } }),
+    undefined,
+  );
+  assert.deepEqual(
+    provider.input({ model: 'seedance2-fast', input: { kind: 'video', prompt: 'fast', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p' } }),
+    { model: 'seedance2-fast', inputs: { prompt: 'fast', duration: 5, outputResolution: '720p', aspectRatio: '16:9' }, autoFix: false },
+  );
+
+  // wan3.0 rejects 21:9 and seed > INT32_MAX
+  assert.equal(
+    provider.input({ model: 'wan3.0-text-to-video', input: { kind: 'video', prompt: 'wan', duration_seconds: 5, aspect_ratio: '21:9', resolution: '720p' } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'wan3.0-text-to-video', input: { kind: 'video', prompt: 'wan', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p', output: { seed: 2147483648 } } }),
+    undefined,
+  );
+  assert.deepEqual(
+    provider.input({ model: 'wan3.0-prime-text-to-video', input: { kind: 'video', prompt: 'wan', duration_seconds: 6, aspect_ratio: '16:9', resolution: '1080p', output: { seed: 2147483647 } } }),
+    { model: 'wan3.0-prime-text-to-video', inputs: { prompt: 'wan', duration: 6, outputResolution: '1080p', aspectRatio: '16:9', seed: 2147483647 }, autoFix: false },
+  );
+
+  // happyhorse1.0 sets happyhorseMode: 't2v' and enforces 720p|1080p and signed 32-bit seed
+  assert.equal(
+    provider.input({ model: 'happyhorse1.0', input: { kind: 'video', prompt: 'horse', duration_seconds: 5, aspect_ratio: '16:9', resolution: '480p' } }),
+    undefined,
+  );
+  assert.deepEqual(
+    provider.input({ model: 'happyhorse1.0', input: { kind: 'video', prompt: 'horse', duration_seconds: 5, aspect_ratio: '16:9', resolution: '1080p', output: { seed: 7 } } }),
+    { model: 'happyhorse1.0', inputs: { prompt: 'horse', duration: 5, outputResolution: '1080p', aspectRatio: '16:9', happyhorseMode: 't2v', seed: 7 }, autoFix: false },
+  );
+
+  // minimax-h3 uses resolution: '768p', duration 4..15, and rejects seed
+  assert.deepEqual(
+    provider.input({ model: 'minimax-h3-text-to-video', input: { kind: 'video', prompt: 'mini', duration_seconds: 6, aspect_ratio: '16:9', resolution: '768p' } }),
+    { model: 'minimax-h3-text-to-video', inputs: { prompt: 'mini', duration: 6, resolution: '768p', aspectRatio: '16:9' }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'minimax-h3-text-to-video', input: { kind: 'video', prompt: 'mini', duration_seconds: 3, aspect_ratio: '16:9', resolution: '768p' } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'minimax-h3-text-to-video', input: { kind: 'video', prompt: 'mini', duration_seconds: 6, aspect_ratio: '16:9', resolution: '768p', output: { seed: 1 } } }),
+    undefined,
+  );
+
+  // Rejects unpinned slugs, first_frame, base64 assets, and unknown output keys
+  assert.equal(provider.input({ model: 'unpinned-model', input: { kind: 'video', prompt: 'x', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p' } }), undefined);
+  assert.equal(provider.input({ model: 'seedance-20', input: { kind: 'video', prompt: 'x', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p', first_frame: { media_type: 'image/png', data_base64: 'AQID' } } }), undefined);
+  assert.equal(provider.input({ model: 'seedance-20', input: { kind: 'video', prompt: 'x', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p', assets: [{ kind: 'image', media_type: 'image/png', data_base64: 'AQID' }] } }), undefined);
+  assert.equal(provider.input({ model: 'seedance-20', input: { kind: 'video', prompt: 'x', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p', output: { unknown: 1 } } }), undefined);
+});
+
+test('accepts output.format === mp4 on Seedance presets and rejects unsupported video formats', () => {
+  const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
+  const presets = [
+    { model: 'seedance-20', resolution: '720p', duration: '5' },
+    { model: 'seedance2-fast', resolution: '720p', duration: 5 },
+    { model: 'seedance2.0-mini', resolution: '480p', duration: 5 },
+    { model: 'seedance2-5', resolution: '720p', duration: 5 },
+  ];
+  for (const { model, resolution, duration } of presets) {
+    assert.deepEqual(
+      provider.input({
+        model,
+        input: { kind: 'video', prompt: 'mp4 check', duration_seconds: 5, aspect_ratio: '16:9', resolution, output: { format: 'mp4' } },
+      }),
+      {
+        model,
+        inputs: { prompt: 'mp4 check', duration, outputResolution: resolution, aspectRatio: '16:9' },
+        autoFix: false,
+      },
+      model + ' should accept output.format === mp4',
+    );
+    assert.equal(
+      provider.input({
+        model,
+        input: { kind: 'video', prompt: 'mp4 check', duration_seconds: 5, aspect_ratio: '16:9', resolution, output: { format: 'webm' } },
+      }),
+      undefined,
+      model + ' should reject unsupported output.format',
+    );
+  }
+  assert.deepEqual(
+    provider.input({
+      model: 'minimax-h3-text-to-video',
+      input: { kind: 'video', prompt: 'mp4 check', duration_seconds: 6, aspect_ratio: '16:9', resolution: '768p', output: { format: 'mp4' } },
+    }),
+    {
+      model: 'minimax-h3-text-to-video',
+      inputs: { prompt: 'mp4 check', duration: 6, resolution: '768p', aspectRatio: '16:9' },
+      autoFix: false,
+    },
+  );
+  assert.equal(
+    provider.input({
+      model: 'minimax-h3-text-to-video',
+      input: { kind: 'video', prompt: 'mp4 check', duration_seconds: 6, aspect_ratio: '16:9', resolution: '768p', output: { format: 'webm' } },
+    }),
+    undefined,
+  );
+});
+
+test('enforces documented Kinovi video duration bounds through provider.input', () => {
+  const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
+  const cases = [
+    { model: 'seedance-20', resolution: '720p', min: 4, max: 15, duration: (value) => String(value) },
+    { model: 'seedance2-fast', resolution: '720p', min: 4, max: 15, duration: (value) => value },
+    { model: 'seedance2.0-mini', resolution: '480p', min: 4, max: 15, duration: (value) => value },
+    { model: 'seedance2-5', resolution: '720p', min: 4, max: 30, duration: (value) => value },
+    { model: 'wan3.0-text-to-video', resolution: '720p', min: 2, max: 30, duration: (value) => value },
+    { model: 'wan3.0-prime-text-to-video', resolution: '1080p', min: 2, max: 30, duration: (value) => value },
+    { model: 'happyhorse1.0', resolution: '720p', min: 3, max: 15, duration: (value) => value },
+    { model: 'minimax-h3-text-to-video', resolution: '768p', min: 4, max: 15, duration: (value) => value },
+  ];
+
+  for (const { model, resolution, min, max, duration } of cases) {
+    const request = (duration_seconds) => ({
+      model,
+      input: { kind: 'video', prompt: 'duration bounds', duration_seconds, aspect_ratio: '16:9', resolution },
+    });
+    for (const accepted of [min, max]) {
+      const built = provider.input(request(accepted));
+      assert.equal(built?.inputs.duration, duration(accepted), model + ' should accept ' + accepted + 's');
+    }
+    for (const rejected of [min - 1, max + 1]) {
+      assert.equal(provider.input(request(rejected)), undefined, model + ' should reject ' + rejected + 's');
+    }
+  }
+});
+
+test('validates pinned image model contracts and maps TokenCraft OutputOptions accurately', () => {
+  const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
+
+  // seedream-5.0-pro defaults to png, supports jpeg, rejects webp/seed/count!=1/preview
+  assert.deepEqual(
+    provider.input({ model: 'seedream-5.0-pro', input: { kind: 'image', prompt: 'a cat', count: 1, aspect_ratio: '3:2' } }),
+    { model: 'seedream-5.0-pro', inputs: { prompt: 'a cat', aspectRatio: '3:2', outputFormat: 'png' }, autoFix: false },
+  );
+  assert.equal(provider.input({ model: 'seedream-5.0-pro', input: { kind: 'image', prompt: 'a cat', count: 2, aspect_ratio: '1:1' } }), undefined);
+  assert.equal(provider.input({ model: 'seedream-5.0-pro', input: { kind: 'image', prompt: 'a cat', count: 1, aspect_ratio: '1:1', preview: true } }), undefined);
+  assert.equal(provider.input({ model: 'seedream-5.0-pro', input: { kind: 'image', prompt: 'a cat', count: 1, aspect_ratio: '1:1', output: { format: 'webp' } } }), undefined);
+  assert.equal(provider.input({ model: 'seedream-5.0-pro', input: { kind: 'image', prompt: 'a cat', count: 1, aspect_ratio: '1:1', output: { seed: 1 } } }), undefined);
+
+  // gpt-image-2 maps standard -> medium, allows opaque only, allows output_compression only on jpeg/webp
+  assert.deepEqual(
+    provider.input({
+      model: 'gpt-image-2',
+      input: { kind: 'image', prompt: 'logo', count: 1, aspect_ratio: '1:1', output: { format: 'jpeg', quality: 'standard', background: 'opaque', output_compression: 85, seed: 99 } },
+    }),
+    { model: 'gpt-image-2', inputs: { prompt: 'logo', aspectRatio: '1:1', outputFormat: 'jpeg', quality: 'medium', background: 'opaque', outputCompression: 85, seed: 99 }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'gpt-image-2', input: { kind: 'image', prompt: 'logo', count: 1, aspect_ratio: '1:1', output: { background: 'transparent' } } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'gpt-image-2', input: { kind: 'image', prompt: 'logo', count: 1, aspect_ratio: '1:1', output: { format: 'png', output_compression: 80 } } }),
+    undefined,
+  );
+
+  // gpt-image-2.5-flare supports transparent on png/webp but rejects transparent on jpeg
+  assert.deepEqual(
+    provider.input({
+      model: 'gpt-image-2.5-flare',
+      input: { kind: 'image', prompt: 'icon', count: 1, aspect_ratio: '2:3', output: { format: 'webp', quality: 'high', background: 'transparent', output_compression: 90 } },
+    }),
+    { model: 'gpt-image-2.5-flare', inputs: { prompt: 'icon', aspectRatio: '2:3', outputFormat: 'webp', quality: 'high', background: 'transparent', outputCompression: 90 }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'gpt-image-2.5-sunburst', input: { kind: 'image', prompt: 'icon', count: 1, aspect_ratio: '1:1', output: { format: 'jpeg', background: 'transparent' } } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'gpt-image-2', input: { kind: 'image', prompt: 'logo', count: 1, aspect_ratio: '1:1', first_frame: { media_type: 'image/png', data_base64: 'AQID' } } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'gpt-image-2', input: { kind: 'image', prompt: 'logo', count: 1, aspect_ratio: '1:1', source_image: { media_type: 'image/png', data_base64: 'AQID' } } }),
+    undefined,
+  );
+});
+
+test('enforces per-model image artifact MIME type, image/jpg alias, and 2 MiB size limit', { timeout: 5000 }, async (t) => {
+  const state = await mkdtemp(join(tmpdir(), 'tokencraft-kinovi-img-'));
+  let artifactContentType = 'image/jpg';
+  let artifactBody = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+  let artifactContentLength;
+
+  const vendor = createServer(async (request, response) => {
+    if (request.url === submitPath) {
+      const body = await readJson(request);
+      assert.equal(body.model, 'seedream-5.0-pro');
+      assert.equal(body.inputs.outputFormat, 'jpeg');
+      return send(response, 200, { taskId: 'img-task' });
+    }
+    if (request.url === '/api/v1/jobs/recordInfo?taskId=img-task') {
+      return send(response, 200, { taskId: 'img-task', model: 'seedream-5.0-pro', status: 'success', output: [{ url: `${vendorOrigin}/image.jpg` }] });
+    }
+    if (request.url === '/image.jpg') {
+      response.writeHead(200, {
+        'content-type': artifactContentType,
+        ...(artifactContentLength !== undefined && { 'content-length': String(artifactContentLength) }),
+      });
+      return response.end(artifactBody);
+    }
+    return send(response, 404, { error: 'not found' });
+  });
+  const vendorOrigin = await listen(vendor);
+  const plugin = await queueServer({
+    state,
+    token: 'test-gateway-key',
+    provider: kinovi({ origin: `${vendorOrigin}/`, key: 'test-vendor-key', artifactOrigins: [vendorOrigin] }),
+  });
+  const pluginOrigin = await listen(plugin);
+  t.after(async () => {
+    await Promise.all([close(plugin), close(vendor)]);
+    await rm(state, { recursive: true });
+  });
+
+  const headers = { authorization: 'Bearer test-gateway-key', 'content-type': 'application/json', 'idempotency-key': 'img-job-1' };
+  const submit = await fetch(`${pluginOrigin}/v1/jobs`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      version: 1,
+      request_id: 'img-job-1',
+      model: 'seedream-5.0-pro',
+      input: { kind: 'image', prompt: 'sunset', count: 1, aspect_ratio: '1:1', output: { format: 'jpeg' } },
+    }),
+  });
+  assert.equal(submit.status, 200);
+
+  // image/jpg alias normalizes to canonical image/jpeg
+  const okArtifact = await fetch(`${pluginOrigin}/v1/jobs/img-job-1/artifacts/0`, { headers: { authorization: 'Bearer test-gateway-key' } });
+  assert.equal(okArtifact.status, 200);
+  assert.equal(okArtifact.headers.get('content-type'), 'image/jpeg');
+  assert.deepEqual(Buffer.from(await okArtifact.arrayBuffer()), artifactBody);
+
+  // Mismatched MIME type (png when jpeg was requested) is rejected with 502
+  artifactContentType = 'image/png';
+  const wrongMime = await fetch(`${pluginOrigin}/v1/jobs/img-job-1/artifacts/0`, { headers: { authorization: 'Bearer test-gateway-key' } });
+  assert.equal(wrongMime.status, 502);
+
+  // Content-Length > 2 MiB is rejected upfront with 502
+  artifactContentType = 'image/jpeg';
+  artifactContentLength = 2 * 1024 * 1024 + 1;
+  const tooLargeHeader = await fetch(`${pluginOrigin}/v1/jobs/img-job-1/artifacts/0`, { headers: { authorization: 'Bearer test-gateway-key' } });
+  assert.equal(tooLargeHeader.status, 502);
+});
+
+test('aborts chunked image artifact stream exceeding 2 MiB without Content-Length', { timeout: 5000 }, async (t) => {
+  const state = await mkdtemp(join(tmpdir(), 'tokencraft-kinovi-chunked-'));
+  const chunk = Buffer.alloc(512 * 1024, 0xaa);
+  const vendor = createServer(async (request, response) => {
+    if (request.url === submitPath) {
+      return send(response, 200, { taskId: 'chunked-img-task' });
+    }
+    if (request.url === '/api/v1/jobs/recordInfo?taskId=chunked-img-task') {
+      return send(response, 200, { taskId: 'chunked-img-task', model: 'seedream-5.0-pro', status: 'success', output: [{ url: `${vendorOrigin}/stream.jpg` }] });
+    }
+    if (request.url === '/stream.jpg') {
+      response.writeHead(200, { 'content-type': 'image/jpeg' });
+      for (let i = 0; i < 5; i += 1) {
+        if (!response.writable) break;
+        response.write(chunk);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      return response.end();
+    }
+    return send(response, 404, { error: 'not found' });
+  });
+  const vendorOrigin = await listen(vendor);
+  const plugin = await queueServer({
+    state,
+    token: 'test-gateway-key',
+    provider: kinovi({ origin: `${vendorOrigin}/`, key: 'test-vendor-key', artifactOrigins: [vendorOrigin] }),
+  });
+  const pluginOrigin = await listen(plugin);
+  t.after(async () => {
+    await Promise.all([close(plugin), close(vendor)]);
+    await rm(state, { recursive: true });
+  });
+
+  const submit = await fetch(`${pluginOrigin}/v1/jobs`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer test-gateway-key', 'content-type': 'application/json', 'idempotency-key': 'chunked-img-1' },
+    body: JSON.stringify({
+      version: 1,
+      request_id: 'chunked-img-1',
+      model: 'seedream-5.0-pro',
+      input: { kind: 'image', prompt: 'sunset', count: 1, aspect_ratio: '1:1', output: { format: 'jpeg' } },
+    }),
+  });
+  assert.equal(submit.status, 200);
+
+  const response = await fetch(`${pluginOrigin}/v1/jobs/chunked-img-1/artifacts/0`, { headers: { authorization: 'Bearer test-gateway-key' } });
+  await assert.rejects(response.arrayBuffer());
+});
