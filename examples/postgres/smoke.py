@@ -78,19 +78,29 @@ def execute(token, app):
 
 
 # Only export metadata consumed by the importer belongs on the local relay.
-EXPORT_HEADERS = (
-    "Content-Type", "Retry-After", "X-TokenCraft-Content-Sha256", "X-TokenCraft-Next-After",
-    "X-TokenCraft-Has-More", "X-TokenCraft-Schema-Version", "X-TokenCraft-Project",
-    "X-TokenCraft-Client-Ref", "X-TokenCraft-Publication-Pending", "X-TokenCraft-Feed-As-Of",
-)
+EXPORT_HEADERS = {
+    "Content-Type": r"application/[a-z0-9.+-]+(?:; charset=utf-8)?",
+    "Retry-After": r"[0-9]{1,10}",
+    "X-TokenCraft-Content-Sha256": r"[0-9a-f]{64}",
+    "X-TokenCraft-Next-After": r"evt_[A-Za-z0-9_-]{1,128}",
+    "X-TokenCraft-Has-More": r"true|false",
+    "X-TokenCraft-Schema-Version": r"[0-9]{1,5}",
+    "X-TokenCraft-Project": r"[A-Za-z0-9_-]{1,128}",
+    "X-TokenCraft-Client-Ref": r"[A-Za-z0-9_-]{0,128}",
+    "X-TokenCraft-Publication-Pending": r"true|false",
+    "X-TokenCraft-Feed-As-Of": r"[0-9T:.+Z-]{1,64}",
+}
 
 
 def export_headers(headers):
-    for name in EXPORT_HEADERS:
-        for value in headers.get_all(name, []):
-            if not re.fullmatch(r"[\x20-\x7e]{1,4096}", value):
-                raise ValueError("Invalid export metadata")
-            yield name, value
+    for name, pattern in EXPORT_HEADERS.items():
+        values = headers.get_all(name, [])
+        if not values:
+            continue
+        match = re.fullmatch(pattern, values[0])
+        if not match or len(values) != 1:
+            raise ValueError("Invalid export metadata")
+        yield name, match.group()
 
 
 @contextmanager
@@ -136,8 +146,6 @@ def relay_live_export(origin):
                     release_retry.wait(timeout=8)
             self.send_response(status)
             for name, value in response_headers:
-                if "\r" in value or "\n" in value:
-                    raise ValueError("Multiline header")
                 self.send_header(name, value)
             self.send_header("Content-Length", str(size))
             self.send_header("Connection", "close")
@@ -164,12 +172,19 @@ def verify_export_headers():
     headers["X-TokenCraft-Has-More"] = "true"
     headers["Set-Cookie"] = "private"
     assert dict(export_headers(headers)) == {"Retry-After": "2", "X-TokenCraft-Has-More": "true"}
-    headers["Content-Type"] = "text/plain\ninvalid"
-    try:
-        list(export_headers(headers))
-    except ValueError:
-        return
-    raise AssertionError("Relay accepted malformed metadata")
+    for name, value in [
+        ("Content-Type", "application/json\ninvalid"),
+        ("X-TokenCraft-Project", "bad\rvalue"),
+        ("Retry-After", "3"),  # Ambiguous duplicate.
+    ]:
+        invalid = Message()
+        invalid["Retry-After"] = "2"
+        invalid[name] = value
+        try:
+            list(export_headers(invalid))
+        except ValueError:
+            continue
+        raise AssertionError("Relay accepted malformed metadata")
 
 
 def verify_retry_hints():
