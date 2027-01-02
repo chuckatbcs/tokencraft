@@ -5,6 +5,7 @@ import {
   matchesHostedCatalog, stagesStripeCheckout, walletHost,
 } from "./gateway-runtime.mjs";
 import { bridgeKey, craftRequest, proofHeader } from "./craft-access.mjs";
+import { waitForGateway } from "./gateway-startup.mjs";
 import { forwardWalletRead } from "./wallet-outbound.mjs";
 
 export { ProviderJobState, ProviderStateOutbound } from "./provider-job-state.mjs";
@@ -76,25 +77,12 @@ export class Gateway extends DurableObject {
     }
     const keepWarm = usesConnectors || stagesStripeCheckout(this.env.TOKENCRAFT_STRIPE_CHECKOUT);
     await container.setInactivityTimeout(keepWarm ? 90_000 : idleTimeoutMs);
-    const port = container.getTcpPort(gatewayPort);
-    const deadline = Date.now() + 45_000;
-    while (Date.now() < deadline) {
-      try {
-        const ready = await port.fetch("http://container/ready", { signal: AbortSignal.timeout(1_500) });
-        const healthy = ready.ok && ready.headers.get("TokenCraft-Source-Revision") === this.env.SOURCE_REVISION;
-        await ready.body?.cancel();
-        if (healthy) {
-          if (!usesConnectors) return;
-          const catalog = await port.fetch("http://container/v1/catalog/offers", { signal: AbortSignal.timeout(1_500) });
-          if (catalog.ok && await matchesHostedCatalog(processEnv, await catalog.json())) return;
-          if (!catalog.ok) await catalog.body?.cancel();
-        }
-      } catch {
-        // A cold container may take time to bind its HTTP port.
-      }
-      await scheduler.wait(300);
-    }
-    throw new Error("TokenCraft container did not report release readiness");
+    await waitForGateway({
+      port: container.getTcpPort(gatewayPort),
+      revision: this.env.SOURCE_REVISION,
+      image: this.env.TOKENCRAFT_GATEWAY_IMAGE,
+      checkCatalog: usesConnectors ? (catalog) => matchesHostedCatalog(processEnv, catalog) : undefined,
+    });
   }
 
   async warm() {

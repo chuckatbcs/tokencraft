@@ -17,6 +17,8 @@ const consoleReleaseFiles = new Set([
   "deploy/cloudflare/production-release.test.mjs",
   "deploy/cloudflare/production-routes.mjs",
   "deploy/cloudflare/production-worker.mjs",
+  "deploy/cloudflare/gateway-startup.mjs",
+  "deploy/cloudflare/gateway-startup.test.mjs",
   "scripts/smoke_hosted_console.sh",
   "scripts/test_smoke_hosted_console.py",
 ]);
@@ -40,6 +42,45 @@ export function compareRelease(gatewayRevision, revision) {
   return releasePlan(changes);
 }
 
+export async function verifyRelease(env, {
+  request = fetch, now = Date.now, wait = (ms) => new Promise(resolve => setTimeout(resolve, ms)),
+} = {}) {
+  const { RELEASE_REVISION: consoleSha, TOKENCRAFT_GATEWAY_SOURCE_REVISION: gatewaySha } = env;
+  if (![consoleSha, gatewaySha].every(value => /^[a-f0-9]{40}$/.test(value ?? ""))) {
+    throw new Error("Missing production release identity");
+  }
+  const start = now();
+  const deadline = start + 105_000;
+  async function get(path, limit) {
+    const remaining = deadline - now();
+    if (remaining <= 0) return;
+    try {
+      const response = await request(new URL(path, "https://token.craft.ing"), {
+        signal: AbortSignal.timeout(Math.min(remaining, limit)), redirect: "manual", cache: "no-store",
+      });
+      if (response.status === 200) return { headers: response.headers, body: await response.json() };
+      await response.body?.cancel();
+    } catch { /* Only report aggregate readiness. */ }
+  }
+  for (let attempt = 1; attempt <= 12 && now() < deadline; attempt++) {
+    const ready = await get("/ready", 55_000);
+    if (ready?.body?.ready === true) {
+      const release = await get("/release.json", 20_000);
+      if (release) {
+        if (ready.headers.get("TokenCraft-Source-Revision") !== gatewaySha ||
+            release.headers.get("TokenCraft-Gateway-Revision") !== gatewaySha ||
+            release.body?.source_revision !== consoleSha) {
+          throw new Error("Stale or inconsistent console and gateway release");
+        }
+        if (now() < deadline) return { attempt, elapsedMs: now() - start, consoleSha, gatewaySha };
+      }
+    }
+    if (attempt < 12 && now() < deadline) await wait(Math.min(5_000, deadline - now()));
+  }
+  throw new Error("Production readiness budget exhausted");
+}
+
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  console.log(compareRelease(...process.argv.slice(2)));
+  if (process.argv[2] === "verify") console.log(await verifyRelease(process.env));
+  else console.log(compareRelease(...process.argv.slice(2)));
 }
